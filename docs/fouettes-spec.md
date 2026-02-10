@@ -1,0 +1,319 @@
+# Fouettes 技术实现方案
+
+## 0. 定位
+
+将系统资源抽象为 9P 虚拟磁盘上的受控动词命名空间，AI 以受限执行者的角色在服务器侧硬约束内操作资源；所有强制逻辑由服务器实现，所有状态变更可审计、可回滚。
+
+核心流程：人员下发 manifest → AI 查询状态 → 执行动词 → 探活验证 → 成功或回滚 → 人员查看结果。
+
+---
+
+## 1. 技术栈与模块划分
+
+| 模块 | 语言 | 职责 | 对外接口 |
+|------|------|------|----------|
+| Hub | Gleam/BEAM | 9P server、goal engine、registry、audit、saga 编排（多节点阶段启用） | 9P 协议 + intent 下发 |
+| Agent | Rust | 验签、executor 监管、本地 journal、quarantine、fencing、内置回滚 | intent 协议 + executor 协议 |
+| Executor | 任意（Gleam 参考实现，Python 第二） | 具体动词逻辑 | stdin/stdout CBOR 帧协议，无例外 |
+
+系统只定义三条协议边界；每增加一条协议都会形成长期维护成本：
+- hub↔agent：intent 协议
+- agent↔executor：stdio 帧协议
+- AI/human↔hub：9P 协议（MCP 桥构建于 9P 之上）
+
+**硬性约束**：
+- 语言可在 executor 层自由扩展，其他层语言固定。
+- Rust agent 是唯一直接部署在节点上的组件。
+- Gleam 脚本热加载保留，定位为 Gleam executor 进程内的一项能力（Gleam executor 进程由 Rust agent 监管）。
+
+---
+
+## 2. 协议族
+
+### 2.1 9P 面（hub）
+
+- 协商 **9P2000.L**，仅实现命名空间所需的 op：Tversion/Tattach/Twalk/Tread/Twrite/Tstat(getattr)/Tclunk。symlink/xattr/lock/wstat-chmod 一律返回 EOPNOTSUPP。
+  - 裁剪理由：命名空间是注册表的投影，而非真实文件系统（见 §3.1）；未使用的 op 只会扩大攻击面。
+- **合成 mode 位**：ctl 动词 `0200`（只写）、status `0400`、config 目录按密钥 `0700`。内核客户端天然提供前置拦截，服务器侧强制照旧执行，两层互不替代。
+- **挂载强制 `cache=none`**：内核属性缓存会导致 status 刷新不可见，该兼容性代价写入运维文档。
+- **Twrite = 一次完整的动词消息**，body 上限 64KiB，超限返回 Rerror。
+- 认证在连接层完成：mTLS，证书即密钥（由 enrollment CA 签发）。Tattach 仅选择视图，无会话状态。
+- 内核挂载仅支持 Linux；Windows 上的人员访问走自带 CLI（内部为 9P client）。
+
+### 2.2 Intent 面（hub→agent，本地模式 = loopback TCP）
+
+同机部署仍走真实协议，不走 in-process 调用——否则接入真实节点时协议层会出现大量意外问题。mTLS：agent 出向连接，证书即节点身份。
+
+```cddl
+intent = {
+  intent_id: bytes,            ; ULID
+  goal_id: text,
+  fencing_token: uint,         ; hub 身份层单调序号
+  idempotency_key: text,       ; 全局唯一
+  verb: text,
+  target: text,                ; /svc/web
+  args: bytes,                ; CBOR
+  deadline: uint,
+  saga: { step: uint, compensation: [+ text] }
+}
+```
+
+### 2.3 Executor 面（agent→executor）
+
+长度前缀 CBOR 帧，五种消息：`register / invoke / progress / result / health`。tokio 监管子进程：超时终止、异常退出拉起、握手失败拒绝注册。
+
+---
+
+## 3. Hub 设计
+
+### 3.1 命名空间 = 注册表投影，无树存储
+
+树是三个来源的投影：静态骨架（常量）、身份层注册表（节点/租约 → 目录存在性）、动词注册表（ctl 文件存在性）。
+
+**readdir = SQL**：`Tread /svc/` 即 `nodes JOIN leases`；`Tread .../ctl/` 即 `verbs WHERE node_class = ?`。注册表即改即生效，不存在缓存一致性问题——因为没有缓存层。
+
+**qid**：`qid.path = FNV-1a 64(canonical path)`，纯函数、无状态、重启免恢复；`type` 来自骨架/注册表；`version` 为登记项单调计数（SQLite 持久化），成功 Twrite 后 +1。采用路径哈希而非持久化 id 的理由：系统无 rename、无硬链接，哈希的失效场景不存在；纯函数意味着重启不需要恢复任何映射表。可读形式即路径本身；`fouettes qid <path>` CLI 打印三元组，审计中 path 与 qid 并排存储。readdir 以 `ORDER BY name` 保证稳定顺序。
+
+### 3.2 动词注册表 DDL（可逆性约束的数据库形态）
+
+```sql
+CREATE TABLE verbs (
+  name           TEXT PRIMARY KEY,        -- 'svc.stop'
+  node_classes   TEXT NOT NULL,           -- 'prod,staging,sandbox' 位集
+  applies_to     TEXT NOT NULL,           -- 'svc' | 'me' | 'sys.memory'...
+  request_schema BLOB NOT NULL,           -- CBOR schema (CDDL 编译物)
+  preconditions  TEXT NOT NULL,           -- 可求值表达式
+  inverse        TEXT NOT NULL,           -- 逆操作动词名; 可逆性约束 = 本列无 NULL
+  touches_data   INTEGER NOT NULL,
+  snapshot_hook  TEXT,                    -- 碰数据必填,否则注册被拒
+  timeout_ms     INTEGER NOT NULL,
+  policy_default TEXT NOT NULL,           -- 服务作者声明的 abort/rollback 默认
+  idempotent     INTEGER NOT NULL,        -- 崩后敢不敢自动重跑
+  signature      BLOB NOT NULL,
+  reviewers      TEXT NOT NULL,
+  registered_at  INTEGER NOT NULL
+);
+```
+
+“无逆操作不注册”由 DDL 层强制执行：DDL 层面不存在 NULL，应用层无需额外检查。“不存在通用 SQL/文件级动词”由注册评审环节保证，签名评审直接否决此类注册。
+
+### 3.3 Twrite 管道（hub 内）
+
+```
+Twrite → 解出 (qid, 连接上下文身份, body)
+  → 视图鉴权: fid 的 (path, 可见性) 查表
+  → 动词调度: 注册项 → CBOR schema 校验 → 前置条件求值
+  → 目标锁检查
+  → journal: before-image + 意图先落盘(WAL),未落盘不许执行
+  → intent 编码 → 发 agent
+  → Rwrite 返回"已受理"
+```
+
+### 3.4 存储
+
+Hub 侧 SQLite（WAL）：registry、journal/audit、goal 状态、租约。append-only 语义由表设计 + 应用层纪律保证，不自研裸文件 replay 工具。
+
+---
+
+## 4. Goal 与 Planner
+
+### 4.1 入口与提交时校验
+
+**开工 = Twrite `/goal/new`**，body = manifest。校验与注册表的关系在**提交时由 hub 侧强制执行**：未注册服务、零命中 selector、未知动词 → 直接 Rerror。这与“AI 执行端拒绝非法工单”是两个层次：硬性 enforcement 在前，AI 不会收到非法 goal；AI 的取舍只发生在合法 goal 的范围内。
+
+通过后：goal engine 记账、上目标锁、分配 id，`/goal/<id>/` 立即可见。
+
+### 4.2 Manifest v2
+
+```yaml
+goal: deploy | heal | organize
+target: { svc: web, nodes: { selector: {...} } }
+constraints: [ {no-touch: svc/db} ]        # goal 只准收窄
+budget:
+  max-actions: 8
+  max-replans: 2
+  deadline: 10m
+  replan-cooldown: 3        # 两次重规划最小间隔(步)
+  plan-commit-window: 5     # 新计划至少执行的步数
+strategy: { canary: [{count: 1}, {percent: 10}, {rest}] }
+success: [ {probe: svc/web.healthy, duration: 300s} ]
+abort:   { probe-fail-rate: 2% }
+delivery: immediate | queue(ttl: 24h)
+rollback: { scope: failed-stage, approval: human-if-data-written }  # 默认人工闸门
+```
+
+**M0 启用矩阵**——schema 只定义一份，M0 的“不支持”是提交校验器中的一张静态拒绝表，而非第二套格式（双份 manifest 即双份契约，属于技术债务）：
+
+| 字段 | M0 状态 | 说明 |
+|------|---------|------|
+| `goal` | ✅ 启用 | `deploy`/`heal` 进出口标准；`organize` 接受但不纳入验证 |
+| `target.nodes.selector` | ✅ 启用 | M0 一机一 agent，命中必须恰好 1 节点；多命中/零命中 = Rerror |
+| `constraints` | ✅ 启用 | goal 只准收窄 |
+| `budget` 五件套 | ✅ 启用 | cooldown / commit-window 单位为步；playbook 定默认，goal 只准收窄 |
+| `success.probe` | ✅ 启用 | 探活是服务作者职责 |
+| `rollback` | ✅ 启用 | M0 单节点，`scope` 仅 `failed-stage` 合法；`approval` 默认人工闸门 |
+| `strategy.canary` | ❌ 预留 | 出现即 Rerror，错误体注明 `reserved until M1` |
+| `abort.probe-fail-rate` | ⚠️ 半启用 | 百分比写法预留——无 canary 批次则无“批次失败率”。M0 语义 = 任一 probe 失败即触发回滚策略 |
+| `delivery` | ⚠️ 半启用 | 仅 `immediate` 合法；`queue(ttl)` 报错 |
+
+**为什么报错而不忽略**：静默忽略会让 AI 误以为 canary 生效、实际执行全量——造成策略漂移；更糟的是 `/goal/<id>/spec` 中存在 canary 而执行链为全量，审计链失真。报错与全局设计一致：AI 执行端不会收到非法 goal；Rerror body 注明预留版本，模型 replan 时自然避开，明确的错误信号优于静默忽略。
+
+**预留字段是承诺字段**：schema 保留这些字段，对服务作者意味着格式定稿，无需猜测 M1 的格式；对 engine 意味着 M1 的切换成本是“从拒绝表删除一行”，而非修改格式；对 AI 意味着读取 `spec` 时看到完整定义，配合提交报错形成“知道存在、知道现在不可用”的精确认知——这是命名空间自描述设计哲学的延伸。
+
+**两个切换点绑定能力前提**：`strategy.canary` ↔ 多节点 saga 编排；`delivery: queue` ↔ 离线节点队列与 intent 投递（见 §4.5）。M1 同步切换。
+
+### 4.3 预算记账
+
+预算五件套由 Goal Engine 运行时强制执行（**准入 → 预扣 → 结算 → 干预**四段记账），不暴露为可选参数。后两件（cooldown / commit-window）用于防止 planning churn：默认值由 playbook 声明、goal 只能收窄。
+
+### 4.4 生命周期
+
+- 目录成员：`spec`（manifest 只读副本）、`status`、`result`、`events`、`audit-trail`、`ctl/`（含 `approve-rollback`）。
+  - `events` 是可读 offset 的流，Tread 带 offset 天然分页。
+  - `audit-trail` 是 audit 表在本 goal 范围的**投影视图**（只读），不是第二份存储：审计的唯一事实源在 SQLite，命名空间只放投影，两边不存在同步问题。
+- **目标锁**：goal 期间锁定目标服务/节点集合，同目标 ctl 串行。
+- **完成 7 天后转冷**：移出命名空间（热视图 = `finished_at > now()-7d`），audit 永久保留，`fouettes goal show <id>` 从 audit 渲染。
+- **异步语义**：Twrite 返回“已受理”，结果走 status/events 轮询。禁止同步等待 agent——在 9P 调用中隐藏 RPC 超时可能引发连锁故障。
+
+### 4.5 投递语义
+
+离线节点队列、TTL、失败补偿，多节点阶段启用，M0 不涉及（对应 manifest 的 `delivery: queue` 切换点）。
+
+---
+
+## 5. Agent 设计（Rust）
+
+### 5.1 Journal 状态机（顺序是硬性约束）
+
+```
+received → before-image → executed → result
+```
+
+- `received` 落盘成功才 ACK hub。
+- `before-image`：config 类读取当前状态；碰数据类先调快照钩子（见 §6）。
+- 崩溃恢复 = 扫描 journal 寻找断头行。
+- **有效恰好一次**：idempotency_key 唯一约束；result 行已存在 → 直接返回缓存结果，executor 不再被调用。
+- **非幂等动词在执行（executed）前崩溃** → 标记为 `uncertain`，该节点 saga 停止自动补偿，升级人工处理（在 `/goal/<id>/status` 中以醒目字段显示，标记为审计最高级别；不依赖额外通知通道，人员通过 goal 视图即可看到该状态）。在结果不确定时停止自动处理，不执行任何额外操作。
+
+### 5.2 Fencing
+
+agent 持久化单行表 `fencing(epoch)`：收到的 token ≤ 持久化值即拒收。hub 判定节点死亡后，身份层下发新 epoch 基线；旧积压 intent 延迟到达视为来自已失效会话的 intent，原路退回。
+
+**断链期间的本地执行约束（三条禁止）**：只准完成已收到的 intent，不准开启新的 intent，不准自行重试 saga。允许继续执行的理由：断链不等于节点死亡，完成已接收的工作是对可用性的最低承诺；设置禁止的理由：断链期间 hub 已失去对执行过程的观测，agent 的任何主动行为均无法审计。
+
+### 5.3 内置回滚能力（executor 可替换设计）
+
+以下回滚能力直接编译进 agent 二进制，不经过 executor 通道：`config-restore`（从 journal 写回）、`service-stop`、`service-start`（直连 systemd/sc.exe）、`quarantine-restore`、`snapshot-replace`（停止服务 → 替换快照 → 启动服务）。
+
+能力清单只固定名称、不规定数量：此前 stop/start 按合并还是拆分统计曾产生口径歧义，因此本设计仅固定能力名称清单，清单即契约。
+
+这些能力的依赖只有 agent 二进制 + journal + quarantine；代码量控制在单次审计可逐行审查的规模。代价是它们不经过签名注册表，以“规模小 + 版本审计”作为兜底——hub 断链时仍具备回滚能力，该代价可接受。
+
+组件层次：Watchdog（系统服务）在 agent 崩溃时负责拉起；agent 内置回滚能力；journal/quarantine 为回滚提供数据；executor 为无状态、可替换的执行组件。
+
+### 5.4 Executor 沙箱
+
+MVP：专用低权限用户 + cgroup v2，第一行代码起非 root。seccomp/Landlock 进 M2；Windows Job Objects 进 M3（Windows 节点本身 M0 不进，Job Objects 是 Windows 执行面加固，随 Windows 一起走）。
+
+---
+
+## 6. 第三类状态：SQLite 快照钩子 + 人工闸门
+
+### 6.1 快照钩子（touches_data=1 动词的执行前强制步骤）
+
+```
+PRAGMA wal_checkpoint(TRUNCATE);
+backup API / VACUUM INTO → quarantine/snapshots/<svc>/<ts>.db
+记录 (size, WAL 帧数) 对账基线 —— checkpoint 后的确定性状态
+snapshot_id + 对账基线写 journal before-image 行
+```
+
+### 6.2 回滚
+
+停止服务 → 快照原子替换 → 启动服务。停机时长如实记入 result。逆操作已在注册表声明（§3.2 `inverse` NOT NULL）。
+
+### 6.3 人工写入检测（MVP 基础版）
+
+**机制**：checkpoint 后记录 `size + WAL 帧数`；回滚前置对账——当前值 vs journal 归因账应有的值，不一致 = 快照后存在非本框架写入 = 疑似人工写入 → 闸门打开。完整 hash 对账（xxhash64）**留 M1 增强**。
+
+**为什么 MVP 用基础版不用 hash**：hash 路线依赖“checkpoint(TRUNCATE) 后主文件字节确定性”，而这受 SQLite 页空闲列表布局影响，未经实测不能保证。基础版的误报方向是安全的——它只可能错误拦截回滚，不可能错误覆盖人工数据；配合本节归因规则，基础版足以支撑 M0。hash 升级明确为 M1 增强项，届时完成字节确定性实测。
+
+**归因规则**：数据服务的所有写必须走 adapter 动词，journal 有账；**账外任何文件变化都算人工写入**。adapter 合同硬性条款：无 verb 之外的写路径，由合同 + 评审 + probe 周期性对账巡检三重 enforcement 保证。误报方向安全——宁可错误拦截，不可错误覆盖数据。
+
+### 6.4 闸门形态
+
+- manifest `rollback.approval` 默认 `human-if-data-written`。
+- 触发 → goal 进入 `awaiting-approval`。
+- 批准 = 运维密钥 Twrite `/goal/<id>/ctl/approve-rollback`（紧急通道密钥亦可执行，记审计最高级标记）。
+- 通知双通道：MCP MRTR（`input_required`）+ CLI/9P 常态可达。MRTR 只是通知载体，批准动作始终是同一把密钥对同一个 qid 的同一次鉴权。
+- 人员到 deadline 未批 → goal 标记为 `failed-unresolved`，**永不自动回滚滚过人工数据**。
+
+### 6.5 快照 retention
+
+每数据服务保留最近 3 份 + 7 天 TTL；磁盘低水位时快照钩子拒绝执行——不具备快照能力的动词不准碰数据。
+
+---
+
+## 7. AI 接入
+
+### 7.1 MCP 桥
+
+- **无状态核心、无 initialize 握手、无 Session-Id**——与“权限随密钥、服务器无会话”同一设计哲学。
+- 只暴露 **4 个工具**：`walk / read / write / stat`。禁止把动词集镜像为 MCP 工具（双份契约）。
+- 异步语义映射 **Tasks 扩展**（Rwrite 已受理 → status/events 轮询 = task 生命周期）。
+- 注册表提示词卡片带 **ttlMs** 缓存提示，verb 目录不必每轮重拉。
+- 桥位于客户端侧，enforcement 不进入 MCP 层——MCP 仅提供访问入口，真正的访问控制在 qid 与权限校验。
+
+### 7.2 注册表即提示词（单一事实源，两个投影）
+
+- 投影一：9P 命名空间（enforcement + 运行时发现）。
+- 投影二：`fouettes render-prompt --class prod` 从注册表同一批行渲染动词卡片，随注册表同 commit 发布，CI 中 diff。提示词是构建产物，不是手写文档。
+- 外部证据：命名空间隔离研究（31 攻击、3 模型、372 运行）0% 攻击成功率、较 JSON Schema 省 83.5% token、文件系统语义使 schema 投毒从模型依赖降为实现可验证；LLM 无需显式 schema 即可推断文件系统工具用法。
+
+### 7.3 Skill（操作准则）
+
+1. 写 ctl 文件就是发命令（write 接受 JSON）；读 ctl 文件查看定义（返回 schema/前置条件/逆操作）。
+2. 写完后读取 `/goal/<id>/status` 查看结果，不要在 write 上等待。
+3. 动词只能通过目录列举发现；构造不存在的路径会消耗预算。
+
+对不存在路径的写入无法通过 qid 校验（安全性由 qid 保证），但每次尝试消耗 max-actions 预算；操作准则用于减少此类无效尝试。
+
+### 7.4 JSON/CBOR 边界
+
+- 模型侧 **JSON**，结构化输出/约束解码硬校验，`additionalProperties: false`——未定义字段直接拒绝。
+- 桥接层“解析 → 按 schema 定型 → **确定性 CBOR 编码**（RFC 8949）”：键序/空格/`1` vs `1.0` 永不进入账本；重复键拒绝。
+- **不用 JCS**：JCS 只是 JSON 的规范化约定，转出来还要再编码 CBOR；这里要求“账本字节 = 线上字节”，由 hub 固定键序直接生成 CBOR 一步到位，少一层转码少一层非确定性风险。
+- 9P 线上 body = CBOR；**审计 hash 基于 CBOR 字节**。
+- 三层保证：约束解码保语法、schema 校验保语义、**qid 不存在保业务**（防止工具选择幻觉的主要手段）。
+
+### 7.5 预算五件套
+
+`max-actions / max-replans / deadline / replan-cooldown / plan-commit-window`。后两项防止 planning churn，单位为**步**；默认值由 playbook 声明、goal 只能收窄。框架运行时强制执行，不暴露为可选参数。
+
+---
+
+## 8. 安全与审计
+
+- 四类密钥（审计/运维/开发/紧急通道）+ 节点 class 二次验签。M0 仅发放运维、开发两把。
+- 密钥不授予动词级权限，不存在允许任意 shell 执行的密钥。
+- mTLS 即连接层鉴权：证书即密钥，Attach 时计算视图，连接即状态。
+- **审计边界**：可复现的是**执行面**——意图、参数、结果、journal、补偿链。模型行为本身不可按比特复现（temp=0 亦然：浮点运算不满足结合律、batching、并列 logit）。审计记录的是“模型在当时的决策内容”，不承诺“模型的必然决策”。replay 仅对执行面承诺。
+- 审计格式：path 与 qid 并排存储、追加式、预留 `prev_hash`、外部锚定插件化。
+
+---
+
+## 9. M0 范围与出口标准
+
+**范围**：单 hub+agent 同机（loopback TCP 真实协议）；无状态服务管理；SQLite 适配器（快照钩子+人工闸门）；goal manifest v2（M0 启用矩阵，见 §4.2）；审计 v1；两把密钥（运维/开发）；MCP 桥 v1（4 工具+Tasks）；注册表提示词卡片；skill v1；quarantine+snapshot retention。
+
+**出口标准**：
+
+1. 人员下发 manifest，AI 完成 deploy/heal，探活验证，失败自动回滚（含第三类状态走闸门流程）。
+2. 全程审计可查：`fouettes goal show` 渲染完整决策与执行链。
+3. 两把密钥视图隔离；audit v1 可查。
+4. MCP 薄桥 + 操作准则 skill + 注册表卡片跑通。
+5. 预算五件套超限即判失败并补偿，有测试。
+6. 崩溃注入：agent 在 executed 前后各崩一次，journal 恢复路径表现符合 §5.1（幂等返回缓存 / 非幂等升级人工）。
+7. 预留字段拒绝可测：提交含 canary / `delivery: queue` / 百分比 abort 的 manifest，收到 Rerror 且 audit 留痕。
+
+**明确不进 M0**：多节点/saga/canary、intent 投递队列（MQTT）、入网 provider、紧急通道密钥、Windows 节点、hash 对账（M1 增强）、安全攻击语料回归集（延后至 M2 前补充渗透测试）。

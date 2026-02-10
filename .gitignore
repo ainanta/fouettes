@@ -1,0 +1,14 @@
+# Rust
+target/
+
+# Gleam/BEAM
+build/
+*.beam
+erl_crash.dump
+
+# Python
+__pycache__/
+*.pyc
+
+# Tooling
+.mise/
