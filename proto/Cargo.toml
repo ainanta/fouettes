@@ -1,0 +1,10 @@
+[package]
+name = "fouettes-proto"
+description = "Protocol types shared across hub-agent intent, agent-executor frames, and the CLI."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

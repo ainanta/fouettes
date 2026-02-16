@@ -1,0 +1,17 @@
+# NOTE: root virtual workspace; members mirror the three protocol boundaries. 根虚拟 workspace；成员映射三条协议边界。
+# NOTE: single Cargo.lock at root is committed because the workspace contains bins. 含 bin 的 workspace 在根提交唯一 Cargo.lock。
+[workspace]
+resolver = "2"
+members = [
+    "agent/fouettes-agent",
+    "agent/fouettes-agent-core",
+    "proto",
+    "cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["ainanta"]
+license = "Apache-2.0"
+publish = false

@@ -1,0 +1,11 @@
+[package]
+name = "fouettes"
+description = "Human-facing CLI with an embedded 9P client."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+fouettes-proto = { path = "../proto" }

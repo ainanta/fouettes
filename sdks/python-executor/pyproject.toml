@@ -1,0 +1,21 @@
+# NOTE: stdlib-only at the skeleton stage; test runner is unittest, lint/format is ruff. 骨架阶段仅标准库；测试用 unittest，检查与格式化用 ruff。
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fouettes-executor-sdk"
+version = "0.1.0"
+description = "SDK for writing fouettes executors that speak the stdio CBOR frame protocol."
+requires-python = ">=3.11"
+authors = [{ name = "ainanta" }]
+license = "Apache-2.0"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fouettes_executor_sdk"]
+
+[tool.ruff]
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

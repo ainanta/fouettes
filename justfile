@@ -1,17 +1,29 @@
-# NOTE: bootstrap skeleton: recipes are placeholders until sub-projects land in later modules.
-# 骨架占位：hub/agent/executors 等子项目在后续模块落地后，将各 recipe 替换为真实命令。
+# NOTE: quality gate: `just ci` is the single serial gate for every sub-project. 质量门：`just ci` 串行覆盖所有子工程，是唯一合并闸门。
+# NOTE: run locally before every commit; mirrors .github/workflows/ci.yml. 每次提交前本地运行；与 CI 工作流保持一致。
 
-build:
-    @echo "build: no sub-projects yet (placeholder)"
+set shell := ["sh", "-eu", "-c"]
 
-test:
-    @echo "test: no sub-projects yet (placeholder)"
-
-lint:
-    @echo "lint: no sub-projects yet (placeholder)"
+ci: fmt lint test build
+    @echo "ci: ok"
 
 fmt:
-    @echo "fmt: no sub-projects yet (placeholder)"
+    cargo fmt --all -- --check
+    cd hub && gleam format --check src test
+    cd executors/gleam-ref && gleam format --check src test
+    cd sdks/python-executor && ruff format --check .
 
-ci: fmt lint test
-    @echo "ci: ok"
+lint:
+    cargo clippy --workspace -- -D warnings
+    cd hub && gleam check
+    cd executors/gleam-ref && gleam check
+    cd sdks/python-executor && ruff check .
+
+test:
+    cargo test --workspace
+    cd hub && gleam test
+    cd executors/gleam-ref && gleam test
+    cd sdks/python-executor && PYTHONPATH=src python3 -m unittest discover -s tests
+    e2e/run.sh
+
+build:
+    cargo build --release

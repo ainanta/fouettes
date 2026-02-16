@@ -1,9 +1,6 @@
-# 质量门：提交前门（对应 CLAUDE.md「命令 → 提交前门」）。
-# 安全要求：
-#   1. GITHUB_TOKEN 权限最小化——只给本工作流真正需要的 scope。
-#   2. 所有第三方 action 上线前 pin 到完整 commit SHA（在 tag 后加 @<40位SHA>），防供应链篡改。
-#   3. 不在 pull_request_target 里 checkout PR 分支代码执行；PR 分支的 .claude/、.mcp.json、
-#      工作流脚本一律视为不可信输入。
+# NOTE: quality gate: one job runs `just ci`; merge gate for all later modules. 质量门：单 job 执行 `just ci`，作为后续所有模块的合并闸门。
+# NOTE: security: GITHUB_TOKEN is read-only; every third-party action is pinned to a full commit SHA. 安全：GITHUB_TOKEN 只读；第三方 action 全部 pin 到完整 commit SHA。
+# WARN: PR branch files (workflows, scripts, tool configs) are untrusted input; never run PR code under pull_request_target. PR 分支的工作流、脚本与工具配置一律视为不可信输入；不得在 pull_request_target 下执行 PR 代码。
 name: quality-gate
 
 on:
@@ -18,33 +15,25 @@ jobs:
   gate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4   # TODO(owner): pin to full commit SHA before production use
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      # NOTE: erlang via prebuilt binaries; versions mirror .tool-versions. erlang 用预编译包安装；版本与 .tool-versions 对齐。
+      - name: install erlang
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+          otp-version: "29.1.1"
+
+      - name: install gleam, just, ruff
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+        with:
+          tool: gleam@1.19.2, just, ruff
+
+      # NOTE: rust version/components come from rust-toolchain.toml. Rust 版本与组件由 rust-toolchain.toml 决定。
+      - name: install rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: cache cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: quality gate
-        # 单一质量门：命令内容完全由项目自定，可为任意组合，如
-        # npm run lint && npm run typecheck && npm run test && npm run build
-        run: "cargo fmt --check && cargo clippy -- -D warnings && cargo test --workspace && cargo build --release"
-
-# —— 以下为可选：CI 内跑编码代理（Claude Code GitHub Action 等）时的权限模板 ——
-# 取消注释并删除不需要的 scope：
-# permissions:
-#   contents: write        # 读代码 + 推送分支/提交
-#   issues: write          # 读/更新 issue
-#   pull-requests: write   # 创建/更新 PR
-#   actions: read          # 查工作流状态
-#   id-token: write        # OIDC 认证（GitHub App 或自定义 token 场景）
-# 注意：
-#   - 代理的 push/commit 默认不触发 GITHUB_TOKEN 的 CI；需 GitHub App 认证或自定义 token。
-#   - pull_request_target 自 2025-12 起强制使用默认分支的工作流文件；2026-11-02 起公共仓库默认禁用该触发器。
-
-# —— 可选：机密扫描（纵深防御的 CI 层；与仓库 Secret scanning + Push protection 配合使用）——
-# 在 gate 作业的 steps 里追加（上线前 pin SHA）：
-#   - name: secret scan
-#     uses: gitleaks/gitleaks-action@v2   # TODO(owner): pin to full commit SHA
-#     env:
-#       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: just ci
