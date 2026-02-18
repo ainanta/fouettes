@@ -1,0 +1,7 @@
+{
+  "_comment": "Shared contract: P03 (Rust) and P04 (Gleam) codecs must pass every vector in this directory. 共享契约：P03（Rust）与 P04（Gleam）编解码实现必须全部通过本目录向量。",
+  "description": "256, smallest uint needing a 2-byte argument",
+  "decoded": 256,
+  "hex": "190100",
+  "valid": true
+}

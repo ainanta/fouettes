@@ -1,0 +1,30 @@
+{
+  "_comment": "Shared contract: P03 (Rust) and P04 (Gleam) codecs must pass every vector in this directory. 共享契约：P03（Rust）与 P04（Gleam）编解码实现必须全部通过本目录向量。",
+  "description": "map with keys 10, 100, -1, \"z\", \"aa\" sorted length-first per RFC 8949 4.2.1 (100 before -1 only under legacy RFC 7049 order)",
+  "decoded": {
+    "$map": [
+      [
+        10,
+        0
+      ],
+      [
+        100,
+        1
+      ],
+      [
+        -1,
+        2
+      ],
+      [
+        "z",
+        3
+      ],
+      [
+        "aa",
+        4
+      ]
+    ]
+  },
+  "hex": "a50a002002186401617a0362616104",
+  "valid": true
+}

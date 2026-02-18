@@ -1,0 +1,7 @@
+{
+  "_comment": "Shared contract: P03 (Rust) and P04 (Gleam) codecs must pass every vector in this directory. 共享契约：P03（Rust）与 P04（Gleam）编解码实现必须全部通过本目录向量。",
+  "description": "23, largest uint fitting the initial byte",
+  "decoded": 23,
+  "hex": "17",
+  "valid": true
+}
