@@ -90,3 +90,12 @@ RFC 8949 §4.2.2 第 1 条要求协议自行规定浮点处理，本项目规定
 - `valid`：`true` 为正例，`false` 为负例；负例另附 `reject_rule`（`duplicate-key` / `non-shortest-form` / `indefinite-length` / `malformed`）。
 
 该目录是双端共同契约：**P03（Rust）与 P04（Gleam）必须全部通过**。
+
+## 跨语言随机互验
+
+除共享向量外，双端各自实现下述固定种子生成器，产出同一批随机 Value 并比对编码 hex。fixture 文件 `proto/test-vectors/cbor/cross-lang-1000.hex`（1000 行，每行一个值的规范编码 hex）以 Rust 端再生成结果为准提交，双端测试各自校验本端生成与文件一致。
+
+- PRNG：SplitMix64，种子 `0xC0B05EED`。每步：state += `0x9E3779B97F4A7C15`；z = state；z = (z ^ (z >> 30)) × `0xBF58476D1CE4E5B9`；z = (z ^ (z >> 27)) × `0x94D049BB133111EB`；输出 z ^ (z >> 31)。全部运算 mod 2^64。
+- 用例数 1000；每个值 `gen(depth)`，depth 初值 0，上限 4。`depth < 4` 时 kind = next() % 12，达到上限时 kind = next() % 9（仅叶类 0..=8）。子值在 depth + 1 生成。
+- kind 表：0=Uint(next())；1=Nint(next())；2=Bytes（len = next() % 17，每字节 next() % 256）；3=Text（len = next() % 13，每字符 = alphabet[next() % 12]，alphabet = `[0x61, 0x7A, 0x41, 0x5A, 0x30, 0x39, 0x20, 0x4E2D, 0x6587, 0x1F600, 0xE9, 0x0A]`）；4=Float（bits = next()，若 f64 指数段全 1 则 bits 置 0）；5=Bool(next() % 2 == 0)；6=Null；7=Undefined；8=Simple(next() % 256，落 20..=31 则改 0)；9=Array（len = next() % 9，子值从左到右）；10=Map（len = next() % 9，每对先键后值）；11=Tag（先 next() 取编号，再生成内容）。
+- Rust 端重新生成 fixture：`CBOR_CROSS_LANG_FIXTURE_WRITE=1 cargo test -p fouettes-proto --test cbor_cross_lang`；默认模式只校验不写入。
