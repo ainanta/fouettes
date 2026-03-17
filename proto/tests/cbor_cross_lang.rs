@@ -11,11 +11,12 @@
 //! 有意变更生成器后用
 //! `CBOR_CROSS_LANG_FIXTURE_WRITE=1 cargo test -p fouettes-proto --test cbor_cross_lang` 重新生成。
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use fouettes_proto::{encode, Value};
+use fouettes_proto::{decode, encode, Value};
 
 const SEED: u64 = 0xC0B0_5EED;
 const CASE_COUNT: usize = 1000;
@@ -115,14 +116,21 @@ fn gen_array(rng: &mut Rng, depth: u32) -> Value {
 }
 
 /// length = next() % 9; each entry draws its key before its value, both at depth + 1.
+/// Entries whose deterministically encoded key already appeared are discarded.
 /// 长度 = next() % 9；每个键值对先取键后取值，均在 depth + 1 生成。
+/// 确定性编码键已出现的条目会被丢弃。
 fn gen_map(rng: &mut Rng, depth: u32) -> Value {
     let len = rng.next() % 9;
-    Value::Map(
-        (0..len)
-            .map(|_| (gen_value(rng, depth + 1), gen_value(rng, depth + 1)))
-            .collect(),
-    )
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+    for _ in 0..len {
+        let key = gen_value(rng, depth + 1);
+        let value = gen_value(rng, depth + 1);
+        if seen.insert(encode(&key)) {
+            entries.push((key, value));
+        }
+    }
+    Value::Map(entries)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -139,8 +147,10 @@ fn fixture_path() -> std::path::PathBuf {
 #[test]
 fn cross_lang_random_values_match_committed_fixture() {
     let mut rng = Rng(SEED);
-    let lines: Vec<String> = (0..CASE_COUNT)
-        .map(|_| hex_encode(&encode(&gen_value(&mut rng, 0))))
+    let values: Vec<Value> = (0..CASE_COUNT).map(|_| gen_value(&mut rng, 0)).collect();
+    let lines: Vec<String> = values
+        .iter()
+        .map(|value| hex_encode(&encode(value)))
         .collect();
     let path = fixture_path();
     if std::env::var_os("CBOR_CROSS_LANG_FIXTURE_WRITE").is_some() {
@@ -156,7 +166,13 @@ fn cross_lang_random_values_match_committed_fixture() {
         CASE_COUNT,
         "fixture must hold {CASE_COUNT} cases",
     );
-    for (i, (got, want)) in lines.iter().zip(&committed_lines).enumerate() {
-        assert_eq!(got, want, "cross-lang fixture drifted at case {i}");
+    for (i, (value, want)) in values.iter().zip(&committed_lines).enumerate() {
+        let encoded = encode(value);
+        assert_eq!(
+            hex_encode(&encoded),
+            *want,
+            "cross-lang fixture drifted at case {i}"
+        );
+        decode(&encoded).unwrap_or_else(|e| panic!("fixture case {i} is not decodable: {e}"));
     }
 }

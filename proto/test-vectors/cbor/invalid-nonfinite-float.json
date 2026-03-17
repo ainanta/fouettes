@@ -1,0 +1,6 @@
+{
+  "description": "half-precision positive infinity has no ledger encoding",
+  "hex": "f97c00",
+  "valid": false,
+  "reject_rule": "malformed"
+}

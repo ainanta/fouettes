@@ -23,7 +23,18 @@ pub fn cross_lang_random_values_match_rust_fixture_test() {
     cbor_crossgen.Rng(cbor_crossgen.seed),
     fn(rng, line, i) {
       let #(value, rng) = cbor_crossgen.gen_value(rng, 0)
-      let got = cbor_vectors.hex_encode(cbor.encode(value))
+      let encoded = cbor.encode(value)
+      let got = cbor_vectors.hex_encode(encoded)
+      case cbor.decode(encoded) {
+        Ok(_) -> Nil
+        Error(error) ->
+          panic as {
+            "generated fixture is not decodable at case "
+            <> int.to_string(i)
+            <> ": "
+            <> cbor.reject_rule(error)
+          }
+      }
       case got == line {
         True -> rng
         False ->

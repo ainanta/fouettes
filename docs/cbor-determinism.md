@@ -2,7 +2,7 @@
 
 适用范围：intent 协议、executor 帧、9P 线上 body 与审计 hash 输入。原则是「账本字节 = 线上字节」：hub 固定键序直接生成确定性 CBOR（RFC 8949 §4.2），不经 JCS 中间层；键序、空格、`1` vs `1.0` 永不进入账本。
 
-本规范 = RFC 8949 §4.2 Core Deterministic Encoding 逐条落地 + 本项目补充规则（R5/R6）。P03（Rust）与 P04（Gleam）两个编解码器实现必须同时满足本文全部规则，并全部通过 `proto/test-vectors/cbor/` 共享测试向量。
+本规范以 RFC 8949 §4.2 的确定性要求为基础，并加入项目补充规则（R5/R6）；其中 map 键排序明确采用 RFC 7049 §3.9 的 length-first 规则，不声称与 RFC 8949 Core 的纯字典序兼容。Rust 与 Gleam 两个编解码器实现必须同时满足本文全部规则，并全部通过 `proto/test-vectors/cbor/` 共享测试向量。
 
 ## R1 仅定长编码（对应 §4.2 第 1 条）
 
@@ -24,9 +24,9 @@
 
 解码端必须拒绝任何非最短形式，而不是「容忍并规范化」——容忍会让不同字节代表同一数据，破坏审计 hash 的唯一性。
 
-## R3 map 键排序：length-first（对应 §4.2.1）
+## R3 map 键排序：length-first（对应 RFC 7049 §3.9）
 
-map 键按其**确定性编码后的字节**排序：先按编码长度升序，长度相同再按字节字典序。注意这与 RFC 7049 §3.9 的「纯字节字典序」不同：编码更短的键一律排在前面，即使它的首字节更大。
+map 键按其**确定性编码后的字节**排序：先按编码长度升序，长度相同再按字节字典序。注意这与 RFC 8949 §4.2.1 Core 的「纯字节字典序」不同：编码更短的键一律排在前面，即使它的首字节更大。
 
 例：map `{"aa": 4, 10: 0, 100: 1, -1: 2, "z": 3}`，各键的确定性编码为：
 
@@ -44,7 +44,7 @@ length-first 排序结果：`10, -1, 100, "z", "aa"`，完整编码：
 a5 0a00 2002 1864 01 617a 03 626161 04
 ```
 
-对照：若按 RFC 7049 纯字节字典序，`100`（编码首字节 `0x18`）会排在 `-1`（`0x20`）之前，顺序变为 `10, 100, -1, "z", "aa"`；length-first 规则下 `-1`（1 字节）必须先于 `100`（2 字节）。本规范**不采用**纯字典序，实现时不得混用两套规则。
+对照：若按 RFC 8949 Core 纯字节字典序，`100`（编码首字节 `0x18`）会排在 `-1`（`0x20`）之前，顺序变为 `10, 100, -1, "z", "aa"`；length-first 规则下 `-1`（1 字节）必须先于 `100`（2 字节）。本规范**不采用**纯字典序，实现时不得混用两套规则。
 
 ## R4 解码端拒绝规则（对应 §4.2.2 第 2、3 条）
 
@@ -75,7 +75,7 @@ RFC 8949 §4.2.2 第 1 条要求协议自行规定浮点处理，本项目规定
 | --- | --- | --- |
 | R1 | §4.2 第 1 条 | 禁 indefinite-length |
 | R2 | §4.2 第 2 条 / §4.1 | 最短形式 |
-| R3 | §4.2.1 | length-first 键序 |
+| R3 | RFC 7049 §3.9；区别于 RFC 8949 §4.2.1 | length-first 键序 |
 | R4 | §4.2.2 第 2、3 条 | 重复键 / 非最短 / indefinite 拒绝 |
 | R5 | §4.2.2 第 1 条（留给协议的部分） | 本项目浮点规则 |
 | R6 | §4.2.2 第 4 条 | UTF-8 校验 |
@@ -97,5 +97,5 @@ RFC 8949 §4.2.2 第 1 条要求协议自行规定浮点处理，本项目规定
 
 - PRNG：SplitMix64，种子 `0xC0B05EED`。每步：state += `0x9E3779B97F4A7C15`；z = state；z = (z ^ (z >> 30)) × `0xBF58476D1CE4E5B9`；z = (z ^ (z >> 27)) × `0x94D049BB133111EB`；输出 z ^ (z >> 31)。全部运算 mod 2^64。
 - 用例数 1000；每个值 `gen(depth)`，depth 初值 0，上限 4。`depth < 4` 时 kind = next() % 12，达到上限时 kind = next() % 9（仅叶类 0..=8）。子值在 depth + 1 生成。
-- kind 表：0=Uint(next())；1=Nint(next())；2=Bytes（len = next() % 17，每字节 next() % 256）；3=Text（len = next() % 13，每字符 = alphabet[next() % 12]，alphabet = `[0x61, 0x7A, 0x41, 0x5A, 0x30, 0x39, 0x20, 0x4E2D, 0x6587, 0x1F600, 0xE9, 0x0A]`）；4=Float（bits = next()，若 f64 指数段全 1 则 bits 置 0）；5=Bool(next() % 2 == 0)；6=Null；7=Undefined；8=Simple(next() % 256，落 20..=31 则改 0)；9=Array（len = next() % 9，子值从左到右）；10=Map（len = next() % 9，每对先键后值）；11=Tag（先 next() 取编号，再生成内容）。
+- kind 表：0=Uint(next())；1=Nint(next())；2=Bytes（len = next() % 17，每字节 next() % 256）；3=Text（len = next() % 13，每字符 = alphabet[next() % 12]，alphabet = `[0x61, 0x7A, 0x41, 0x5A, 0x30, 0x39, 0x20, 0x4E2D, 0x6587, 0x1F600, 0xE9, 0x0A]`）；4=Float（bits = next()，若 f64 指数段全 1 则 bits 置 0）；5=Bool(next() % 2 == 0)；6=Null；7=Undefined；8=Simple(next() % 256，落 20..=31 则改 0)；9=Array（len = next() % 9，子值从左到右）；10=Map（len = next() % 9，每对先键后值；若键的确定性编码已出现则丢弃该对，保留首对，PRNG 不回退）；11=Tag（先 next() 取编号，再生成内容）。
 - Rust 端重新生成 fixture：`CBOR_CROSS_LANG_FIXTURE_WRITE=1 cargo test -p fouettes-proto --test cbor_cross_lang`；默认模式只校验不写入。

@@ -15,6 +15,7 @@ import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
 import sqlight.{type Connection}
 import store/audit
 import store/connection.{type Store}
@@ -66,6 +67,11 @@ pub type RegisterError {
   /// inverse names a verb that neither exists nor is registered in this batch.
   /// inverse 指向的动词既不存在也不在本批注册中。
   DanglingInverse(name: String, inverse: String)
+  /// touches_data is neither 0 nor 1. touches_data 不是 0 或 1。
+  InvalidTouchesData(name: String)
+  /// registered_at cannot be represented by the audit CBOR unsigned integer.
+  /// registered_at 无法由审计 CBOR 无符号整数表示。
+  InvalidRegisteredAt(name: String)
   /// touches_data = 1 but snapshot_hook is empty. touches_data=1 但 snapshot_hook 为空。
   MissingSnapshotHook(name: String)
   /// The verifier rejected the signature. 验签被拒绝。
@@ -93,10 +99,11 @@ const two64: Int = 0x1_0000_0000_0000_0000
 /// Returns: Nil when the whole batch committed. 整批提交成功返回 Nil。
 /// Errors: any rejection aborts the batch and rolls back; nothing is persisted.
 /// 任一拒绝即中止并回滚，不落任何数据。
-/// Invariants: validation order is schema parse -> snapshot hook -> signature
-/// -> dangling inverse; no application-level NULL-inverse fallback exists.
-/// 校验顺序：schema 解析 → snapshot hook → 验签 → inverse 悬空；
-/// 不存在 inverse 为空的兜底放行。
+/// Invariants: validation order is timestamp range -> schema parse -> data flag
+/// and snapshot hook -> signature -> dangling inverse; no application-level
+/// NULL-inverse fallback exists.
+/// 校验顺序：时间戳范围 → schema 解析 → 数据标志与 snapshot hook → 验签 →
+/// inverse 悬空；不存在 inverse 为空的兜底放行。
 /// Side effects: one transaction with verb INSERTs and audit INSERTs.
 /// 副作用：单事务内执行动词与审计的 INSERT。
 pub fn register(
@@ -125,6 +132,14 @@ fn validate_batch(
 ) -> Result(Nil, RegisterError) {
   use _ <- result.try(
     list.try_fold(verbs, Nil, fn(_, verb) {
+      case verb.registered_at >= 0 && verb.registered_at <= mask64 {
+        True -> Ok(Nil)
+        False -> Error(InvalidRegisteredAt(name: verb.name))
+      }
+    }),
+  )
+  use _ <- result.try(
+    list.try_fold(verbs, Nil, fn(_, verb) {
       case cbor.decode(verb.request_schema) {
         Ok(_) -> Ok(Nil)
         Error(_) -> Error(SchemaUnparseable(name: verb.name))
@@ -133,9 +148,18 @@ fn validate_batch(
   )
   use _ <- result.try(
     list.try_fold(verbs, Nil, fn(_, verb) {
-      case verb.touches_data == 1 && verb.snapshot_hook == None {
-        True -> Error(MissingSnapshotHook(name: verb.name))
-        False -> Ok(Nil)
+      case verb.touches_data {
+        0 -> Ok(Nil)
+        1 ->
+          case verb.snapshot_hook {
+            Some(hook) ->
+              case string.trim(hook) {
+                "" -> Error(MissingSnapshotHook(name: verb.name))
+                _ -> Ok(Nil)
+              }
+            _ -> Error(MissingSnapshotHook(name: verb.name))
+          }
+        _ -> Error(InvalidTouchesData(name: verb.name))
       }
     }),
   )

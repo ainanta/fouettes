@@ -5,6 +5,9 @@
 import cbor
 import cbor_vectors
 
+@external(erlang, "cbor_test_ffi", "encode_is_rejected")
+fn encode_is_rejected(value: cbor.Value) -> Bool
+
 fn must_reject_decode(hex: String) -> cbor.CborError {
   let assert Ok(bytes) = cbor_vectors.hex_decode(hex)
   case cbor.decode(bytes) {
@@ -97,6 +100,15 @@ pub fn roundtrip_spot_checks_test() {
     cbor_vectors.hex_decode("a50a002002186401617a0362616104")
   let assert Ok(value) = cbor.decode(bytes)
   assert cbor.encode(value) == bytes
+}
+
+pub fn encode_when_map_has_duplicate_keys_rejects_test() {
+  let value =
+    cbor.Map([
+      #(cbor.Text("a"), cbor.Uint(1)),
+      #(cbor.Text("a"), cbor.Uint(2)),
+    ])
+  assert encode_is_rejected(value)
 }
 
 pub fn encode_sorts_map_keys_length_first_test() {

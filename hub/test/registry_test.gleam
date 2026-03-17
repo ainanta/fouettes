@@ -72,6 +72,25 @@ fn register_one(
   )
 }
 
+fn assert_registration_left_no_rows(store: Store) -> Nil {
+  let assert Ok(names) =
+    sqlight.query(
+      "SELECT name FROM verbs",
+      on: connection.connection(store),
+      with: [],
+      expecting: text_decoder(),
+    )
+  assert names == []
+  let assert Ok(rows) =
+    sqlight.query(
+      "SELECT action FROM audit",
+      on: connection.connection(store),
+      with: [],
+      expecting: text_decoder(),
+    )
+  assert rows == []
+}
+
 pub fn register_when_verb_is_valid_inserts_row_and_writes_audit_test() {
   let #(store, dir) = migrated_store()
 
@@ -212,6 +231,56 @@ pub fn register_when_touches_data_with_snapshot_hook_succeeds_test() {
       snapshot_hook: Some("sqlite.snapshot"),
     )
   let assert Ok(_) = register_one(store, verb)
+
+  cleanup(store, dir)
+}
+
+pub fn register_when_touches_data_with_blank_snapshot_hook_rejects_test() {
+  let #(store, dir) = migrated_store()
+
+  let verb =
+    registry.Verb(
+      ..sample_verb("svc.deploy", "svc.deploy"),
+      touches_data: 1,
+      snapshot_hook: Some("  "),
+    )
+  let result = register_one(store, verb)
+  assert result == Error(registry.MissingSnapshotHook(name: "svc.deploy"))
+  assert_registration_left_no_rows(store)
+
+  cleanup(store, dir)
+}
+
+pub fn register_when_touches_data_is_not_boolean_rejects_test() {
+  let #(store, dir) = migrated_store()
+
+  let verb =
+    registry.Verb(..sample_verb("svc.deploy", "svc.deploy"), touches_data: 2)
+  let result = register_one(store, verb)
+  assert result == Error(registry.InvalidTouchesData(name: "svc.deploy"))
+  assert_registration_left_no_rows(store)
+
+  cleanup(store, dir)
+}
+
+pub fn register_when_registered_at_is_outside_u64_rejects_test() {
+  let #(store, dir) = migrated_store()
+
+  let negative =
+    registry.Verb(
+      ..sample_verb("svc.negative", "svc.negative"),
+      registered_at: -1,
+    )
+  assert register_one(store, negative)
+    == Error(registry.InvalidRegisteredAt(name: "svc.negative"))
+  let overflow =
+    registry.Verb(
+      ..sample_verb("svc.overflow", "svc.overflow"),
+      registered_at: 18_446_744_073_709_551_616,
+    )
+  assert register_one(store, overflow)
+    == Error(registry.InvalidRegisteredAt(name: "svc.overflow"))
+  assert_registration_left_no_rows(store)
 
   cleanup(store, dir)
 }

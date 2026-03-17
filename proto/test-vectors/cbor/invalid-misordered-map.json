@@ -1,0 +1,6 @@
+{
+  "description": "map places the three-byte key aa before the two-byte key z",
+  "hex": "a262616101617a02",
+  "valid": false,
+  "reject_rule": "malformed"
+}

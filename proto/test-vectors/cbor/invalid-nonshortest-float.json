@@ -1,0 +1,6 @@
+{
+  "description": "1.5 encoded as single precision although the half-precision form round-trips",
+  "hex": "fa3fc00000",
+  "valid": false,
+  "reject_rule": "non-shortest-form"
+}

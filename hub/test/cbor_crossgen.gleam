@@ -181,14 +181,23 @@ fn gen_array(rng: Rng, depth: Int) -> #(Value, Rng) {
 }
 
 /// length = next() % 9; each entry draws its key before its value, both at depth + 1.
+/// Entries whose deterministically encoded key already appeared are discarded.
 /// 长度 = next() % 9；每个键值对先取键后取值，均在 depth + 1 生成。
+/// 确定性编码键已出现的条目会被丢弃。
 fn gen_map(rng: Rng, depth: Int) -> #(Value, Rng) {
   let #(roll, rng) = next(rng)
   let #(entries, rng) =
     gen_loop(rng, roll % 9, [], fn(rng, acc) {
       let #(key, rng) = gen_value(rng, depth + 1)
       let #(value, rng) = gen_value(rng, depth + 1)
-      #(rng, [#(key, value), ..acc])
+      let is_duplicate =
+        list.any(acc, fn(entry: #(Value, Value)) {
+          cbor.encode(entry.0) == cbor.encode(key)
+        })
+      case is_duplicate {
+        True -> #(rng, acc)
+        False -> #(rng, [#(key, value), ..acc])
+      }
     })
   #(cbor.Map(list.reverse(entries)), rng)
 }

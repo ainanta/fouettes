@@ -1,5 +1,5 @@
-//// Deterministic CBOR codec per docs/cbor-determinism.md (RFC 8949 §4.2 + R5/R6).
-//// 确定性 CBOR 编解码，遵循 docs/cbor-determinism.md（RFC 8949 §4.2 + R5/R6）。
+//// Deterministic CBOR codec per docs/cbor-determinism.md (R1-R6).
+//// 确定性 CBOR 编解码，遵循 docs/cbor-determinism.md（R1-R6）。
 ////
 //// Pure Gleam: no NIF, no port, no FFI.
 //// 纯 Gleam 实现：无 NIF、无 port、无 FFI。
@@ -104,8 +104,8 @@ pub fn reject_rule(error: CborError) -> String {
   }
 }
 
-/// Summary: encodes `value` into deterministic CBOR bytes (RFC 8949 §4.2 + R5/R6).
-/// 将 `value` 编码为确定性 CBOR 字节（RFC 8949 §4.2 + R5/R6）。
+/// Summary: encodes `value` into deterministic CBOR bytes (project R1-R6).
+/// 将 `value` 编码为确定性 CBOR 字节（项目 R1-R6）。
 ///
 /// Params: `value` upholds the `Value` invariants (unique map keys, u64-range
 /// arguments, no NaN/Infinity, admissible `Simple` range); violating them panics.
@@ -194,6 +194,7 @@ fn encode_map(entries: List(#(Value, Value))) -> BitArray {
       #(encode_value(entry.0), encode_value(entry.1))
     })
   let sorted = list.sort(encoded, fn(a, b) { compare_encoded(a.0, b.0) })
+  assert_unique_keys(sorted)
   let body =
     list.fold(sorted, <<>>, fn(acc, pair) {
       let #(key, value) = pair
@@ -203,10 +204,18 @@ fn encode_map(entries: List(#(Value, Value))) -> BitArray {
   <<h:bits, body:bits>>
 }
 
+fn assert_unique_keys(sorted: List(#(BitArray, BitArray))) -> Nil {
+  case sorted {
+    [a, b, ..] if a.0 == b.0 -> panic as "cbor: duplicate map key"
+    [_, ..rest] -> assert_unique_keys(rest)
+    _ -> Nil
+  }
+}
+
 /// Summary: length-first ordering on encoded key bytes (R3): shorter first,
-/// ties broken bytewise. NOT plain lexicographic order (RFC 7049).
+/// ties broken bytewise. NOT plain lexicographic order (RFC 8949 Core).
 /// 编码键字节的 length-first 序（R3）：短者在前，等长按字节字典序。
-/// 不是纯字节字典序（RFC 7049）。
+/// 不是纯字节字典序（RFC 8949 Core）。
 fn compare_encoded(a: BitArray, b: BitArray) -> order.Order {
   case int.compare(bit_array.byte_size(a), bit_array.byte_size(b)) {
     order.Eq -> bit_array.compare(a, b)
@@ -240,13 +249,16 @@ fn encode_simple(n: Int) -> BitArray {
 /// Summary: encodes a float in the shortest width that round-trips exactly (R5).
 /// 以可精确往返的最短宽度编码浮点（R5）。
 ///
-/// NOTE: 0.0 encodes as half `f90000`; -0.0 as `f98000`; NaN/Infinity fall
-/// through to double width and are rejected on decode, per R5 they never enter
-/// the ledger.
-/// 0.0 编码为半精度 `f90000`，-0.0 为 `f98000`；NaN/Infinity 落为双精度，
-/// 且解码端拒绝——按 R5 它们不进入账本。
+/// NOTE: 0.0 encodes as half `f90000`; -0.0 as `f98000`; NaN/Infinity panic
+/// at this boundary because they have no ledger encoding (R5).
+/// 0.0 编码为半精度 `f90000`，-0.0 为 `f98000`；NaN/Infinity 在此边界 panic，
+/// 因为它们不存在账本编码（R5）。
 fn encode_float(f: Float) -> BitArray {
   let bits = float_to_bits(f)
+  case band(shr(bits, 52), 0x7FF) {
+    0x7FF -> panic as "cbor: NaN or Infinity has no ledger encoding"
+    _ -> Nil
+  }
   let half = f32_bits_to_f16_bits(f64_bits_to_f32_bits(bits))
   case f16_bits_to_f64_bits(half) == bits {
     True -> <<0xF9, half:16>>

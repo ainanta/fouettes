@@ -1,0 +1,6 @@
+{
+  "description": "text string containing invalid UTF-8 must be rejected",
+  "hex": "61ff",
+  "valid": false,
+  "reject_rule": "malformed"
+}

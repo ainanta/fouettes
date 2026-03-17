@@ -3,8 +3,8 @@
 
 use crate::Value;
 
-/// Summary: encodes `value` into deterministic CBOR bytes (RFC 8949 §4.2 + R5/R6).
-/// 将 `value` 编码为确定性 CBOR 字节（RFC 8949 §4.2 + R5/R6）。
+/// Summary: encodes `value` into deterministic CBOR bytes (project R1-R6).
+/// 将 `value` 编码为确定性 CBOR 字节（项目 R1-R6）。
 ///
 /// Params: `value` upholds the `Value` invariants (unique map keys, no NaN/Infinity).
 /// 参数 `value` 须满足 `Value` 不变量（map 键唯一、无 NaN/Infinity）。
@@ -80,6 +80,10 @@ fn encode_map(entries: &[(Value, Value)], out: &mut Vec<u8>) {
         .map(|(key, value)| (encode(key), encode(value)))
         .collect();
     encoded.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+    assert!(
+        !encoded.windows(2).any(|pair| pair[0].0 == pair[1].0),
+        "cbor: duplicate map key"
+    );
     write_head(out, 5, encoded.len() as u64);
     for (key, value) in encoded {
         out.extend_from_slice(&key);
@@ -90,11 +94,15 @@ fn encode_map(entries: &[(Value, Value)], out: &mut Vec<u8>) {
 /// Summary: encodes a float in the shortest width that round-trips exactly (R5).
 /// 以可精确往返的最短宽度编码浮点（R5）。
 ///
-/// NOTE: 0.0 encodes as half `f90000`; -0.0 as `f98000`; non-finite inputs fall through
-/// to double and are rejected on decode, per R5 they never enter the ledger.
-/// 0.0 编码为半精度 `f90000`，-0.0 为 `f98000`；非有限输入落为双精度，
-/// 且解码端拒绝——按 R5 它们不进入账本。
+/// NOTE: 0.0 encodes as half `f90000`; -0.0 as `f98000`; non-finite inputs
+/// panic at this boundary because they have no ledger encoding (R5).
+/// 0.0 编码为半精度 `f90000`，-0.0 为 `f98000`；非有限输入在此边界 panic，
+/// 因为它们不存在账本编码（R5）。
 fn encode_float(f: f64, out: &mut Vec<u8>) {
+    assert!(
+        f.is_finite(),
+        "cbor: NaN or Infinity has no ledger encoding"
+    );
     let half = f64_to_f16_bits(f);
     if f16_bits_to_f64(half).to_bits() == f.to_bits() {
         out.push(0xf9);
@@ -207,5 +215,26 @@ mod tests {
         assert_eq!(f16_bits_to_f64(0x0001), 5.960_464_477_539_063e-8);
         assert_eq!(f16_bits_to_f64(0x7bff), 65504.0);
         assert!(f16_bits_to_f64(0x7c00).is_infinite());
+    }
+
+    #[test]
+    #[should_panic(expected = "cbor: NaN or Infinity has no ledger encoding")]
+    fn encode_when_float_is_infinite_panics() {
+        let _ = encode(&Value::Float(f64::INFINITY));
+    }
+
+    #[test]
+    #[should_panic(expected = "cbor: NaN or Infinity has no ledger encoding")]
+    fn encode_when_float_is_nan_panics() {
+        let _ = encode(&Value::Float(f64::NAN));
+    }
+
+    #[test]
+    #[should_panic(expected = "cbor: duplicate map key")]
+    fn encode_when_map_has_duplicate_keys_panics() {
+        let _ = encode(&Value::Map(vec![
+            (Value::Text("a".to_owned()), Value::Uint(1)),
+            (Value::Text("a".to_owned()), Value::Uint(2)),
+        ]));
     }
 }
