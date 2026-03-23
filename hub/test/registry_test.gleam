@@ -2,6 +2,7 @@ import gleam/dynamic/decode.{type Decoder}
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
+import qid
 import sqlight
 import store/connection.{type Store}
 import store/migrate
@@ -280,6 +281,20 @@ pub fn register_when_registered_at_is_outside_u64_rejects_test() {
     )
   assert register_one(store, overflow)
     == Error(registry.InvalidRegisteredAt(name: "svc.overflow"))
+  assert_registration_left_no_rows(store)
+
+  cleanup(store, dir)
+}
+
+pub fn register_when_audit_path_is_not_canonical_rejects_and_rolls_back_test() {
+  let #(store, dir) = migrated_store()
+
+  let verb = sample_verb("svc/../bad", "svc/../bad")
+  assert register_one(store, verb)
+    == Error(registry.InvalidAuditPath(
+      name: "svc/../bad",
+      reason: qid.DotSegment,
+    ))
   assert_registration_left_no_rows(store)
 
   cleanup(store, dir)

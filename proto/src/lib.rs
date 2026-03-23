@@ -2,9 +2,15 @@
 //! 三条协议边界（intent、executor 帧、9P）的共享协议类型。
 
 mod cbor;
+mod qid;
 mod value;
+pub mod visible_fields;
 
 pub use cbor::{decode, encode, CborError};
+pub use qid::{
+    decode_qid, encode_qid, fnv1a64, hash_path, validate_canonical_path, PathError, Qid, QidError,
+    QidType,
+};
 pub use value::Value;
 
 /// Summary: lists the protocol boundary names this crate will define types for.

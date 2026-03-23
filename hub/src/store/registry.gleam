@@ -9,13 +9,12 @@
 //// 可逆性约束只活在 DDL（迁移 0002），应用层不对 inverse 为空做任何兜底。
 
 import cbor
-import gleam/bit_array
 import gleam/dynamic/decode
-import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import qid
 import sqlight.{type Connection}
 import store/audit
 import store/connection.{type Store}
@@ -72,6 +71,9 @@ pub type RegisterError {
   /// registered_at cannot be represented by the audit CBOR unsigned integer.
   /// registered_at 无法由审计 CBOR 无符号整数表示。
   InvalidRegisteredAt(name: String)
+  /// Audit path derived from the verb name is not canonical.
+  /// 由动词名派生的审计路径不符合规范形式。
+  InvalidAuditPath(name: String, reason: qid.PathError)
   /// touches_data = 1 but snapshot_hook is empty. touches_data=1 但 snapshot_hook 为空。
   MissingSnapshotHook(name: String)
   /// The verifier rejected the signature. 验签被拒绝。
@@ -80,15 +82,7 @@ pub type RegisterError {
   SqlError(error: sqlight.Error)
 }
 
-const fnv_offset: Int = 0xcbf2_9ce4_8422_2325
-
-const fnv_prime: Int = 0x0000_0100_0000_01b3
-
 const mask64: Int = 0xFFFF_FFFF_FFFF_FFFF
-
-const sign64: Int = 0x8000_0000_0000_0000
-
-const two64: Int = 0x1_0000_0000_0000_0000
 
 /// Summary: register a batch of verbs atomically; every accepted verb is
 /// audited in the same transaction. 原子注册一批动词；每个通过的动词同事务写审计。
@@ -179,6 +173,13 @@ fn insert_batch(
 ) -> Result(Nil, RegisterError) {
   let conn = connection.connection(store)
   list.try_fold(verbs, Nil, fn(_, verb) {
+    let path = "/ctl/verbs/" <> verb.name
+    use hash <- result.try(
+      qid.hash_path(path)
+      |> result.map_error(fn(reason) {
+        InvalidAuditPath(name: verb.name, reason:)
+      }),
+    )
     use _ <- result.try(insert_verb(conn, verb))
     use _ <- result.try(check_inverse(conn, verb, verbs))
     audit.insert(
@@ -187,8 +188,8 @@ fn insert_batch(
         occurred_at:,
         actor:,
         action: "register_verb",
-        path: "/ctl/verbs/" <> verb.name,
-        qid_path: fnv1a64_signed("/ctl/verbs/" <> verb.name),
+        path:,
+        qid_path: qid.path_hash_to_signed(hash),
         detail: encode_detail(verb),
       ),
     )
@@ -263,27 +264,4 @@ fn encode_detail(verb: Verb) -> BitArray {
 
 fn exec(conn: Connection, sql: String) -> Result(Nil, RegisterError) {
   sqlight.exec(sql, on: conn) |> result.map_error(SqlError)
-}
-
-/// NOTE: FNV-1a 64 over the canonical path, reinterpreted as signed INTEGER;
-/// duplicated here until P09 lands the shared qid module, then converge there.
-/// 路径的 FNV-1a 64（按有符号 INTEGER 解释）；P09 共享 qid 模块落地后收敛到彼处。
-fn fnv1a64_signed(path: String) -> Int {
-  let hash = fnv1a64_loop(bit_array.from_string(path), fnv_offset)
-  case hash >= sign64 {
-    True -> hash - two64
-    False -> hash
-  }
-}
-
-fn fnv1a64_loop(bytes: BitArray, acc: Int) -> Int {
-  case bytes {
-    <<byte:8, rest:bytes>> -> {
-      let mixed = int.bitwise_exclusive_or(acc, byte)
-      let multiplied = mixed * fnv_prime
-      let truncated = int.bitwise_and(multiplied, mask64)
-      fnv1a64_loop(rest, truncated)
-    }
-    _ -> acc
-  }
 }

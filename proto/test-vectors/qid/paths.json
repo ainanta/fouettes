@@ -1,0 +1,35 @@
+{
+  "hash_vectors": [
+    { "input": "", "hash": "cbf29ce484222325" },
+    { "input": "hello", "hash": "a430d84680aabd0b" },
+    { "input": "/", "hash": "af63a24c860189fe" },
+    { "input": "/svc/web/ctl/deploy", "hash": "f199cc21531eca4f" },
+    { "input": "/svc/数据库/ctl/部署", "hash": "5510dc9e755e3b9c" },
+    { "input": "/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/very-long/status", "hash": "06901b94dfda7c40" }
+  ],
+  "canonical_paths": [
+    "/",
+    "/svc",
+    "/svc/web/ctl/deploy",
+    "/svc/数据库/ctl/部署",
+    "/svc/.well-known",
+    "/svc/..data"
+  ],
+  "invalid_paths": [
+    "",
+    "svc/web",
+    "//svc",
+    "/svc//web",
+    "/svc/./web",
+    "/svc/../web",
+    "/svc/",
+    ".",
+    ".."
+  ],
+  "qid_vector": {
+    "path": "a430d84680aabd0b",
+    "type": 0,
+    "version": 7,
+    "hex": "a364706174681ba430d84680aabd0b6474797065006776657273696f6e07"
+  }
+}

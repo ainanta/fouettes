@@ -74,6 +74,8 @@ intent = {
 
 **qid**：`qid.path = FNV-1a 64(canonical path)`，纯函数、无状态、重启免恢复；`type` 来自骨架/注册表；`version` 为登记项单调计数（SQLite 持久化），成功 Twrite 后 +1。采用路径哈希而非持久化 id 的理由：系统无 rename、无硬链接，哈希的失效场景不存在；纯函数意味着重启不需要恢复任何映射表。可读形式即路径本身；`fouettes qid <path>` CLI 打印三元组，审计中 path 与 qid 并排存储。readdir 以 `ORDER BY name` 保证稳定顺序。
 
+canonical path 采用严格校验而非静默改写：根路径为 `/`；其余路径必须以一个 `/` 开头，不得包含空段、重复 `/`、`.`/`..` 段或末尾 `/`。哈希输入是路径的 UTF-8 原始字节，不做 Unicode 归一化。QID 的确定性 CBOR 形式固定为 `{"path": uint, "type": uint, "version": uint}`；普通文件 `type=0`，目录 `type=0x80`，`version` 为 u32。未写入路径的版本读取为 0，首次成功写入后为 1；版本只能通过原子 `bump_on_write` 递增。CLI 的本地计算命令没有骨架/注册表与 SQLite 上下文，输出的 `type=0/version=0` 仅是离线三元组默认值，不代表 Hub 已解析或持久化该路径。
+
 ### 3.2 动词注册表 DDL（可逆性约束的数据库形态）
 
 ```sql
