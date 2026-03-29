@@ -1,0 +1,23 @@
+{
+  "description": "三个 uint 字段均覆盖 u64 上界。",
+  "message": "intent",
+  "decoded": {
+    "intent_id": "0000000001041061050R3GG28A",
+    "goal_id": "goal-max-int",
+    "fencing_token": 18446744073709551615,
+    "idempotency_key": "idempotency-max-int",
+    "verb": "boundary",
+    "target": "/svc/boundary",
+    "args": {
+      "$bytes": "f5"
+    },
+    "deadline": 18446744073709551615,
+    "saga": {
+      "step": 18446744073709551615,
+      "compensation": [
+        "compensate-max"
+      ]
+    }
+  },
+  "hex": "a9646172677341f56473616761a264737465701bffffffffffffffff6c636f6d70656e736174696f6e816e636f6d70656e736174652d6d6178647665726268626f756e64617279667461726765746d2f7376632f626f756e6461727967676f616c5f69646c676f616c2d6d61782d696e7468646561646c696e651bffffffffffffffff69696e74656e745f6964500000000000010102030405060708090a6d66656e63696e675f746f6b656e1bffffffffffffffff6f6964656d706f74656e63795f6b6579736964656d706f74656e63792d6d61782d696e74"
+}

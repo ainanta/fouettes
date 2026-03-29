@@ -1,0 +1,56 @@
+; NOTE: hub-to-agent work order; all maps use deterministic CBOR from docs/cbor-determinism.md. Hub 下发给 agent 的工作指令；所有 map 使用 docs/cbor-determinism.md 定义的确定性 CBOR。
+intent = {
+  ; NOTE: 16-byte binary ULID identifying this intent. 标识本 intent 的 16 字节二进制 ULID。
+  intent_id: bytes .size 16,
+  ; NOTE: goal correlation identifier assigned by the hub. Hub 分配的 goal 关联标识。
+  goal_id: text,
+  ; NOTE: monotonically increasing sequence from the hub identity layer; stale tokens are rejected by the agent. Hub 身份层单调递增的序号；agent 拒绝过期 token。
+  fencing_token: uint,
+  ; NOTE: globally unique execution key used for exactly-once result lookup. 用于恰好一次结果查询的全局唯一执行键。
+  idempotency_key: text,
+  ; NOTE: registered verb name; this contract does not execute it. 已注册动词名称；本契约不负责执行。
+  verb: text,
+  ; NOTE: canonical target text such as /svc/web. 规范目标文本，例如 /svc/web。
+  target: text,
+  ; NOTE: opaque deterministic-CBOR argument bytes; the codec does not re-encode them. 不透明的确定性 CBOR 参数字节；编解码器不重新编码。
+  args: bytes,
+  ; NOTE: unsigned deadline value assigned by the hub; the codec applies no clock conversion. Hub 分配的无符号 deadline 值；编解码器不做时钟转换。
+  deadline: uint,
+  ; NOTE: M0 carries saga structure only; multi-node execution starts in M1. M0 仅承载 saga 结构；多节点执行在 M1 启用。
+  saga: saga,
+}
+
+saga = {
+  ; NOTE: saga step assigned by the hub, transported without interpretation. Hub 分配的 saga 步序号，传输时不作解释。
+  step: uint,
+  ; NOTE: non-empty ordered compensation verb list; empty lists are not representable. 非空有序补偿动词列表；不允许空列表。
+  compensation: [+ text],
+}
+
+; NOTE: agent-to-hub response; exactly one of the three closed shapes is valid. Agent 返回 hub 的响应；三种封闭结构必须且只能匹配一种。
+intent-response = intent-ack / intent-result / intent-uncertain
+
+intent-ack = {
+  ; NOTE: identifier of the acknowledged intent. 被确认 intent 的标识。
+  intent_id: bytes .size 16,
+  ; NOTE: sent only after the received journal entry is durable. 仅在 received journal 条目持久化后发送。
+  status: "ack",
+}
+
+intent-result = {
+  ; NOTE: identifier of the completed intent. 已完成 intent 的标识。
+  intent_id: bytes .size 16,
+  ; NOTE: terminal successful result discriminator. 成功终态判别值。
+  status: "result",
+  ; NOTE: original result CBOR bytes, including cached results; never decoded or re-encoded here. 原始结果 CBOR 字节，包括缓存结果；此处不解码或重编码。
+  result: bytes,
+}
+
+intent-uncertain = {
+  ; NOTE: identifier of the intent whose execution outcome is unknown. 执行结果未知的 intent 标识。
+  intent_id: bytes .size 16,
+  ; NOTE: terminal uncertainty discriminator; automatic compensation must stop. 不确定终态判别值；必须停止自动补偿。
+  status: "uncertain",
+  ; NOTE: diagnostic text for human review, not a secret-bearing execution log. 供人工审查的诊断文本，不得携带机密执行日志。
+  reason: text,
+}

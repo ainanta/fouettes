@@ -1,0 +1,10 @@
+{
+  "description": "uncertain 包含人工审查原因。",
+  "message": "response",
+  "decoded": {
+    "intent_id": "4000000000BAJW6F0FY3GQX0CS",
+    "status": "uncertain",
+    "reason": "executed 后进程退出，执行结果未知"
+  },
+  "hex": "a366726561736f6e782d657865637574656420e5908ee8bf9be7a88be98080e587baefbc8ce689a7e8a18ce7bb93e69e9ce69caae79fa56673746174757369756e6365727461696e69696e74656e745f6964508000000000005aa5c33c0ff0e17e8199"
+}

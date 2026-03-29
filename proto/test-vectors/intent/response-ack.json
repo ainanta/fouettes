@@ -1,0 +1,9 @@
+{
+  "description": "ACK 仅关联 intent，不携带结果。",
+  "message": "response",
+  "decoded": {
+    "intent_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    "status": "ack"
+  },
+  "hex": "a2667374617475736361636b69696e74656e745f69645001563e3ab5d3d6764c61efb99302bd5b"
+}

@@ -1,0 +1,24 @@
+{
+  "description": "中文、重音字符与 emoji 文本。",
+  "message": "intent",
+  "decoded": {
+    "intent_id": "01H45BSQQHZZQDVK5VNACRGXV6",
+    "goal_id": "目标-部署-🚀",
+    "fencing_token": 42,
+    "idempotency_key": "幂等键-é-0003",
+    "verb": "部署",
+    "target": "/svc/网页",
+    "args": {
+      "$bytes": "66e983a8e7bdb2"
+    },
+    "deadline": 1700000000123,
+    "saga": {
+      "step": 2,
+      "compensation": [
+        "回滚",
+        "vérifier"
+      ]
+    }
+  },
+  "hex": "a964617267734766e983a8e7bdb26473616761a26473746570026c636f6d70656e736174696f6e8266e59b9ee6bb9a6976c3a9726966696572647665726266e983a8e7bdb2667461726765746b2f7376632fe7bd91e9a1b567676f616c5f696472e79baee6a0872de983a8e7bdb22df09f9a8068646561646c696e651b0000018bcfe5687b69696e74656e745f69645001890abcdef1ffeeddccbbaa998877666d66656e63696e675f746f6b656e182a6f6964656d706f74656e63795f6b657971e5b982e7ad89e994ae2dc3a92d30303033"
+}

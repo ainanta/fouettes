@@ -1,0 +1,24 @@
+{
+  "description": "参数作为不透明 CBOR 字节承载。",
+  "message": "intent",
+  "decoded": {
+    "intent_id": "01ARZ3NE6H000G40R40M30E209",
+    "goal_id": "goal-cbor",
+    "fencing_token": 1,
+    "idempotency_key": "config:web:0002",
+    "verb": "configure",
+    "target": "/svc/web",
+    "args": {
+      "$bytes": "a261610161628201f5"
+    },
+    "deadline": 1700000000000,
+    "saga": {
+      "step": 1,
+      "compensation": [
+        "restore",
+        "verify"
+      ]
+    }
+  },
+  "hex": "a9646172677349a261610161628201f56473616761a26473746570016c636f6d70656e736174696f6e8267726573746f726566766572696679647665726269636f6e66696775726566746172676574682f7376632f77656267676f616c5f696469676f616c2d63626f7268646561646c696e651b0000018bcfe5680069696e74656e745f69645001563e3ab8d1000102030405060708096d66656e63696e675f746f6b656e016f6964656d706f74656e63795f6b65796f636f6e6669673a7765623a30303032"
+}

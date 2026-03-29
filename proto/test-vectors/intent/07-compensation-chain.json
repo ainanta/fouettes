@@ -1,0 +1,25 @@
+{
+  "description": "多项补偿保持声明顺序。",
+  "message": "intent",
+  "decoded": {
+    "intent_id": "01FW00000120G30G2GC1R81450",
+    "goal_id": "goal-saga",
+    "fencing_token": 99,
+    "idempotency_key": "saga-chain-0007",
+    "verb": "deploy",
+    "target": "/svc/chain",
+    "args": {
+      "$bytes": "a1636b65796576616c7565"
+    },
+    "deadline": 2000,
+    "saga": {
+      "step": 3,
+      "compensation": [
+        "stop-new",
+        "restore-previous",
+        "probe-old"
+      ]
+    }
+  },
+  "hex": "a964617267734ba1636b65796576616c75656473616761a26473746570036c636f6d70656e736174696f6e836873746f702d6e657770726573746f72652d70726576696f75736970726f62652d6f6c646476657262666465706c6f79667461726765746a2f7376632f636861696e67676f616c5f696469676f616c2d7361676168646561646c696e651907d069696e74656e745f696450017f00000001102030405060708090a06d66656e63696e675f746f6b656e18636f6964656d706f74656e63795f6b65796f736167612d636861696e2d30303037"
+}

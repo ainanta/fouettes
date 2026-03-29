@@ -25,6 +25,10 @@ pub const vector_dir = "../proto/test-vectors/cbor"
 /// 跨语言 fixture：由文档化固定种子生成器产出的 1000 行 hex（见 docs/cbor-determinism.md）。
 pub const cross_lang_hex_file = "../proto/test-vectors/cbor/cross-lang-1000.hex"
 
+/// Shared Intent and response golden vectors, one JSON file per case.
+/// 共享 Intent 与响应 golden 向量，每文件一个用例。
+pub const intent_vector_dir = "../proto/test-vectors/intent"
+
 /// Summary: one loaded vector file.
 /// 一个已加载的向量文件。
 pub type Vector {
