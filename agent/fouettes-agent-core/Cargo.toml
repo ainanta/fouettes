@@ -8,4 +8,5 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-fouettes-proto = { path = "../../proto" }
+# NOTE: pure logic excludes the optional asynchronous frame transport. 纯逻辑层排除可选异步帧传输。
+fouettes-proto = { path = "../../proto", default-features = false }

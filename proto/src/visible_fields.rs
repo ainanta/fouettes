@@ -27,6 +27,58 @@ pub const SAGA_VISIBLE_FIELDS: [&str; 2] = ["step", "compensation"];
 /// ACK、result 与 uncertain 响应中可见字段的并集。
 pub const INTENT_RESPONSE_VISIBLE_FIELDS: [&str; 4] = ["intent_id", "status", "result", "reason"];
 
+/// Summary: executor registration fields visible on the child-to-agent boundary.
+/// 子进程到 agent 边界可见的 executor 注册字段。
+pub const EXECUTOR_REGISTER_VISIBLE_FIELDS: [&str; 5] = [
+    "protocol_version",
+    "type",
+    "executor",
+    "executor_version",
+    "verbs",
+];
+
+/// Summary: invocation fields visible on the agent-to-executor boundary.
+/// agent 到 executor 边界可见的调用字段。
+pub const EXECUTOR_INVOKE_VISIBLE_FIELDS: [&str; 7] = [
+    "protocol_version",
+    "type",
+    "intent_id",
+    "verb",
+    "target",
+    "args",
+    "deadline",
+];
+
+/// Summary: progress fields visible on the child-to-agent boundary.
+/// 子进程到 agent 边界可见的进度字段。
+pub const EXECUTOR_PROGRESS_VISIBLE_FIELDS: [&str; 5] = [
+    "protocol_version",
+    "type",
+    "intent_id",
+    "percent",
+    "message",
+];
+
+/// Summary: union of success and failure fields visible in executor results.
+/// executor 结果中成功与失败可见字段的并集。
+pub const EXECUTOR_RESULT_VISIBLE_FIELDS: [&str; 6] = [
+    "protocol_version",
+    "type",
+    "intent_id",
+    "status",
+    "output",
+    "error",
+];
+
+/// Summary: structured error fields visible inside a failed executor result.
+/// 失败 executor 结果内可见的结构化错误字段。
+pub const EXECUTOR_ERROR_VISIBLE_FIELDS: [&str; 2] = ["code", "message"];
+
+/// Summary: health report fields visible on the child-to-agent boundary.
+/// 子进程到 agent 边界可见的健康报告字段。
+pub const EXECUTOR_HEALTH_VISIBLE_FIELDS: [&str; 4] =
+    ["protocol_version", "type", "status", "message"];
+
 /// Summary: reports whether a field is visible for the named protocol object.
 /// 判断指定协议对象的字段是否可见。
 /// Invariants: unknown objects and fields are denied by default.
@@ -37,6 +89,12 @@ pub fn is_field_visible(object: &str, field: &str) -> bool {
         "intent" => INTENT_VISIBLE_FIELDS.contains(&field),
         "saga" => SAGA_VISIBLE_FIELDS.contains(&field),
         "intent_response" => INTENT_RESPONSE_VISIBLE_FIELDS.contains(&field),
+        "executor_register" => EXECUTOR_REGISTER_VISIBLE_FIELDS.contains(&field),
+        "executor_invoke" => EXECUTOR_INVOKE_VISIBLE_FIELDS.contains(&field),
+        "executor_progress" => EXECUTOR_PROGRESS_VISIBLE_FIELDS.contains(&field),
+        "executor_result" => EXECUTOR_RESULT_VISIBLE_FIELDS.contains(&field),
+        "executor_error" => EXECUTOR_ERROR_VISIBLE_FIELDS.contains(&field),
+        "executor_health" => EXECUTOR_HEALTH_VISIBLE_FIELDS.contains(&field),
         _ => false,
     }
 }
@@ -52,6 +110,25 @@ mod tests {
         }
         assert!(!is_field_visible("qid", "internal"));
         assert!(!is_field_visible("unknown", "path"));
+    }
+
+    #[test]
+    fn executor_fields_are_visible_but_unregistered_fields_are_denied() {
+        for (object, fields) in [
+            ("executor_register", &EXECUTOR_REGISTER_VISIBLE_FIELDS[..]),
+            ("executor_invoke", &EXECUTOR_INVOKE_VISIBLE_FIELDS[..]),
+            ("executor_progress", &EXECUTOR_PROGRESS_VISIBLE_FIELDS[..]),
+            ("executor_result", &EXECUTOR_RESULT_VISIBLE_FIELDS[..]),
+            ("executor_error", &EXECUTOR_ERROR_VISIBLE_FIELDS[..]),
+            ("executor_health", &EXECUTOR_HEALTH_VISIBLE_FIELDS[..]),
+        ] {
+            for field in fields {
+                assert!(is_field_visible(object, field));
+            }
+            assert!(!is_field_visible(object, "internal"));
+        }
+        assert!(!is_field_visible("executor_invoke", "executor_version"));
+        assert!(!is_field_visible("executor_error", "output"));
     }
 
     #[test]

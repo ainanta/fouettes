@@ -1,0 +1,12 @@
+{
+  "description": "Gleam reference executor registers two unique verbs with protocol v1",
+  "message": "register",
+  "decoded": {
+    "protocol_version": 1,
+    "type": "register",
+    "executor": "gleam-ref",
+    "executor_version": "0.1.0",
+    "verbs": ["demo.echo", "demo.undo"]
+  },
+  "hex": "a56474797065687265676973746572657665726273826964656d6f2e6563686f6964656d6f2e756e646f686578656375746f7269676c65616d2d726566706578656375746f725f76657273696f6e65302e312e307070726f746f636f6c5f76657273696f6e01"
+}

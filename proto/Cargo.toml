@@ -7,9 +7,15 @@ authors.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[dependencies]
+[features]
+default = ["executor-io"]
+executor-io = ["dep:tokio"]
 
-# NOTE: zero third-party runtime dependencies by design; test-only deps below. 设计上零第三方运行时依赖；以下为纯测试依赖。
+[dependencies]
+# NOTE: optional transport adapter; pure-logic consumers disable default features. 可选传输适配器；纯逻辑消费者关闭默认特性。
+tokio = { version = "1", features = ["io-util"], optional = true }
+
 [dev-dependencies]
 proptest = "1"
 serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros"] }

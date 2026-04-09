@@ -1,0 +1,12 @@
+{
+  "description": "Successful result carries opaque CBOR output and no failure payload",
+  "message": "result",
+  "decoded": {
+    "protocol_version": 1,
+    "type": "result",
+    "intent_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    "status": "success",
+    "output": {"$bytes": "a1626f6b01"}
+  },
+  "hex": "a5647479706566726573756c74666f757470757445a1626f6b0166737461747573677375636365737369696e74656e745f69645001563e3ab5d3d6764c61efb99302bd5b7070726f746f636f6c5f76657273696f6e01"
+}

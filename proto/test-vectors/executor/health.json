@@ -1,0 +1,11 @@
+{
+  "description": "Healthy executor reports ready status without embedding a timestamp",
+  "message": "health",
+  "decoded": {
+    "protocol_version": 1,
+    "type": "health",
+    "status": "ok",
+    "message": "ready"
+  },
+  "hex": "a46474797065666865616c746866737461747573626f6b676d6573736167656572656164797070726f746f636f6c5f76657273696f6e01"
+}

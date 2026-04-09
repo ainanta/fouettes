@@ -1,0 +1,12 @@
+{
+  "description": "Progress reports an integer percentage for the correlated invocation",
+  "message": "progress",
+  "decoded": {
+    "protocol_version": 1,
+    "type": "progress",
+    "intent_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    "percent": 25,
+    "message": "rendered configuration"
+  },
+  "hex": "a564747970656870726f6772657373676d6573736167657672656e646572656420636f6e66696775726174696f6e6770657263656e74181969696e74656e745f69645001563e3ab5d3d6764c61efb99302bd5b7070726f746f636f6c5f76657273696f6e01"
+}

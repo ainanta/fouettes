@@ -1,0 +1,14 @@
+{
+  "description": "Invocation carries a binary ULID, opaque CBOR arguments and an absolute deadline",
+  "message": "invoke",
+  "decoded": {
+    "protocol_version": 1,
+    "type": "invoke",
+    "intent_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    "verb": "demo.echo",
+    "target": "/svc/web",
+    "args": {"$bytes": "a1616101"},
+    "deadline": 1800000000000
+  },
+  "hex": "a7646172677344a1616101647479706566696e766f6b6564766572626964656d6f2e6563686f66746172676574682f7376632f77656268646561646c696e651b000001a3185c500069696e74656e745f69645001563e3ab5d3d6764c61efb99302bd5b7070726f746f636f6c5f76657273696f6e01"
+}
