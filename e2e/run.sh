@@ -1,5 +1,6 @@
 #!/bin/sh
-# NOTE: e2e harness placeholder: real scenarios land with the hub/agent modules. e2e harness 空壳：真实场景随 hub/agent 模块落地。
+# NOTE: real-byte scenarios run through the same serial gate as unit tests. 真实字节场景与单元测试进入同一串行质量门。
 set -eu
 
-echo "e2e: harness placeholder, no scenarios yet"
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+python3 "$repo_root/e2e/ninep_server_test.py"

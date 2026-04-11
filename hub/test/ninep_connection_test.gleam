@@ -1,0 +1,161 @@
+//// Connection-state and operation-dispatch tests for the 9P skeleton.
+//// 9P 骨架的连接状态与操作分派测试。
+
+import gleam/list
+import ninep/connection.{Outcome}
+import ninep/wire
+import qid
+
+pub fn version_when_valid_negotiates_within_server_bounds_test() {
+  let initial = connection.new_state()
+  let low = connection.handle_request(initial, version(65_540))
+  assert low.response
+    == wire.VersionReply(tag: 1, msize: 65_540, version: "9P2000.L")
+  assert !low.close
+  assert connection.msize(low.state) == 65_540
+
+  let high = connection.handle_request(initial, version(1_000_000))
+  assert high.response
+    == wire.VersionReply(tag: 1, msize: 131_072, version: "9P2000.L")
+  assert connection.msize(high.state) == 131_072
+}
+
+pub fn version_when_protocol_differs_returns_unknown_and_closes_test() {
+  let outcome =
+    connection.handle_request(
+      connection.new_state(),
+      wire.Version(tag: 9, msize: 65_540, version: "9P2000"),
+    )
+  assert outcome.response
+    == wire.VersionReply(tag: 9, msize: 65_540, version: "unknown")
+  assert outcome.close
+}
+
+pub fn version_when_msize_is_below_minimum_rejects_and_closes_test() {
+  let outcome =
+    connection.handle_request(connection.new_state(), version(65_539))
+  assert outcome.response == wire.ErrorReply(tag: 1, errno: 22)
+  assert outcome.close
+}
+
+pub fn request_before_version_when_received_is_rejected_test() {
+  let outcome = connection.handle_request(connection.new_state(), clunk(1))
+  assert outcome.response == wire.ErrorReply(tag: 1, errno: 71)
+  assert outcome.close
+}
+
+pub fn attach_and_clunk_when_fid_is_live_update_only_local_state_test() {
+  let state = negotiated_state()
+  let attached = connection.handle_request(state, attach(7))
+  let assert Ok(root_qid) = qid.from_path("/", qid.Directory, 0)
+  assert attached.response == wire.AttachReply(tag: 2, qid: root_qid)
+  assert connection.fid_count(attached.state) == 1
+  assert connection.fid_count(state) == 0
+
+  let clunked = connection.handle_request(attached.state, clunk(7))
+  assert clunked.response == wire.ClunkReply(tag: 1)
+  assert connection.fid_count(clunked.state) == 0
+}
+
+pub fn attach_when_fid_or_view_is_invalid_rejects_without_mutation_test() {
+  let attached = connection.handle_request(negotiated_state(), attach(7))
+  let duplicate = connection.handle_request(attached.state, attach(7))
+  assert duplicate.response == wire.ErrorReply(tag: 2, errno: 17)
+  assert connection.fid_count(duplicate.state) == 1
+
+  let other_view =
+    connection.handle_request(
+      negotiated_state(),
+      wire.Attach(
+        tag: 3,
+        fid: 8,
+        auth_fid: 0xFFFF_FFFF,
+        user: "root",
+        root: "private",
+        numeric_user: 0,
+      ),
+    )
+  assert other_view.response == wire.ErrorReply(tag: 3, errno: 22)
+  assert connection.fid_count(other_view.state) == 0
+}
+
+pub fn clunk_when_fid_is_unknown_returns_ebadf_test() {
+  let outcome = connection.handle_request(negotiated_state(), clunk(404))
+  assert outcome.response == wire.ErrorReply(tag: 1, errno: 9)
+}
+
+pub fn namespace_routes_before_projection_return_enoent_test() {
+  let state = negotiated_state()
+  let requests = [
+    wire.Walk(tag: 1, fid: 0, new_fid: 1, names: ["svc"]),
+    wire.Read(tag: 2, fid: 0, offset: 0, count: 10),
+    wire.Write(tag: 3, fid: 0, offset: 0, data: <<1, 2, 3>>),
+    wire.Getattr(tag: 4, fid: 0, request_mask: 0x7FF),
+  ]
+  list.each(requests, fn(request) {
+    let tag = case request {
+      wire.Walk(tag:, ..)
+      | wire.Read(tag:, ..)
+      | wire.Write(tag:, ..)
+      | wire.Getattr(tag:, ..) -> tag
+      _ -> 0
+    }
+    let outcome = connection.handle_request(state, request)
+    assert outcome.response == wire.ErrorReply(tag:, errno: 2)
+    assert !outcome.close
+  })
+}
+
+pub fn unsupported_operations_when_dispatched_return_eopnotsupp_test() {
+  let state = negotiated_state()
+  let opcodes = [8, 12, 14, 16, 30, 32, 52, 54, 58, 124, 126, 255]
+  list.each(opcodes, fn(opcode) {
+    let outcome =
+      connection.handle_request(state, wire.Unsupported(tag: opcode, opcode:))
+    assert outcome.response == wire.ErrorReply(tag: opcode, errno: 95)
+  })
+}
+
+pub fn version_when_repeated_clears_connection_fids_test() {
+  let attached = connection.handle_request(negotiated_state(), attach(7))
+  let reset = connection.handle_request(attached.state, version(65_540))
+  assert connection.fid_count(reset.state) == 0
+}
+
+pub fn malformed_frame_when_dispatched_returns_einval_with_tag_test() {
+  let outcome =
+    connection.handle_frame(negotiated_state(), <<
+      8:little-size(32),
+      120,
+      0x34,
+      0x12,
+      0,
+    >>)
+  assert outcome.response == wire.ErrorReply(tag: 0x1234, errno: 22)
+  assert !outcome.close
+}
+
+fn version(msize: Int) -> wire.Request {
+  wire.Version(tag: 1, msize:, version: "9P2000.L")
+}
+
+fn attach(fid: Int) -> wire.Request {
+  wire.Attach(
+    tag: 2,
+    fid:,
+    auth_fid: 0xFFFF_FFFF,
+    user: "root",
+    root: "/",
+    numeric_user: 0,
+  )
+}
+
+fn clunk(fid: Int) -> wire.Request {
+  wire.Clunk(tag: 1, fid:)
+}
+
+fn negotiated_state() -> connection.State {
+  let Outcome(state:, ..) =
+    connection.handle_request(connection.new_state(), version(65_540))
+  state
+}
