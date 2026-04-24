@@ -3,9 +3,14 @@
 
 import gleam/bit_array
 import gleam/dict.{type Dict}
+import gleam/int
+import gleam/list
 import gleam/option.{type Option, None}
+import gleam/string
+import namespace/projection
 import ninep/wire
 import qid
+import store/connection as store_connection
 
 const no_fid = 0xFFFF_FFFF
 
@@ -17,6 +22,8 @@ const e_badf = 9
 
 const e_exist = 17
 
+const e_notdir = 20
+
 const e_inval = 22
 
 const e_proto = 71
@@ -25,17 +32,26 @@ const e_not_supported = 95
 
 const max_write_body = 65_536
 
+const getattr_all = 0x3FFF
+
 /// Summary: fid state; open mode remains unset until a future open operation.
 /// fid 状态；open mode 在未来的 open 操作出现前保持未设置。
 pub type Fid {
   Fid(path: String, qid: qid.Qid, open_mode: Option(Int))
 }
 
-/// Summary: connection-local protocol state. 连接本地协议状态。
+/// Summary: connection-local protocol state and its exclusively owned store.
+/// 连接本地协议状态及其独占拥有的存储句柄。
 /// Invariants: fids are never shared between connections; msize is bounded by
 /// the negotiated value. fid 不跨连接共享；msize 不超过协商值。
 pub opaque type State {
-  State(fids: Dict(Int, Fid), negotiated: Bool, msize: Int)
+  State(
+    store: store_connection.Store,
+    services: projection.ServiceSource,
+    fids: Dict(Int, Fid),
+    negotiated: Bool,
+    msize: Int,
+  )
 }
 
 /// Summary: one dispatch result and whether the connection must close.
@@ -44,10 +60,36 @@ pub type Outcome {
   Outcome(state: State, response: wire.Response, close: Bool)
 }
 
-/// Summary: constructs unnegotiated state with no fids.
-/// 构造无 fid 的未协商状态。
-pub fn new_state() -> State {
-  State(fids: dict.new(), negotiated: False, msize: wire.max_msize)
+/// Summary: constructs unnegotiated state with no fids and an owned store.
+/// 使用独占存储句柄构造无 fid 的未协商状态。
+pub fn new_state(store: store_connection.Store) -> State {
+  new_state_with_services(store, projection.list_services)
+}
+
+/// Summary: construct state with an explicit live service source.
+/// 使用显式实时服务来源构造状态。
+/// Invariants: the source is invoked on demand and never used as a cached tree.
+/// 不变量：来源按需调用，不得用作缓存树。
+pub fn new_state_with_services(
+  store: store_connection.Store,
+  services: projection.ServiceSource,
+) -> State {
+  State(
+    store:,
+    services:,
+    fids: dict.new(),
+    negotiated: False,
+    msize: wire.max_msize,
+  )
+}
+
+/// Summary: close the store owned by this connection state.
+/// 关闭此连接状态拥有的存储句柄。
+/// Side effects: closes SQLite; the state must not be used afterwards.
+/// 副作用：关闭 SQLite；此后不得再使用该状态。
+pub fn close_state(state: State) -> Nil {
+  let _ = store_connection.close(state.store)
+  Nil
 }
 
 /// Summary: returns the current receive-size limit. 返回当前接收大小上限。
@@ -69,8 +111,8 @@ pub fn handle_frame(state: State, frame: BitArray) -> Outcome {
   }
 }
 
-/// Summary: dispatches a typed request without performing namespace I/O.
-/// 分派类型化请求，不执行命名空间 IO。
+/// Summary: dispatches a typed request against the live namespace projection.
+/// 根据实时命名空间投影分派类型化请求。
 pub fn handle_request(state: State, request: wire.Request) -> Outcome {
   case request {
     wire.Version(..) -> handle_version(state, request)
@@ -89,7 +131,7 @@ fn handle_version(state: State, request: wire.Request) -> Outcome {
       case version == wire.protocol_version {
         False ->
           close_with(
-            new_state(),
+            new_state_with_services(state.store, state.services),
             wire.VersionReply(
               tag:,
               msize: wire.min_msize,
@@ -99,7 +141,10 @@ fn handle_version(state: State, request: wire.Request) -> Outcome {
         True ->
           case requested < wire.min_msize {
             True ->
-              close_with(new_state(), wire.ErrorReply(tag:, errno: e_inval))
+              close_with(
+                new_state_with_services(state.store, state.services),
+                wire.ErrorReply(tag:, errno: e_inval),
+              )
             False -> {
               let negotiated = case requested < wire.max_msize {
                 True -> requested
@@ -107,6 +152,8 @@ fn handle_version(state: State, request: wire.Request) -> Outcome {
               }
               Outcome(
                 state: State(
+                  store: state.store,
+                  services: state.services,
                   fids: dict.new(),
                   negotiated: True,
                   msize: negotiated,
@@ -130,8 +177,12 @@ fn handle_negotiated(state: State, request: wire.Request) -> Outcome {
     wire.Attach(tag:, fid:, auth_fid:, root:, ..) ->
       handle_attach(state, tag, fid, auth_fid, root)
     wire.Clunk(tag:, fid:) -> handle_clunk(state, tag, fid)
-    wire.Walk(tag:, ..) | wire.Read(tag:, ..) | wire.Getattr(tag:, ..) ->
-      reply(state, wire.ErrorReply(tag:, errno: e_noent))
+    wire.Walk(tag:, fid:, new_fid:, names:) ->
+      handle_walk(state, tag, fid, new_fid, names)
+    wire.Read(tag:, fid:, offset:, count:) ->
+      handle_read(state, tag, fid, offset, count)
+    wire.Getattr(tag:, fid:, request_mask:) ->
+      handle_getattr(state, tag, fid, request_mask)
     wire.Write(tag:, data:, ..) ->
       case bit_array.byte_size(data) > max_write_body {
         True -> reply(state, wire.ErrorReply(tag:, errno: e_inval))
@@ -156,18 +207,249 @@ fn handle_attach(
       case dict.has_key(state.fids, fid) {
         True -> reply(state, wire.ErrorReply(tag:, errno: e_exist))
         False ->
-          case qid.from_path("/", qid.Directory, 0) {
+          case
+            projection.resolve_from(
+              store: state.store,
+              services: state.services,
+              path: "/",
+            )
+          {
             Error(_) -> reply(state, wire.ErrorReply(tag:, errno: e_io))
-            Ok(root_qid) -> {
-              let entry = Fid(path: "/", qid: root_qid, open_mode: None)
+            Ok(root) -> {
+              let entry = Fid(path: "/", qid: root.qid, open_mode: None)
               let fids = dict.insert(state.fids, fid, entry)
               Outcome(
                 state: State(..state, fids:),
-                response: wire.AttachReply(tag:, qid: root_qid),
+                response: wire.AttachReply(tag:, qid: root.qid),
                 close: False,
               )
             }
           }
+      }
+  }
+}
+
+fn handle_walk(
+  state: State,
+  tag: Int,
+  fid: Int,
+  new_fid: Int,
+  names: List(String),
+) -> Outcome {
+  case dict.get(state.fids, fid) {
+    Error(Nil) -> reply(state, wire.ErrorReply(tag:, errno: e_badf))
+    Ok(source) ->
+      case dict.has_key(state.fids, new_fid) {
+        True -> reply(state, wire.ErrorReply(tag:, errno: e_exist))
+        False -> walk_names(state, tag, new_fid, source, names, [])
+      }
+  }
+}
+
+fn walk_names(
+  state: State,
+  tag: Int,
+  new_fid: Int,
+  current: Fid,
+  names: List(String),
+  walked_qids: List(qid.Qid),
+) -> Outcome {
+  case names {
+    [] -> {
+      let entry = current
+      let fids = dict.insert(state.fids, new_fid, entry)
+      Outcome(
+        state: State(..state, fids:),
+        response: wire.WalkReply(tag:, qids: list.reverse(walked_qids)),
+        close: False,
+      )
+    }
+    [name, ..rest] -> {
+      let valid_name =
+        name != "" && name != "." && name != ".." && !string.contains(name, "/")
+      case valid_name && qid.qid_type(current.qid) == qid.Directory {
+        False -> {
+          let errno = case qid.qid_type(current.qid) {
+            qid.Directory -> e_noent
+            qid.File -> e_notdir
+          }
+          walk_error(state, tag, walked_qids, errno)
+        }
+        True -> {
+          let path = child_path(current.path, name)
+          case
+            projection.resolve_from(
+              store: state.store,
+              services: state.services,
+              path:,
+            )
+          {
+            Error(error) ->
+              walk_error(state, tag, walked_qids, projection_errno(error))
+            Ok(child) -> {
+              let next = Fid(path:, qid: child.qid, open_mode: None)
+              walk_names(state, tag, new_fid, next, rest, [
+                child.qid,
+                ..walked_qids
+              ])
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn walk_error(
+  state: State,
+  tag: Int,
+  walked_qids: List(qid.Qid),
+  errno: Int,
+) -> Outcome {
+  case walked_qids {
+    [] -> reply(state, wire.ErrorReply(tag:, errno:))
+    _ -> reply(state, wire.WalkReply(tag:, qids: list.reverse(walked_qids)))
+  }
+}
+
+fn handle_read(
+  state: State,
+  tag: Int,
+  fid: Int,
+  offset: Int,
+  requested_count: Int,
+) -> Outcome {
+  case dict.get(state.fids, fid) {
+    Error(Nil) -> reply(state, wire.ErrorReply(tag:, errno: e_badf))
+    Ok(fid_entry) -> {
+      let count = int.min(requested_count, state.msize - 11)
+      case
+        projection.resolve_from(
+          store: state.store,
+          services: state.services,
+          path: fid_entry.path,
+        )
+      {
+        Error(error) ->
+          reply(state, wire.ErrorReply(tag:, errno: projection_errno(error)))
+        Ok(entry) ->
+          case entry.kind {
+            projection.File ->
+              reply(
+                state,
+                wire.ReadReply(
+                  tag:,
+                  data: slice_bytes(entry.content, offset, count),
+                ),
+              )
+            projection.Directory ->
+              case
+                projection.read_directory_from(
+                  store: state.store,
+                  services: state.services,
+                  path: entry.path,
+                )
+              {
+                Error(error) ->
+                  reply(
+                    state,
+                    wire.ErrorReply(tag:, errno: projection_errno(error)),
+                  )
+                Ok(children) -> {
+                  let data = encode_directory_page(children, offset, count)
+                  reply(state, wire.ReadReply(tag:, data:))
+                }
+              }
+          }
+      }
+    }
+  }
+}
+
+fn encode_directory_page(
+  children: List(projection.Child),
+  offset: Int,
+  count: Int,
+) -> BitArray {
+  list.drop(children, offset)
+  |> encode_directory_entries(offset, count, <<>>)
+}
+
+fn encode_directory_entries(
+  children: List(projection.Child),
+  offset: Int,
+  count: Int,
+  encoded: BitArray,
+) -> BitArray {
+  case children {
+    [] -> encoded
+    [child, ..rest] -> {
+      let is_directory = case child.entry.kind {
+        projection.Directory -> True
+        projection.File -> False
+      }
+      let next =
+        wire.encode_directory_entry(
+          name: child.name,
+          qid: child.entry.qid,
+          offset: offset + 1,
+          is_directory:,
+        )
+      case bit_array.byte_size(encoded) + bit_array.byte_size(next) <= count {
+        True ->
+          encode_directory_entries(rest, offset + 1, count, <<
+            encoded:bits,
+            next:bits,
+          >>)
+        False -> encoded
+      }
+    }
+  }
+}
+
+fn slice_bytes(data: BitArray, offset: Int, count: Int) -> BitArray {
+  case data {
+    <<_skipped:bytes-size(offset), rest:bytes>> -> take_bytes(rest, count)
+    _ -> <<>>
+  }
+}
+
+fn take_bytes(data: BitArray, count: Int) -> BitArray {
+  case data {
+    <<requested:bytes-size(count), _rest:bytes>> -> requested
+    _ -> data
+  }
+}
+
+fn handle_getattr(
+  state: State,
+  tag: Int,
+  fid: Int,
+  request_mask: Int,
+) -> Outcome {
+  case dict.get(state.fids, fid) {
+    Error(Nil) -> reply(state, wire.ErrorReply(tag:, errno: e_badf))
+    Ok(entry) ->
+      case
+        projection.resolve_from(
+          store: state.store,
+          services: state.services,
+          path: entry.path,
+        )
+      {
+        Error(error) ->
+          reply(state, wire.ErrorReply(tag:, errno: projection_errno(error)))
+        Ok(current) ->
+          reply(
+            state,
+            wire.GetattrReply(
+              tag:,
+              valid: int.bitwise_and(request_mask, getattr_all),
+              qid: current.qid,
+              mode: projection.mode(current),
+              size: projection.size(current),
+            ),
+          )
       }
   }
 }
@@ -181,6 +463,23 @@ fn handle_clunk(state: State, tag: Int, fid: Int) -> Outcome {
         response: wire.ClunkReply(tag:),
         close: False,
       )
+  }
+}
+
+fn child_path(parent: String, name: String) -> String {
+  case parent {
+    "/" -> "/" <> name
+    _ -> parent <> "/" <> name
+  }
+}
+
+fn projection_errno(error: projection.ProjectionError) -> Int {
+  case error {
+    projection.NotFound | projection.InvalidPath(..) -> e_noent
+    projection.NotDirectory -> e_notdir
+    projection.SqlError(..)
+    | projection.QidError(..)
+    | projection.VersionError(..) -> e_io
   }
 }
 

@@ -30,7 +30,13 @@ const r_version = 101
 
 const r_attach = 105
 
+const r_walk = 111
+
+const r_read = 117
+
 const r_clunk = 121
+
+const r_getattr = 25
 
 /// Summary: decoded request; unknown operations retain only their header.
 /// 已解码请求；未知操作仅保留头部。
@@ -57,6 +63,9 @@ pub type Request {
 pub type Response {
   VersionReply(tag: Int, msize: Int, version: String)
   AttachReply(tag: Int, qid: qid.Qid)
+  WalkReply(tag: Int, qids: List(qid.Qid))
+  ReadReply(tag: Int, data: BitArray)
+  GetattrReply(tag: Int, valid: Int, qid: qid.Qid, mode: Int, size: Int)
   ClunkReply(tag: Int)
   ErrorReply(tag: Int, errno: Int)
 }
@@ -249,6 +258,44 @@ pub fn encode_response(response: Response) -> BitArray {
     AttachReply(tag:, qid:) ->
       <<r_attach:8, tag:little-size(16)>>
       |> append(qid_bytes(qid))
+    WalkReply(tag:, qids:) -> {
+      let encoded =
+        list.fold(qids, <<>>, fn(acc, value) { append(acc, qid_bytes(value)) })
+      <<r_walk:8, tag:little-size(16), list.length(qids):little-size(16)>>
+      |> append(encoded)
+    }
+    ReadReply(tag:, data:) -> <<
+      r_read:8,
+      tag:little-size(16),
+      bit_array.byte_size(data):little-size(32),
+      data:bits,
+    >>
+    GetattrReply(tag:, valid:, qid:, mode:, size:) -> {
+      let directory = mode >= 2_147_483_648
+      let nlink = case directory {
+        True -> 2
+        False -> 1
+      }
+      let blocks = case size {
+        0 -> 0
+        _ -> { size + 511 } / 512
+      }
+      <<
+        r_getattr:8,
+        tag:little-size(16),
+        valid:little-size(64),
+        qid_bytes(qid):bits,
+        mode:little-size(32),
+        0:little-size(32),
+        0:little-size(32),
+        nlink:little-size(64),
+        0:little-size(64),
+        size:little-size(64),
+        4096:little-size(64),
+        blocks:little-size(64),
+        0:little-size(640),
+      >>
+    }
     ClunkReply(tag:) -> <<r_clunk:8, tag:little-size(16)>>
     ErrorReply(tag:, errno:) -> <<
       r_error:8,
@@ -270,6 +317,28 @@ fn qid_bytes(value: qid.Qid) -> BitArray {
     qid.version(value):little-size(32),
     qid.path(value):little-size(64),
   >>
+}
+
+/// Summary: encode one 9P2000.L directory entry with its next-read offset cookie.
+/// 编码一个带下次读取 offset cookie 的 9P2000.L 目录项。
+/// Params: offset is the synthetic cookie for the following entry, not a byte
+/// position. offset 是下一条目的合成 cookie，不是字节位置。
+pub fn encode_directory_entry(
+  name name: String,
+  qid value: qid.Qid,
+  offset offset: Int,
+  is_directory is_directory: Bool,
+) -> BitArray {
+  let entry_type = case is_directory {
+    True -> 4
+    False -> 8
+  }
+  <<
+    qid_bytes(value):bits,
+    offset:little-size(64),
+    entry_type:8,
+  >>
+  |> append(string_bytes(name))
 }
 
 fn string_bytes(value: String) -> BitArray {

@@ -3,7 +3,7 @@
 -module(ninep_server_ffi).
 
 -export([
-    start_listener/1,
+    start_listener/2,
     stop_listener/1,
     await_start/0,
     read_frame/2,
@@ -13,14 +13,15 @@
     log_invalid_frame_size/1,
     log_transport/1,
     await_forever/0,
-    port_from_env/1
+    port_from_env/1,
+    database_path_from_env/1
 ]).
 
 %% Summary: own the listener in its acceptor process and report the bound port.
 %% 由 acceptor 进程持有监听 socket，并报告绑定端口。
-start_listener(Port) ->
+start_listener(Port, DatabasePath) ->
     Parent = self(),
-    Pid = spawn(fun() -> acceptor(Port, Parent) end),
+    Pid = spawn(fun() -> acceptor(Port, DatabasePath, Parent) end),
     receive
         {Pid, {ok, BoundPort}} -> {ok, {Pid, BoundPort}};
         {Pid, {error, Message}} -> {error, Message}
@@ -29,7 +30,7 @@ start_listener(Port) ->
         {error, <<"listener start timeout">>}
     end.
 
-acceptor(Port, Parent) ->
+acceptor(Port, DatabasePath, Parent) ->
     Options = [
         binary,
         {packet, raw},
@@ -41,27 +42,27 @@ acceptor(Port, Parent) ->
         {ok, Socket} ->
             {ok, {_, BoundPort}} = inet:sockname(Socket),
             Parent ! {self(), {ok, BoundPort}},
-            accept_loop(Socket);
+            accept_loop(Socket, DatabasePath);
         {error, Reason} ->
             Parent ! {self(), {error, reason_message(Reason)}}
     end.
 
-accept_loop(Listener) ->
+accept_loop(Listener, DatabasePath) ->
     case gen_tcp:accept(Listener) of
         {ok, Socket} ->
-            Pid = spawn('ninep@server', serve_connection, [Socket]),
+            Pid = spawn('ninep@server', serve_connection, [Socket, DatabasePath]),
             case gen_tcp:controlling_process(Socket, Pid) of
                 ok -> Pid ! start;
                 {error, _} ->
                     exit(Pid, shutdown),
                     gen_tcp:close(Socket)
             end,
-            accept_loop(Listener);
+            accept_loop(Listener, DatabasePath);
         {error, closed} ->
             nil;
         {error, Reason} ->
             log_transport(reason_message(Reason)),
-            accept_loop(Listener)
+            accept_loop(Listener, DatabasePath)
     end.
 
 stop_listener(Pid) ->
@@ -120,6 +121,13 @@ log_transport(Message) ->
 await_forever() ->
     receive
     after infinity -> nil
+    end.
+
+database_path_from_env(Default) ->
+    case os:getenv("FOUETTES_HUB_DB_PATH") of
+        false -> {ok, Default};
+        "" -> {error, <<"FOUETTES_HUB_DB_PATH must not be empty">>};
+        Path -> {ok, unicode:characters_to_binary(Path)}
     end.
 
 port_from_env(Default) ->

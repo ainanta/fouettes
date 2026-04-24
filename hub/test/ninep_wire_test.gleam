@@ -129,6 +129,86 @@ pub fn version_and_clunk_responses_when_encoded_match_wire_layout_test() {
     == <<7:little-size(32), 121, 2:little-size(16)>>
 }
 
+pub fn walk_response_when_encoded_counts_each_thirteen_byte_qid_test() {
+  let assert Ok(sys_qid) = qid.from_path("/sys", qid.Directory, 0)
+  let assert Ok(status_qid) = qid.from_path("/sys/status", qid.File, 1)
+  let expected =
+    <<35:little-size(32), 111, 3:little-size(16), 2:little-size(16)>>
+    |> append(qid_bytes(sys_qid))
+    |> append(qid_bytes(status_qid))
+  assert wire.encode_response(
+      wire.WalkReply(tag: 3, qids: [sys_qid, status_qid]),
+    )
+    == expected
+}
+
+pub fn read_response_when_encoded_uses_actual_data_count_test() {
+  assert wire.encode_response(wire.ReadReply(tag: 4, data: <<1, 2, 3>>))
+    == <<
+      14:little-size(32),
+      117,
+      4:little-size(16),
+      3:little-size(32),
+      1,
+      2,
+      3,
+    >>
+}
+
+pub fn getattr_response_when_encoded_has_exact_l_layout_test() {
+  let assert Ok(status_qid) = qid.from_path("/sys/status", qid.File, 1)
+  let expected = <<
+    160:little-size(32),
+    25,
+    5:little-size(16),
+    0x7FF:little-size(64),
+    qid_bytes(status_qid):bits,
+    256:little-size(32),
+    0:little-size(32),
+    0:little-size(32),
+    1:little-size(64),
+    0:little-size(64),
+    3:little-size(64),
+    4096:little-size(64),
+    1:little-size(64),
+    0:little-size(640),
+  >>
+  assert wire.encode_response(wire.GetattrReply(
+      tag: 5,
+      valid: 0x7FF,
+      qid: status_qid,
+      mode: 256,
+      size: 3,
+    ))
+    == expected
+}
+
+pub fn directory_entry_when_encoded_contains_offset_type_and_name_test() {
+  let assert Ok(status_qid) = qid.from_path("/sys/status", qid.File, 0)
+  let expected =
+    <<qid_bytes(status_qid):bits, 7:little-size(64), 8>>
+    |> append(string_bytes("status"))
+  assert wire.encode_directory_entry(
+      name: "status",
+      qid: status_qid,
+      offset: 7,
+      is_directory: False,
+    )
+    == expected
+}
+
+fn qid_bytes(value: qid.Qid) -> BitArray {
+  let type_code = case qid.qid_type(value) {
+    qid.File -> 0
+    qid.Directory -> 0x80
+  }
+  <<
+    type_code:8,
+    qid.version(value):little-size(32),
+    qid.path(value):little-size(64),
+  >>
+}
+
 fn request_frame(opcode: Int, tag: Int, body: BitArray) -> BitArray {
   let size = bit_array.byte_size(body) + 7
   <<size:little-size(32), opcode:8, tag:little-size(16), body:bits>>

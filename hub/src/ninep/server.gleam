@@ -5,6 +5,7 @@ import gleam/int
 import gleam/io
 import ninep/connection
 import ninep/wire
+import store/connection as store_connection
 
 /// Summary: accepted TCP socket owned by one connection process.
 /// 由单个连接进程持有的已接受 TCP socket。
@@ -27,12 +28,18 @@ type ReadFailure {
 
 /// Summary: starts a loopback TCP listener with one BEAM process per connection.
 /// 启动回环 TCP 监听器，每个连接使用一个 BEAM 进程。
-/// Params: port 0 requests an ephemeral port; other values must be valid TCP ports.
-/// port 为 0 时请求临时端口；其他值必须是合法 TCP 端口。
+/// Params: port 0 requests an ephemeral port; store must already be migrated.
+/// port 为 0 时请求临时端口；store 必须已完成迁移。
+/// Invariants: accepted connections open independent stores at the same path;
+/// no SQLite handle is shared across owner processes.
+/// 不变量：已接受连接在同一路径打开独立存储句柄；SQLite 句柄不跨属主进程共享。
 /// Errors: returns listener setup failures without terminating the caller.
 /// 监听建立失败时返回错误，不终止调用方。
-pub fn start(port: Int) -> Result(Server, String) {
-  case start_listener(port) {
+pub fn start(
+  port: Int,
+  store: store_connection.Store,
+) -> Result(Server, String) {
+  case start_listener(port, store_connection.path(store)) {
     Ok(#(listener, bound_port)) -> Ok(Server(listener:, port: bound_port))
     Error(message) -> Error(message)
   }
@@ -53,8 +60,11 @@ pub fn stop(server: Server) -> Nil {
 
 /// Summary: starts a listener and blocks the calling process indefinitely.
 /// 启动监听器并无限期阻塞调用进程。
-pub fn run(requested_port: Int) -> Result(Nil, String) {
-  case start(requested_port) {
+pub fn run(
+  requested_port: Int,
+  store: store_connection.Store,
+) -> Result(Nil, String) {
+  case start(requested_port, store) {
     Error(message) -> Error(message)
     Ok(server) -> {
       io.println(
@@ -66,14 +76,24 @@ pub fn run(requested_port: Int) -> Result(Nil, String) {
   }
 }
 
-/// Summary: runs the accepted socket loop after ownership transfer.
-/// 在 socket 属主转移后运行已接受连接的处理循环。
+/// Summary: opens the connection-owned store and runs the accepted socket loop.
+/// 打开连接独占的存储句柄并运行已接受 socket 的处理循环。
 /// Concurrency: exactly one process calls this for each accepted socket.
 /// 每个已接受 socket 恰好由一个进程调用。
-pub fn serve_connection(socket: Socket) -> Nil {
-  case await_start() {
-    Ok(Nil) -> connection_loop(socket, connection.new_state())
-    Error(Nil) -> close_socket(socket)
+pub fn serve_connection(socket: Socket, database_path: String) -> Nil {
+  case store_connection.open(database_path) {
+    Error(_) -> {
+      log_transport("could not open connection store")
+      close_socket(socket)
+    }
+    Ok(store) ->
+      case await_start() {
+        Ok(Nil) -> connection_loop(socket, connection.new_state(store))
+        Error(Nil) -> {
+          let _ = store_connection.close(store)
+          close_socket(socket)
+        }
+      }
   }
 }
 
@@ -84,33 +104,41 @@ fn connection_loop(socket: Socket, state: connection.State) -> Nil {
       case send_frame(socket, wire.encode_response(outcome.response)) {
         Error(message) -> {
           log_transport(message)
-          close_socket(socket)
+          close_connection(socket, outcome.state)
         }
         Ok(Nil) ->
           case outcome.close {
-            True -> close_socket(socket)
+            True -> close_connection(socket, outcome.state)
             False -> connection_loop(socket, outcome.state)
           }
       }
     }
-    Error(Closed) -> close_socket(socket)
+    Error(Closed) -> close_connection(socket, state)
     Error(FrameTooLarge(size:, limit:)) -> {
       log_frame_too_large(size, limit)
-      close_socket(socket)
+      close_connection(socket, state)
     }
     Error(InvalidFrameSize(size:)) -> {
       log_invalid_frame_size(size)
-      close_socket(socket)
+      close_connection(socket, state)
     }
     Error(Transport(message:)) -> {
       log_transport(message)
-      close_socket(socket)
+      close_connection(socket, state)
     }
   }
 }
 
+fn close_connection(socket: Socket, state: connection.State) -> Nil {
+  connection.close_state(state)
+  close_socket(socket)
+}
+
 @external(erlang, "ninep_server_ffi", "start_listener")
-fn start_listener(port: Int) -> Result(#(Listener, Int), String)
+fn start_listener(
+  port: Int,
+  database_path: String,
+) -> Result(#(Listener, Int), String)
 
 @external(erlang, "ninep_server_ffi", "stop_listener")
 fn stop_listener(listener: Listener) -> Nil

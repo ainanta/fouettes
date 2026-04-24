@@ -1,5 +1,5 @@
-"""Real-byte socket tests for the Hub 9P2000.L skeleton.
-Hub 9P2000.L 骨架的真实字节 socket 测试。
+"""Real-byte socket tests for the Hub 9P2000.L server.
+Hub 9P2000.L 服务端的真实字节 socket 测试。
 """
 
 import os
@@ -7,6 +7,7 @@ from pathlib import Path
 import socket
 import struct
 import subprocess
+import tempfile
 import time
 import unittest
 
@@ -74,7 +75,10 @@ class NinePServerTest(unittest.TestCase):
             probe.bind(("127.0.0.1", 0))
             cls.port = probe.getsockname()[1]
         environment = os.environ.copy()
+        cls.temp_dir = tempfile.TemporaryDirectory(prefix="fouettes-hub-e2e-")
+        cls.database_path = Path(cls.temp_dir.name) / "hub.db"
         environment["FOUETTES_HUB_9P_PORT"] = str(cls.port)
+        environment["FOUETTES_HUB_DB_PATH"] = str(cls.database_path)
         cls.process = subprocess.Popen(
             ["gleam", "run"],
             cwd=HUB,
@@ -104,6 +108,7 @@ class NinePServerTest(unittest.TestCase):
         except subprocess.TimeoutExpired:
             cls.process.kill()
             cls.process.wait(timeout=5)
+        cls.temp_dir.cleanup()
 
     def connect(self):
         connection = socket.create_connection(("127.0.0.1", self.port), timeout=2)
@@ -163,19 +168,84 @@ class NinePServerTest(unittest.TestCase):
         connection.sendall(request(255, 8, b"opaque"))
         self.assert_error(read_frame(connection), 8, 95)
 
-    def test_namespace_stubs_when_called_return_enoent(self):
+    def test_namespace_routes_when_fid_is_unknown_return_ebadf(self):
         connection = self.connect()
         self.negotiate(connection)
         requests = [
             (110, u32(0) + u32(1) + u16(1) + string("svc")),
             (116, u32(0) + u64(0) + u32(1)),
-            (118, u32(0) + u64(0) + u32(1) + b"x"),
             (24, u32(0) + u64(0x7FF)),
         ]
         for tag, (opcode, body) in enumerate(requests, start=10):
             with self.subTest(opcode=opcode):
                 connection.sendall(request(opcode, tag, body))
-                self.assert_error(read_frame(connection), tag, 2)
+                self.assert_error(read_frame(connection), tag, 9)
+
+        connection.sendall(request(118, 13, u32(0) + u64(0) + u32(1) + b"x"))
+        self.assert_error(read_frame(connection), 13, 2)
+
+    def test_status_path_when_walked_read_and_stat_uses_real_socket_bytes(self):
+        connection = self.connect()
+        self.negotiate(connection)
+        self.attach(connection)
+        names = u16(2) + string("sys") + string("status")
+        connection.sendall(request(110, 3, u32(7) + u32(8) + names))
+        sys_qid = bytes([0x80]) + u32(0) + u64(fnv1a64(b"/sys"))
+        status_qid = bytes([0]) + u32(0) + u64(fnv1a64(b"/sys/status"))
+        self.assertEqual(
+            read_frame(connection),
+            bytes([111]) + u16(3) + u16(2) + sys_qid + status_qid,
+        )
+
+        connection.sendall(request(116, 4, u32(8) + u64(1) + u32(2)))
+        self.assertEqual(
+            read_frame(connection), bytes([117]) + u16(4) + u32(2) + b"k\n"
+        )
+
+        connection.sendall(request(24, 5, u32(8) + u64(0x7FF)))
+        expected_attr = (
+            bytes([25])
+            + u16(5)
+            + u64(0x7FF)
+            + status_qid
+            + u32(0o400)
+            + u32(0)
+            + u32(0)
+            + u64(1)
+            + u64(0)
+            + u64(3)
+            + u64(4096)
+            + u64(1)
+            + bytes(80)
+        )
+        self.assertEqual(read_frame(connection), expected_attr)
+
+    def test_root_readdir_when_read_returns_sorted_directory_entries(self):
+        connection = self.connect()
+        self.negotiate(connection)
+        self.attach(connection)
+        connection.sendall(request(116, 3, u32(7) + u64(0) + u32(4096)))
+        response = read_frame(connection)
+        self.assertEqual(response[:3], bytes([117]) + u16(3))
+        count = struct.unpack("<I", response[3:7])[0]
+        self.assertEqual(count, len(response) - 7)
+        data = response[7:]
+        names = []
+        offsets = []
+        while data:
+            self.assertGreaterEqual(len(data), 24)
+            qid_type = data[0]
+            offset = struct.unpack("<Q", data[13:21])[0]
+            name_length = struct.unpack("<H", data[22:24])[0]
+            self.assertGreaterEqual(len(data), 24 + name_length)
+            name = data[24 : 24 + name_length].decode("utf-8")
+            self.assertEqual(qid_type, 0x80)
+            self.assertEqual(data[21], 4)
+            names.append(name)
+            offsets.append(offset)
+            data = data[24 + name_length :]
+        self.assertEqual(names, ["goal", "node", "svc", "sys"])
+        self.assertEqual(offsets, [1, 2, 3, 4])
 
     def test_frame_above_msize_when_received_disconnects_without_response(self):
         connection = self.connect()
