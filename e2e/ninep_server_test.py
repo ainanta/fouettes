@@ -182,7 +182,7 @@ class NinePServerTest(unittest.TestCase):
                 self.assert_error(read_frame(connection), tag, 9)
 
         connection.sendall(request(118, 13, u32(0) + u64(0) + u32(1) + b"x"))
-        self.assert_error(read_frame(connection), 13, 2)
+        self.assert_error(read_frame(connection), 13, 9)
 
     def test_status_path_when_walked_read_and_stat_uses_real_socket_bytes(self):
         connection = self.connect()

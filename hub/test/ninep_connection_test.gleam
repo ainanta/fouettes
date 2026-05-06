@@ -116,12 +116,15 @@ pub fn namespace_routes_when_fid_is_unknown_return_ebadf_test() {
     let requests = [
       wire.Walk(tag: 1, fid: 0, new_fid: 1, names: ["svc"]),
       wire.Read(tag: 2, fid: 0, offset: 0, count: 10),
+      wire.Write(tag: 3, fid: 0, offset: 0, data: <<"x">>),
       wire.Getattr(tag: 4, fid: 0, request_mask: 0x7FF),
     ]
     list.each(requests, fn(request) {
       let tag = case request {
-        wire.Walk(tag:, ..) | wire.Read(tag:, ..) | wire.Getattr(tag:, ..) ->
-          tag
+        wire.Walk(tag:, ..)
+        | wire.Read(tag:, ..)
+        | wire.Write(tag:, ..)
+        | wire.Getattr(tag:, ..) -> tag
         _ -> 0
       }
       let outcome = connection.handle_request(state, request)

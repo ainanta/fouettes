@@ -1,0 +1,93 @@
+//// Identity-derived path visibility and server-side operation authorization.
+//// 身份派生的路径可见性与服务端操作鉴权。
+
+import authz/identity.{type Identity}
+import gleam/list
+import gleam/string
+
+/// Summary: namespace operations subject to authorization.
+/// 需要鉴权的命名空间操作。
+pub type Operation {
+  Walk
+  Read
+  Write
+  Stat
+}
+
+/// Summary: authorization failures without resource-existence details.
+/// 不携带资源存在性细节的鉴权失败。
+pub type AuthError {
+  NotVisible
+  OperationDenied
+}
+
+/// Summary: one identity and its visible path set.
+/// 一个身份及其可见路径集合。
+/// Invariants: the root entry grants access to `/` only; every other entry also
+/// covers descendants on canonical path-segment boundaries.
+/// 不变量：根条目仅授予 `/` 的访问权；其他条目还覆盖规范路径段边界内的后代。
+pub opaque type View {
+  View(identity: Identity, visible_paths: List(String))
+}
+
+/// Summary: computes the M0 view for an assigned identity.
+/// 为已分配身份计算 M0 视图。
+/// Invariants: reserved key classes receive no visible paths; visibility never
+/// grants verb-level privileges. 不变量：预留密钥类别没有可见路径；
+/// 可见性不授予动词级权限。
+pub fn for_identity(value: Identity) -> View {
+  let visible_paths = case identity.key_class(value) {
+    identity.Operations -> ["/", "/config", "/goal", "/node", "/svc", "/sys"]
+    identity.Development -> ["/", "/goal", "/svc", "/sys"]
+    identity.Audit | identity.Emergency -> []
+  }
+  View(identity: value, visible_paths:)
+}
+
+/// Summary: checks whether a canonical path belongs to the view.
+/// 检查规范路径是否属于视图。
+pub fn is_visible(view: View, path: String) -> Bool {
+  list.any(view.visible_paths, fn(visible_path) {
+    case visible_path {
+      "/" -> path == "/"
+      _ -> path == visible_path || string.starts_with(path, visible_path <> "/")
+    }
+  })
+}
+
+/// Summary: authorizes an operation independently of synthetic mode bits.
+/// 独立于合成 mode 位鉴权一个操作。
+/// Errors: invisible paths return NotVisible; visible read-only or write-only
+/// entries return OperationDenied for the conflicting operation.
+/// 不可见路径返回 NotVisible；可见的只读或只写条目在冲突操作上返回 OperationDenied。
+pub fn authorize(
+  view: View,
+  path: String,
+  operation: Operation,
+) -> Result(Nil, AuthError) {
+  case is_visible(view, path) {
+    False -> Error(NotVisible)
+    True ->
+      case operation {
+        Walk | Stat -> Ok(Nil)
+        Read ->
+          case is_ctl_file_path(path) {
+            True -> Error(OperationDenied)
+            False -> Ok(Nil)
+          }
+        Write ->
+          case is_ctl_file_path(path) {
+            True -> Ok(Nil)
+            False -> Error(OperationDenied)
+          }
+      }
+  }
+}
+
+fn is_ctl_file_path(path: String) -> Bool {
+  case list.reverse(string.split(path, "/")) {
+    [] -> False
+    ["", ..] -> False
+    [_, ..parents] -> list.contains(parents, "ctl")
+  }
+}

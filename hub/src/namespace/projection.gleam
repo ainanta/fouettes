@@ -15,14 +15,6 @@ import sqlight
 import store/connection.{type Store}
 import store/qid_versions
 
-const directory_permissions: Int = 320
-
-const status_permissions: Int = 256
-
-const ctl_permissions: Int = 128
-
-const directory_flag: Int = 2_147_483_648
-
 /// Summary: namespace entry kind used by reads and synthetic attributes.
 /// 读取与合成属性使用的命名空间条目类别。
 pub type EntryKind {
@@ -117,19 +109,6 @@ pub fn read_directory_from(
   case entry.kind {
     File -> Error(NotDirectory)
     Directory -> list_children(store, entry.path, services)
-  }
-}
-
-/// Summary: return a synthetic mode; identity-aware permission synthesis is a
-/// separate layer. 返回合成 mode；身份相关权限合成由独立层次负责。
-pub fn mode(entry: Entry) -> Int {
-  case entry.kind {
-    Directory -> directory_flag + directory_permissions
-    File ->
-      case string.contains(entry.path, "/ctl/") {
-        True -> ctl_permissions
-        False -> status_permissions
-      }
   }
 }
 

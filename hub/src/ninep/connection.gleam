@@ -1,6 +1,9 @@
 //// Connection-local 9P negotiation, fid ownership and operation dispatch.
 //// 连接本地的 9P 协商、fid 属主状态与操作分派。
 
+import authz/identity
+import authz/mode
+import authz/view
 import gleam/bit_array
 import gleam/dict.{type Dict}
 import gleam/int
@@ -13,6 +16,8 @@ import qid
 import store/connection as store_connection
 
 const no_fid = 0xFFFF_FFFF
+
+const e_perm = 1
 
 const e_noent = 2
 
@@ -36,8 +41,10 @@ const getattr_all = 0x3FFF
 
 /// Summary: fid state; open mode remains unset until a future open operation.
 /// fid 状态；open mode 在未来的 open 操作出现前保持未设置。
+/// Invariants: path and visibility stay bound for the fid's entire lifetime.
+/// 不变量：path 与 visibility 在 fid 的整个生命周期内保持绑定。
 pub type Fid {
-  Fid(path: String, qid: qid.Qid, open_mode: Option(Int))
+  Fid(path: String, visibility: view.View, qid: qid.Qid, open_mode: Option(Int))
 }
 
 /// Summary: connection-local protocol state and its exclusively owned store.
@@ -48,6 +55,7 @@ pub opaque type State {
   State(
     store: store_connection.Store,
     services: projection.ServiceSource,
+    identity: identity.Identity,
     fids: Dict(Int, Fid),
     negotiated: Bool,
     msize: Int,
@@ -74,9 +82,24 @@ pub fn new_state_with_services(
   store: store_connection.Store,
   services: projection.ServiceSource,
 ) -> State {
+  new_state_with_identity(store, services, identity.stub_operations())
+}
+
+/// Summary: constructs state with the identity supplied by connection setup.
+/// 使用连接建立阶段提供的身份构造状态。
+/// Invariants: Tattach derives views from this identity, never from request user
+/// strings; negotiation resets retain the same identity.
+/// 不变量：Tattach 从该身份派生视图，绝不使用请求中的用户名字符串；
+/// 协商重置保留同一身份。
+pub fn new_state_with_identity(
+  store: store_connection.Store,
+  services: projection.ServiceSource,
+  connection_identity: identity.Identity,
+) -> State {
   State(
     store:,
     services:,
+    identity: connection_identity,
     fids: dict.new(),
     negotiated: False,
     msize: wire.max_msize,
@@ -131,7 +154,7 @@ fn handle_version(state: State, request: wire.Request) -> Outcome {
       case version == wire.protocol_version {
         False ->
           close_with(
-            new_state_with_services(state.store, state.services),
+            new_state_with_identity(state.store, state.services, state.identity),
             wire.VersionReply(
               tag:,
               msize: wire.min_msize,
@@ -142,7 +165,11 @@ fn handle_version(state: State, request: wire.Request) -> Outcome {
           case requested < wire.min_msize {
             True ->
               close_with(
-                new_state_with_services(state.store, state.services),
+                new_state_with_identity(
+                  state.store,
+                  state.services,
+                  state.identity,
+                ),
                 wire.ErrorReply(tag:, errno: e_inval),
               )
             False -> {
@@ -154,6 +181,7 @@ fn handle_version(state: State, request: wire.Request) -> Outcome {
                 state: State(
                   store: state.store,
                   services: state.services,
+                  identity: state.identity,
                   fids: dict.new(),
                   negotiated: True,
                   msize: negotiated,
@@ -183,11 +211,8 @@ fn handle_negotiated(state: State, request: wire.Request) -> Outcome {
       handle_read(state, tag, fid, offset, count)
     wire.Getattr(tag:, fid:, request_mask:) ->
       handle_getattr(state, tag, fid, request_mask)
-    wire.Write(tag:, data:, ..) ->
-      case bit_array.byte_size(data) > max_write_body {
-        True -> reply(state, wire.ErrorReply(tag:, errno: e_inval))
-        False -> reply(state, wire.ErrorReply(tag:, errno: e_noent))
-      }
+    wire.Write(tag:, fid:, offset:, data:) ->
+      handle_write(state, tag, fid, offset, data)
     wire.Unsupported(tag:, ..) ->
       reply(state, wire.ErrorReply(tag:, errno: e_not_supported))
     wire.Version(..) -> handle_version(state, request)
@@ -206,25 +231,38 @@ fn handle_attach(
     True ->
       case dict.has_key(state.fids, fid) {
         True -> reply(state, wire.ErrorReply(tag:, errno: e_exist))
-        False ->
-          case
-            projection.resolve_from(
-              store: state.store,
-              services: state.services,
-              path: "/",
-            )
-          {
-            Error(_) -> reply(state, wire.ErrorReply(tag:, errno: e_io))
-            Ok(root) -> {
-              let entry = Fid(path: "/", qid: root.qid, open_mode: None)
-              let fids = dict.insert(state.fids, fid, entry)
-              Outcome(
-                state: State(..state, fids:),
-                response: wire.AttachReply(tag:, qid: root.qid),
-                close: False,
-              )
-            }
+        False -> {
+          let attached_view = view.for_identity(state.identity)
+          case view.authorize(attached_view, "/", view.Walk) {
+            Error(error) ->
+              reply(state, wire.ErrorReply(tag:, errno: authz_errno(error)))
+            Ok(Nil) ->
+              case
+                projection.resolve_from(
+                  store: state.store,
+                  services: state.services,
+                  path: "/",
+                )
+              {
+                Error(_) -> reply(state, wire.ErrorReply(tag:, errno: e_io))
+                Ok(root) -> {
+                  let entry =
+                    Fid(
+                      path: "/",
+                      visibility: attached_view,
+                      qid: root.qid,
+                      open_mode: None,
+                    )
+                  let fids = dict.insert(state.fids, fid, entry)
+                  Outcome(
+                    state: State(..state, fids:),
+                    response: wire.AttachReply(tag:, qid: root.qid),
+                    close: False,
+                  )
+                }
+              }
           }
+        }
       }
   }
 }
@@ -239,9 +277,14 @@ fn handle_walk(
   case dict.get(state.fids, fid) {
     Error(Nil) -> reply(state, wire.ErrorReply(tag:, errno: e_badf))
     Ok(source) ->
-      case dict.has_key(state.fids, new_fid) {
-        True -> reply(state, wire.ErrorReply(tag:, errno: e_exist))
-        False -> walk_names(state, tag, new_fid, source, names, [])
+      case view.authorize(source.visibility, source.path, view.Walk) {
+        Error(error) ->
+          reply(state, wire.ErrorReply(tag:, errno: authz_errno(error)))
+        Ok(Nil) ->
+          case dict.has_key(state.fids, new_fid) {
+            True -> reply(state, wire.ErrorReply(tag:, errno: e_exist))
+            False -> walk_names(state, tag, new_fid, source, names, [])
+          }
       }
   }
 }
@@ -277,22 +320,33 @@ fn walk_names(
         }
         True -> {
           let path = child_path(current.path, name)
-          case
-            projection.resolve_from(
-              store: state.store,
-              services: state.services,
-              path:,
-            )
-          {
+          case view.authorize(current.visibility, path, view.Walk) {
             Error(error) ->
-              walk_error(state, tag, walked_qids, projection_errno(error))
-            Ok(child) -> {
-              let next = Fid(path:, qid: child.qid, open_mode: None)
-              walk_names(state, tag, new_fid, next, rest, [
-                child.qid,
-                ..walked_qids
-              ])
-            }
+              reply(state, wire.ErrorReply(tag:, errno: authz_errno(error)))
+            Ok(Nil) ->
+              case
+                projection.resolve_from(
+                  store: state.store,
+                  services: state.services,
+                  path:,
+                )
+              {
+                Error(error) ->
+                  walk_error(state, tag, walked_qids, projection_errno(error))
+                Ok(child) -> {
+                  let next =
+                    Fid(
+                      path:,
+                      visibility: current.visibility,
+                      qid: child.qid,
+                      open_mode: None,
+                    )
+                  walk_names(state, tag, new_fid, next, rest, [
+                    child.qid,
+                    ..walked_qids
+                  ])
+                }
+              }
           }
         }
       }
@@ -321,48 +375,64 @@ fn handle_read(
 ) -> Outcome {
   case dict.get(state.fids, fid) {
     Error(Nil) -> reply(state, wire.ErrorReply(tag:, errno: e_badf))
-    Ok(fid_entry) -> {
-      let count = int.min(requested_count, state.msize - 11)
-      case
-        projection.resolve_from(
-          store: state.store,
-          services: state.services,
-          path: fid_entry.path,
-        )
-      {
+    Ok(fid_entry) ->
+      case view.authorize(fid_entry.visibility, fid_entry.path, view.Read) {
         Error(error) ->
-          reply(state, wire.ErrorReply(tag:, errno: projection_errno(error)))
-        Ok(entry) ->
-          case entry.kind {
-            projection.File ->
+          reply(state, wire.ErrorReply(tag:, errno: authz_errno(error)))
+        Ok(Nil) -> {
+          let count = int.min(requested_count, state.msize - 11)
+          case
+            projection.resolve_from(
+              store: state.store,
+              services: state.services,
+              path: fid_entry.path,
+            )
+          {
+            Error(error) ->
               reply(
                 state,
-                wire.ReadReply(
-                  tag:,
-                  data: slice_bytes(entry.content, offset, count),
-                ),
+                wire.ErrorReply(tag:, errno: projection_errno(error)),
               )
-            projection.Directory ->
-              case
-                projection.read_directory_from(
-                  store: state.store,
-                  services: state.services,
-                  path: entry.path,
-                )
-              {
-                Error(error) ->
+            Ok(entry) ->
+              case entry.kind {
+                projection.File ->
                   reply(
                     state,
-                    wire.ErrorReply(tag:, errno: projection_errno(error)),
+                    wire.ReadReply(
+                      tag:,
+                      data: slice_bytes(entry.content, offset, count),
+                    ),
                   )
-                Ok(children) -> {
-                  let data = encode_directory_page(children, offset, count)
-                  reply(state, wire.ReadReply(tag:, data:))
-                }
+                projection.Directory ->
+                  case
+                    projection.read_directory_from(
+                      store: state.store,
+                      services: state.services,
+                      path: entry.path,
+                    )
+                  {
+                    Error(error) ->
+                      reply(
+                        state,
+                        wire.ErrorReply(tag:, errno: projection_errno(error)),
+                      )
+                    Ok(children) -> {
+                      let visible_children =
+                        list.filter(children, fn(child) {
+                          view.is_visible(
+                            fid_entry.visibility,
+                            child.entry.path,
+                          )
+                        })
+                      let data =
+                        encode_directory_page(visible_children, offset, count)
+                      reply(state, wire.ReadReply(tag:, data:))
+                    }
+                  }
               }
           }
+        }
       }
-    }
   }
 }
 
@@ -430,26 +500,56 @@ fn handle_getattr(
   case dict.get(state.fids, fid) {
     Error(Nil) -> reply(state, wire.ErrorReply(tag:, errno: e_badf))
     Ok(entry) ->
-      case
-        projection.resolve_from(
-          store: state.store,
-          services: state.services,
-          path: entry.path,
-        )
-      {
+      case view.authorize(entry.visibility, entry.path, view.Stat) {
         Error(error) ->
-          reply(state, wire.ErrorReply(tag:, errno: projection_errno(error)))
-        Ok(current) ->
-          reply(
-            state,
-            wire.GetattrReply(
-              tag:,
-              valid: int.bitwise_and(request_mask, getattr_all),
-              qid: current.qid,
-              mode: projection.mode(current),
-              size: projection.size(current),
-            ),
-          )
+          reply(state, wire.ErrorReply(tag:, errno: authz_errno(error)))
+        Ok(Nil) ->
+          case
+            projection.resolve_from(
+              store: state.store,
+              services: state.services,
+              path: entry.path,
+            )
+          {
+            Error(error) ->
+              reply(
+                state,
+                wire.ErrorReply(tag:, errno: projection_errno(error)),
+              )
+            Ok(current) ->
+              reply(
+                state,
+                wire.GetattrReply(
+                  tag:,
+                  valid: int.bitwise_and(request_mask, getattr_all),
+                  qid: current.qid,
+                  mode: mode.for_entry(current),
+                  size: projection.size(current),
+                ),
+              )
+          }
+      }
+  }
+}
+
+fn handle_write(
+  state: State,
+  tag: Int,
+  fid: Int,
+  _offset: Int,
+  data: BitArray,
+) -> Outcome {
+  case dict.get(state.fids, fid) {
+    Error(Nil) -> reply(state, wire.ErrorReply(tag:, errno: e_badf))
+    Ok(entry) ->
+      case view.authorize(entry.visibility, entry.path, view.Write) {
+        Error(error) ->
+          reply(state, wire.ErrorReply(tag:, errno: authz_errno(error)))
+        Ok(Nil) ->
+          case bit_array.byte_size(data) > max_write_body {
+            True -> reply(state, wire.ErrorReply(tag:, errno: e_inval))
+            False -> reply(state, wire.ErrorReply(tag:, errno: e_noent))
+          }
       }
   }
 }
@@ -470,6 +570,13 @@ fn child_path(parent: String, name: String) -> String {
   case parent {
     "/" -> "/" <> name
     _ -> parent <> "/" <> name
+  }
+}
+
+fn authz_errno(error: view.AuthError) -> Int {
+  case error {
+    view.NotVisible -> e_noent
+    view.OperationDenied -> e_perm
   }
 }
 
