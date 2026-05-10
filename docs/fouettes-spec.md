@@ -111,6 +111,12 @@ Twrite → 解出 (qid, 连接上下文身份, body)
   → Rwrite 返回"已受理"
 ```
 
+M0 的 Twrite 必须满足 `offset = 0`，body 直接是 args 的一个完整确定性 CBOR 项，不另加消息 envelope；verb 与 target 从 fid 路径取得。`request_schema` 的 M0 编译物使用封闭 CBOR 表达子集：文本 `"any"/"uint"/"int"/"number"/"text"/"bytes"/"bool"/"float"/"null"` 表示类型；普通 map 是字段名必须唯一且完全匹配的封闭 record；CBOR array 是定长 tuple；`{"array": schema}` 是同构数组；`{"choice": [schema, ...]}` 是非空选择；`{"const": value}` 表示字面量。其余 CBOR 值作为字面量。未知或畸形结构、缺字段、额外字段和类型不符均拒绝，不实现通用 CDDL 求值器。
+
+前置条件采用白名单递归下降语法：`true`、`false`、括号、`!`、`&&`、`||`，以及 `service_exists("name")`、`state_equals("target", "state")`、`node_online("name")`；不支持任意代码求值。服务事实来自实时投影，节点在线与服务状态在所属身份层落地前没有虚构数据。
+
+独立 ctl 写入的 Intent 元数据由 Hub 注入：16 字节二进制 ULID、基于同一标识的幂等键、注入时钟计算的 Unix 毫秒 deadline、注册 inverse 构成的单步补偿；goal 与 fencing 在 P15/P29 接线前分别为空字符串和 0。Hub journal 的 before-image 只记录写入前 path/target/QID 的确定性 CBOR 快照，不代表远端服务状态或数据快照；后者仍由 agent journal 与快照钩子负责。before-image、Intent 字节与 ctl QID 递增在同一 SQLite 事务中提交，提交失败不得调用 agent 通道。`Rwrite(count)` 仅确认已受理，绝不等待 agent 执行结果。
+
 ### 3.4 存储
 
 Hub 侧 SQLite（WAL）：registry、journal/audit、goal 状态、租约。append-only 语义由表设计 + 应用层纪律保证，不自研裸文件 replay 工具。

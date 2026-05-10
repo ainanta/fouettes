@@ -1,0 +1,256 @@
+//// Ordered Twrite pipeline: authorize, dispatch, lock, journal, encode, send.
+//// 有序 Twrite 管道：鉴权、调度、锁检查、journal、编码、发送。
+////
+//// NOTE: returning Accepted never means the agent finished execution.
+//// 返回 Accepted 绝不表示 agent 已完成执行。
+
+import authz/identity.{type Identity}
+import authz/view.{type View}
+import cbor
+import gleam/bit_array
+import gleam/list
+import gleam/result
+import gleam/string
+import intent
+import namespace/projection
+import qid
+import store/connection.{type Store}
+import store/journal
+import store/registry
+import verb/agent_channel
+import verb/precondition
+import verb/runtime
+import verb/schema
+import verb/target_lock
+
+/// Summary: maximum complete Twrite body size (64 KiB). Twrite 完整 body 上限（64 KiB）。
+pub const max_body_size = 65_536
+
+/// Summary: connection-bound input decoded from one Twrite operation.
+/// 从一次 Twrite 操作解出的连接绑定输入。
+pub type Request {
+  Request(
+    path: String,
+    visibility: View,
+    connection_identity: Identity,
+    body: BitArray,
+  )
+}
+
+/// Summary: read-only condition facts supplied without hiding IO in the evaluator.
+/// 以显式注入方式提供只读条件事实，避免在求值器中隐藏 IO。
+pub type ConditionSource =
+  fn(Store, projection.ServiceSource) ->
+    Result(precondition.Context, projection.ProjectionError)
+
+/// Summary: replaceable side-effect boundaries in their required call order.
+/// 必须按序调用的可替换副作用边界。
+pub type Dependencies {
+  Dependencies(
+    conditions: ConditionSource,
+    context: runtime.Source,
+    target_lock: target_lock.Check,
+    journal: journal.Writer,
+    sender: agent_channel.Sender,
+  )
+}
+
+/// Summary: successful asynchronous acceptance after channel handoff.
+/// 通道交接成功后的异步受理结果。
+pub type Accepted {
+  Accepted(intent: intent.Intent, before_image: BitArray, body_size: Int)
+}
+
+/// Summary: stage-specific pipeline failures suitable for deterministic Rerror mapping.
+/// 适合确定性映射为 Rerror 的分阶段管道失败。
+pub type PipelineError {
+  BodyTooLarge(size: Int, limit: Int)
+  AuthorizationFailed(error: view.AuthError)
+  InvalidTarget(path: String)
+  RegistryFailed(error: registry.LookupError)
+  ProjectionFailed(error: projection.ProjectionError)
+  VerbNotApplicable(verb: String, applies_to: String)
+  ArgumentsMalformed(error: cbor.CborError)
+  ArgumentsRejected(error: schema.SchemaError)
+  ConditionsUnavailable(error: projection.ProjectionError)
+  PreconditionMalformed(error: precondition.ParseError)
+  PreconditionFailed(expression: String)
+  TargetLockFailed(error: target_lock.LockError)
+  JournalFailed(error: journal.JournalError)
+  IntentEncodingFailed(error: intent.IntentError)
+  SendFailed(error: agent_channel.SendError)
+}
+
+type Route {
+  Route(target: String, verb: String)
+}
+
+/// Summary: production dependencies with in-process channel and lock stubs.
+/// 使用进程内通道桩与锁桩的生产依赖。
+/// Side effects: journal and context sources perform storage/clock/entropy IO;
+/// the sender and lock stubs do not create remote execution or lock state.
+/// 副作用：journal 与上下文来源执行存储、时钟和熵 IO；发送与锁桩不创建远端执行或锁状态。
+pub fn default_dependencies() -> Dependencies {
+  Dependencies(
+    conditions: live_conditions,
+    context: runtime.standalone,
+    target_lock: target_lock.allow,
+    journal: journal.append,
+    sender: agent_channel.in_process_stub,
+  )
+}
+
+/// Summary: executes the seven Twrite stages in their semantic order.
+/// 按语义顺序执行 Twrite 的七个阶段。
+/// Returns: Accepted only after durable commit, Intent encoding and channel handoff.
+/// 仅在持久化提交、Intent 编码与通道交接成功后返回 Accepted。
+/// Errors: any earlier failure prevents every later side effect; no agent result is awaited.
+/// 任一前序失败都会阻止后续副作用；绝不等待 agent 执行结果。
+pub fn execute(
+  store store: Store,
+  services services: projection.ServiceSource,
+  request request: Request,
+  dependencies dependencies: Dependencies,
+) -> Result(Accepted, PipelineError) {
+  let body_size = bit_array.byte_size(request.body)
+  case body_size > max_body_size {
+    True -> Error(BodyTooLarge(size: body_size, limit: max_body_size))
+    False -> {
+      use _ <- result.try(
+        view.authorize(request.visibility, request.path, view.Write)
+        |> result.map_error(AuthorizationFailed),
+      )
+      use route <- result.try(parse_route(request.path))
+      use registered <- result.try(
+        registry.lookup(store:, name: route.verb)
+        |> result.map_error(RegistryFailed),
+      )
+      use current <- result.try(
+        projection.resolve_from(store:, path: request.path, services:)
+        |> result.map_error(ProjectionFailed),
+      )
+      use _ <- result.try(require_applicable(registered))
+      use arguments <- result.try(
+        cbor.decode(request.body) |> result.map_error(ArgumentsMalformed),
+      )
+      use _ <- result.try(
+        schema.validate(
+          schema_bytes: registered.request_schema,
+          argument: arguments,
+        )
+        |> result.map_error(ArgumentsRejected),
+      )
+      use conditions <- result.try(
+        dependencies.conditions(store, services)
+        |> result.map_error(ConditionsUnavailable),
+      )
+      use expression <- result.try(
+        precondition.parse(registered.preconditions)
+        |> result.map_error(PreconditionMalformed),
+      )
+      use _ <- result.try(case precondition.evaluate(expression, conditions) {
+        True -> Ok(Nil)
+        False -> Error(PreconditionFailed(expression: registered.preconditions))
+      })
+      let context = dependencies.context(registered, route.target)
+      use _ <- result.try(
+        dependencies.target_lock(route.target, context.goal_id)
+        |> result.map_error(TargetLockFailed),
+      )
+      let work_order =
+        to_intent(registered, route.target, request.body, context)
+      let before_image = encode_before_image(current, route.target)
+      let entry =
+        journal.Entry(
+          actor: identity.name(request.connection_identity),
+          path: request.path,
+          before_image:,
+          intent: work_order,
+          accepted_at: context.accepted_at,
+        )
+      use _ <- result.try(
+        dependencies.journal(store, entry) |> result.map_error(JournalFailed),
+      )
+      use encoded <- result.try(
+        intent.encode(work_order) |> result.map_error(IntentEncodingFailed),
+      )
+      use _ <- result.try(
+        dependencies.sender(encoded) |> result.map_error(SendFailed),
+      )
+      Ok(Accepted(intent: work_order, before_image:, body_size:))
+    }
+  }
+}
+
+fn live_conditions(
+  store: Store,
+  services: projection.ServiceSource,
+) -> Result(precondition.Context, projection.ProjectionError) {
+  use current <- result.try(services(store))
+  Ok(
+    precondition.Context(
+      services: list.map(current, fn(service) { service.name }),
+      states: [],
+      online_nodes: [],
+    ),
+  )
+}
+
+fn parse_route(path: String) -> Result(Route, PipelineError) {
+  case string.split(path, "/") {
+    ["", "svc", service, "ctl", verb] if service != "" && verb != "" ->
+      Ok(Route(target: "/svc/" <> service, verb:))
+    _ -> Error(InvalidTarget(path:))
+  }
+}
+
+fn require_applicable(registered: registry.Verb) -> Result(Nil, PipelineError) {
+  case registered.applies_to == "svc" {
+    True -> Ok(Nil)
+    False ->
+      Error(VerbNotApplicable(
+        verb: registered.name,
+        applies_to: registered.applies_to,
+      ))
+  }
+}
+
+fn to_intent(
+  registered: registry.Verb,
+  target: String,
+  arguments: BitArray,
+  context: runtime.IntentContext,
+) -> intent.Intent {
+  intent.Intent(
+    intent_id: context.intent_id,
+    goal_id: context.goal_id,
+    fencing_token: context.fencing_token,
+    idempotency_key: context.idempotency_key,
+    verb: registered.name,
+    target:,
+    args: arguments,
+    deadline: context.deadline,
+    saga: context.saga,
+  )
+}
+
+fn encode_before_image(current: projection.Entry, target: String) -> BitArray {
+  let qid_type = case qid.qid_type(current.qid) {
+    qid.Directory -> 0x80
+    qid.File -> 0
+  }
+  cbor.encode(
+    cbor.Map([
+      #(cbor.Text("path"), cbor.Text(current.path)),
+      #(cbor.Text("target"), cbor.Text(target)),
+      #(
+        cbor.Text("qid"),
+        cbor.Map([
+          #(cbor.Text("path"), cbor.Uint(qid.path(current.qid))),
+          #(cbor.Text("type"), cbor.Uint(qid_type)),
+          #(cbor.Text("version"), cbor.Uint(qid.version(current.qid))),
+        ]),
+      ),
+    ]),
+  )
+}

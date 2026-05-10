@@ -50,6 +50,23 @@ pub fn current_version(
   }
 }
 
+/// Summary: increments a path version inside the caller's existing transaction.
+/// 在调用方已有事务内递增路径版本。
+/// Concurrency: caller must hold BEGIN IMMEDIATE; this function never begins,
+/// commits, or rolls back a transaction. 调用方必须持有 BEGIN IMMEDIATE；
+/// 本函数不开启、提交或回滚事务。
+/// Errors: leaves transaction handling to the caller on every failure.
+/// 任何失败都交由调用方处理事务。
+pub fn bump_on_write_in_transaction(
+  store store: Store,
+  path path: String,
+) -> Result(Int, VersionError) {
+  use _ <- result.try(
+    qid.validate_canonical_path(path) |> result.map_error(InvalidPath),
+  )
+  bump_locked(connection.connection(store), path)
+}
+
 /// Summary: atomically initializes a path at version 1 or increments its version.
 /// 原子地将路径初始化为版本 1，或递增其版本。
 /// Returns: the new persisted version. 返回新的持久化版本。

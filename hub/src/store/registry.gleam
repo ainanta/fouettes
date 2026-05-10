@@ -52,6 +52,79 @@ pub type Verb {
 pub type Verifier =
   fn(Verb) -> Result(Nil, Nil)
 
+/// Summary: failures while reading one registered verb. 读取单个注册动词的失败类别。
+pub type LookupError {
+  /// No registration exists under the requested immutable name.
+  /// 请求的不可变名称没有注册项。
+  VerbNotFound(name: String)
+  /// Underlying SQLite error. 底层 SQLite 错误。
+  LookupSqlError(error: sqlight.Error)
+}
+
+/// Summary: reads one complete registration by name without caching it.
+/// 按名称读取一个完整注册项，不做缓存。
+/// Errors: VerbNotFound for an absent name; LookupSqlError for storage failures.
+/// 名称不存在返回 VerbNotFound；存储失败返回 LookupSqlError。
+pub fn lookup(
+  store store: Store,
+  name name: String,
+) -> Result(Verb, LookupError) {
+  use rows <- result.try(
+    sqlight.query(
+      "SELECT name, node_classes, applies_to, request_schema, preconditions, inverse, touches_data, snapshot_hook, timeout_ms, policy_default, idempotent, signature, reviewers, registered_at FROM verbs WHERE name = ?",
+      on: connection.connection(store),
+      with: [sqlight.text(name)],
+      expecting: verb_decoder(),
+    )
+    |> result.map_error(LookupSqlError),
+  )
+  case rows {
+    [verb] -> Ok(verb)
+    [] -> Error(VerbNotFound(name:))
+    _ ->
+      Error(
+        LookupSqlError(sqlight.SqlightError(
+          code: sqlight.GenericError,
+          message: "verb primary key returned multiple rows",
+          offset: -1,
+        )),
+      )
+  }
+}
+
+fn verb_decoder() -> decode.Decoder(Verb) {
+  use name <- decode.subfield([0], decode.string)
+  use node_classes <- decode.subfield([1], decode.string)
+  use applies_to <- decode.subfield([2], decode.string)
+  use request_schema <- decode.subfield([3], decode.bit_array)
+  use preconditions <- decode.subfield([4], decode.string)
+  use inverse <- decode.subfield([5], decode.string)
+  use touches_data <- decode.subfield([6], decode.int)
+  use snapshot_hook <- decode.subfield([7], decode.optional(decode.string))
+  use timeout_ms <- decode.subfield([8], decode.int)
+  use policy_default <- decode.subfield([9], decode.string)
+  use idempotent <- decode.subfield([10], decode.int)
+  use signature <- decode.subfield([11], decode.bit_array)
+  use reviewers <- decode.subfield([12], decode.string)
+  use registered_at <- decode.subfield([13], decode.int)
+  decode.success(Verb(
+    name:,
+    node_classes:,
+    applies_to:,
+    request_schema:,
+    preconditions:,
+    inverse:,
+    touches_data:,
+    snapshot_hook:,
+    timeout_ms:,
+    policy_default:,
+    idempotent:,
+    signature:,
+    reviewers:,
+    registered_at:,
+  ))
+}
+
 /// Summary: stub verifier accepting every signature; used until P14 lands the
 /// reviewer-key infrastructure. 桩验签：一律通过，待 P14 密钥体系落地后替换。
 pub fn stub_verifier(_verb: Verb) -> Result(Nil, Nil) {

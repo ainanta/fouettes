@@ -142,6 +142,11 @@ pub fn walk_response_when_encoded_counts_each_thirteen_byte_qid_test() {
     == expected
 }
 
+pub fn write_response_when_encoded_uses_accepted_body_count_test() {
+  assert wire.encode_response(wire.WriteReply(tag: 6, count: 65_536))
+    == <<11:little-size(32), 119, 6:little-size(16), 65_536:little-size(32)>>
+}
+
 pub fn read_response_when_encoded_uses_actual_data_count_test() {
   assert wire.encode_response(wire.ReadReply(tag: 4, data: <<1, 2, 3>>))
     == <<

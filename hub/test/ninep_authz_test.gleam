@@ -5,6 +5,7 @@ import authz/identity
 import gleam/bit_array
 import gleam/list
 import gleam/option.{None}
+import gleam/string
 import namespace/projection
 import ninep/connection
 import ninep/wire
@@ -165,7 +166,54 @@ pub fn read_when_client_ignores_write_only_mode_returns_eperm_test() {
         read.state,
         wire.Write(tag: 6, fid: 2, offset: 0, data: <<0xA0>>),
       )
-    assert written.response == wire.ErrorReply(tag: 6, errno: 2)
+    assert written.response == wire.WriteReply(tag: 6, count: 1)
+  })
+}
+
+pub fn write_when_body_exceeds_64_kib_returns_e2big_test() {
+  with_store(fn(store) {
+    register_verb(store, "svc.deploy")
+    let state = attached_state(store, identity.Operations)
+    let walked =
+      connection.handle_request(
+        state,
+        walk(tag: 3, fid: 1, new_fid: 2, names: [
+          "svc",
+          "web",
+          "ctl",
+          "svc.deploy",
+        ]),
+      )
+    let body = bit_array.from_string(string.repeat("x", 65_537))
+    let written =
+      connection.handle_request(
+        walked.state,
+        wire.Write(tag: 4, fid: 2, offset: 0, data: body),
+      )
+    assert written.response == wire.ErrorReply(tag: 4, errno: 7)
+  })
+}
+
+pub fn write_when_offset_is_nonzero_returns_einval_test() {
+  with_store(fn(store) {
+    register_verb(store, "svc.deploy")
+    let state = attached_state(store, identity.Operations)
+    let walked =
+      connection.handle_request(
+        state,
+        walk(tag: 3, fid: 1, new_fid: 2, names: [
+          "svc",
+          "web",
+          "ctl",
+          "svc.deploy",
+        ]),
+      )
+    let written =
+      connection.handle_request(
+        walked.state,
+        wire.Write(tag: 4, fid: 2, offset: 1, data: <<0xA0>>),
+      )
+    assert written.response == wire.ErrorReply(tag: 4, errno: 22)
   })
 }
 

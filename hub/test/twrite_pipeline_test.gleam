@@ -1,0 +1,417 @@
+import authz/identity
+import authz/view
+import cbor
+import gleam/bit_array
+import gleam/dynamic/decode
+import gleam/list
+import gleam/option.{None}
+import gleam/result
+import gleam/string
+import intent
+import namespace/projection
+import sqlight
+import store/connection
+import store/journal
+import store/migrate
+import store/qid_versions
+import store/registry
+import verb/agent_channel
+import verb/pipeline
+import verb/precondition
+import verb/runtime
+import verb/target_lock
+
+@external(erlang, "store_ffi", "make_temp_dir")
+fn make_temp_dir(prefix: String) -> String
+
+@external(erlang, "store_ffi", "remove_recursive")
+fn remove_recursive(path: String) -> Nil
+
+@external(erlang, "store_ffi", "priv_dir")
+fn priv_dir(app: String) -> Result(String, String)
+
+@external(erlang, "twrite_pipeline_test_ffi", "reset")
+fn reset_trace() -> Nil
+
+@external(erlang, "twrite_pipeline_test_ffi", "record_stage")
+fn record_stage(stage: String) -> Nil
+
+@external(erlang, "twrite_pipeline_test_ffi", "record_send")
+fn record_send(bytes: BitArray) -> Nil
+
+@external(erlang, "twrite_pipeline_test_ffi", "trace")
+fn call_trace() -> List(String)
+
+@external(erlang, "twrite_pipeline_test_ffi", "sent")
+fn sent_messages() -> List(BitArray)
+
+pub fn execute_when_body_exceeds_limit_rejects_before_authorization_test() {
+  with_store(fn(store) {
+    reset_trace()
+    let body = bit_array.from_string(string.repeat("x", 65_537))
+    let result = execute(store, "/sys/status", body, default_dependencies())
+    assert result == Error(pipeline.BodyTooLarge(size: 65_537, limit: 65_536))
+    assert call_trace() == []
+    assert sent_messages() == []
+  })
+}
+
+pub fn execute_when_view_denies_write_rejects_before_dispatch_test() {
+  with_store(fn(store) {
+    reset_trace()
+    let result = execute(store, "/sys/status", <<0xA0>>, default_dependencies())
+    assert result == Error(pipeline.AuthorizationFailed(view.OperationDenied))
+    assert call_trace() == []
+    assert sent_messages() == []
+  })
+}
+
+pub fn execute_when_verb_is_unregistered_rejects_before_lock_test() {
+  with_store(fn(store) {
+    reset_trace()
+    let result =
+      execute(store, "/svc/web/ctl/missing", <<0xA0>>, default_dependencies())
+    assert result
+      == Error(pipeline.RegistryFailed(registry.VerbNotFound("missing")))
+    assert call_trace() == []
+    assert sent_messages() == []
+  })
+}
+
+pub fn execute_when_arguments_violate_schema_rejects_before_conditions_test() {
+  with_store(fn(store) {
+    reset_trace()
+    let schema_bytes =
+      cbor.encode(cbor.Map([#(cbor.Text("value"), cbor.Text("uint"))]))
+    register_verb(store, "svc.deploy", schema_bytes, "true")
+    let args =
+      cbor.encode(cbor.Map([#(cbor.Text("value"), cbor.Text("wrong"))]))
+    let result =
+      execute(store, "/svc/web/ctl/svc.deploy", args, default_dependencies())
+    let assert Error(pipeline.ArgumentsRejected(_)) = result
+    assert call_trace() == []
+    assert sent_messages() == []
+  })
+}
+
+pub fn execute_when_precondition_is_false_rejects_before_lock_test() {
+  with_store(fn(store) {
+    reset_trace()
+    register_verb(store, "svc.stop", <<0xA0>>, "false")
+    let result =
+      execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, default_dependencies())
+    assert result == Error(pipeline.PreconditionFailed(expression: "false"))
+    assert call_trace() == ["conditions"]
+    assert sent_messages() == []
+  })
+}
+
+pub fn execute_when_target_is_locked_rejects_before_journal_test() {
+  with_store(fn(store) {
+    reset_trace()
+    register_verb(store, "svc.stop", <<0xA0>>, "true")
+    let dependencies =
+      pipeline.Dependencies(..default_dependencies(), target_lock: fn(_, _) {
+        record_stage("lock")
+        Error(target_lock.TargetBusy("/svc/web"))
+      })
+    let result = execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
+    assert result
+      == Error(pipeline.TargetLockFailed(target_lock.TargetBusy("/svc/web")))
+    assert call_trace() == ["conditions", "context", "lock"]
+    assert journal_count(store) == 0
+    assert sent_messages() == []
+  })
+}
+
+pub fn execute_when_journal_commit_fails_produces_no_agent_traffic_test() {
+  with_store(fn(store) {
+    reset_trace()
+    register_verb(store, "svc.stop", <<0xA0>>, "true")
+    let failure =
+      sqlight.SqlightError(
+        code: sqlight.GenericError,
+        message: "injected journal failure",
+        offset: -1,
+      )
+    let dependencies =
+      pipeline.Dependencies(..default_dependencies(), journal: fn(_, _) {
+        record_stage("journal")
+        Error(journal.SqlError(failure))
+      })
+    let result = execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
+    assert result == Error(pipeline.JournalFailed(journal.SqlError(failure)))
+    assert call_trace() == ["conditions", "context", "lock", "journal"]
+    assert journal_count(store) == 0
+    assert sent_messages() == []
+  })
+}
+
+pub fn execute_when_real_journal_insert_conflicts_does_not_send_twice_test() {
+  with_store(fn(store) {
+    reset_trace()
+    register_verb(store, "svc.stop", <<0xA0>>, "true")
+    let dependencies = default_dependencies()
+    let assert Ok(_) =
+      execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
+    let assert Error(pipeline.JournalFailed(_)) =
+      execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
+    assert list.length(sent_messages()) == 1
+    assert journal_count(store) == 1
+    let assert Ok(version) =
+      qid_versions.current_version(store:, path: "/svc/web/ctl/svc.stop")
+    assert version == 1
+  })
+}
+
+pub fn execute_when_intent_encoding_fails_after_journal_stub_does_not_send_test() {
+  with_store(fn(store) {
+    reset_trace()
+    register_verb(store, "svc.stop", <<0xA0>>, "true")
+    let dependencies =
+      pipeline.Dependencies(
+        ..default_dependencies(),
+        context: fn(_, _) { fixed_context_with_id(<<1, 2, 3>>) },
+        journal: fn(_, _) {
+          record_stage("journal")
+          Ok(Nil)
+        },
+      )
+    let result = execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
+    let assert Error(pipeline.IntentEncodingFailed(intent.InvalidField(
+      "intent_id",
+    ))) = result
+    assert call_trace() == ["conditions", "lock", "journal"]
+    assert sent_messages() == []
+  })
+}
+
+pub fn execute_when_send_fails_returns_error_after_durable_journal_test() {
+  with_store(fn(store) {
+    reset_trace()
+    register_verb(store, "svc.stop", <<0xA0>>, "true")
+    let dependencies =
+      pipeline.Dependencies(..default_dependencies(), sender: fn(_) {
+        record_stage("send")
+        Error(agent_channel.ChannelUnavailable("injected send failure"))
+      })
+    let result = execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
+    assert result
+      == Error(
+        pipeline.SendFailed(agent_channel.ChannelUnavailable(
+          "injected send failure",
+        )),
+      )
+    assert journal_count(store) == 1
+    assert sent_messages() == []
+  })
+}
+
+pub fn execute_when_all_stages_pass_persists_before_sending_test() {
+  with_store(fn(store) {
+    reset_trace()
+    register_verb(
+      store,
+      "svc.stop",
+      <<0xA0>>,
+      "service_exists(\"web\") && state_equals(\"/svc/web\", \"running\") && node_online(\"node-a\")",
+    )
+    let assert Ok(accepted) =
+      execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, default_dependencies())
+    assert call_trace() == ["conditions", "context", "lock", "journal", "send"]
+    assert accepted.body_size == 1
+    assert accepted.intent.verb == "svc.stop"
+    assert accepted.intent.target == "/svc/web"
+    assert accepted.intent.args == <<0xA0>>
+    assert accepted.intent.saga.compensation == ["svc.stop"]
+
+    let assert [encoded] = sent_messages()
+    assert intent.decode(encoded) == Ok(accepted.intent)
+    let assert Ok(#(stored_before, stored_intent, actor)) =
+      journal_payload(store)
+    assert stored_before == accepted.before_image
+    assert stored_intent == encoded
+    assert actor == "test-key"
+    let assert Ok(version) =
+      qid_versions.current_version(store:, path: "/svc/web/ctl/svc.stop")
+    assert version == 1
+  })
+}
+
+pub fn execute_when_body_is_exactly_64_kib_accepts_test() {
+  with_store(fn(store) {
+    reset_trace()
+    register_verb(store, "svc.deploy", cbor.encode(cbor.Text("bytes")), "true")
+    let payload = bit_array.from_string(string.repeat("x", 65_533))
+    let body = <<0x59, 65_533:big-size(16), payload:bits>>
+    let assert Ok(accepted) =
+      execute(store, "/svc/web/ctl/svc.deploy", body, default_dependencies())
+    assert accepted.body_size == 65_536
+    assert list.length(sent_messages()) == 1
+  })
+}
+
+fn default_dependencies() -> pipeline.Dependencies {
+  pipeline.Dependencies(
+    conditions: fn(_, _) {
+      record_stage("conditions")
+      Ok(
+        precondition.Context(
+          services: ["web"],
+          states: [#("/svc/web", "running")],
+          online_nodes: ["node-a"],
+        ),
+      )
+    },
+    context: fn(_, _) {
+      record_stage("context")
+      fixed_context_with_id(<<
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+      >>)
+    },
+    target_lock: fn(_, _) {
+      record_stage("lock")
+      Ok(Nil)
+    },
+    journal: fn(store, entry) {
+      record_stage("journal")
+      journal.append(store:, entry:)
+    },
+    sender: fn(bytes) {
+      record_send(bytes)
+      record_stage("send")
+      Ok(Nil)
+    },
+  )
+}
+
+fn fixed_context_with_id(intent_id: BitArray) -> runtime.IntentContext {
+  runtime.IntentContext(
+    intent_id:,
+    goal_id: "goal-test",
+    fencing_token: 7,
+    idempotency_key: "fixed-idempotency-key",
+    accepted_at: 1_762_000_000_000,
+    deadline: 1_762_000_030_000,
+    saga: intent.Saga(step: 0, compensation: ["svc.stop"]),
+  )
+}
+
+fn execute(
+  store: connection.Store,
+  path: String,
+  body: BitArray,
+  dependencies: pipeline.Dependencies,
+) -> Result(pipeline.Accepted, pipeline.PipelineError) {
+  let assert Ok(connection_identity) =
+    identity.assign("test-key", identity.Operations)
+  pipeline.execute(
+    store:,
+    services:,
+    request: pipeline.Request(
+      path:,
+      visibility: view.for_identity(connection_identity),
+      connection_identity:,
+      body:,
+    ),
+    dependencies:,
+  )
+}
+
+fn services(
+  _store: connection.Store,
+) -> Result(List(projection.Service), projection.ProjectionError) {
+  Ok([projection.Service(name: "web", node_class: "prod")])
+}
+
+fn register_verb(
+  store: connection.Store,
+  name: String,
+  request_schema: BitArray,
+  preconditions: String,
+) -> Nil {
+  let verb =
+    registry.Verb(
+      name:,
+      node_classes: "prod",
+      applies_to: "svc",
+      request_schema:,
+      preconditions:,
+      inverse: name,
+      touches_data: 0,
+      snapshot_hook: None,
+      timeout_ms: 30_000,
+      policy_default: "rollback",
+      idempotent: 1,
+      signature: <<"test-signature">>,
+      reviewers: "operations-key",
+      registered_at: 1_762_000_000,
+    )
+  let assert Ok(Nil) =
+    registry.register(
+      store:,
+      actor: "operations-key",
+      occurred_at: "2026-11-15T00:00:00.000Z",
+      verbs: [verb],
+      verifier: registry.stub_verifier,
+    )
+  Nil
+}
+
+fn journal_count(store: connection.Store) -> Int {
+  let assert Ok(rows) =
+    sqlight.query(
+      "SELECT count(*) FROM twrite_journal",
+      on: connection.connection(store),
+      with: [],
+      expecting: decode.at([0], decode.int),
+    )
+  let assert [count] = rows
+  count
+}
+
+fn journal_payload(
+  store: connection.Store,
+) -> Result(#(BitArray, BitArray, String), sqlight.Error) {
+  use rows <- result.try(sqlight.query(
+    "SELECT before_image, intent, actor FROM twrite_journal",
+    on: connection.connection(store),
+    with: [],
+    expecting: payload_decoder(),
+  ))
+  let assert [payload] = rows
+  Ok(payload)
+}
+
+fn payload_decoder() -> decode.Decoder(#(BitArray, BitArray, String)) {
+  use before <- decode.subfield([0], decode.bit_array)
+  use encoded <- decode.subfield([1], decode.bit_array)
+  use actor <- decode.subfield([2], decode.string)
+  decode.success(#(before, encoded, actor))
+}
+
+fn with_store(run: fn(connection.Store) -> Nil) -> Nil {
+  let dir = make_temp_dir("hub-twrite-pipeline-test")
+  let assert Ok(store) = connection.open(dir <> "/hub.db")
+  let assert Ok(priv) = priv_dir("hub")
+  let assert Ok(_) =
+    migrate.migrate(store:, migrations_dir: priv <> "/migrations")
+  run(store)
+  let assert Ok(_) = connection.close(store)
+  remove_recursive(dir)
+}

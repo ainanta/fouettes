@@ -41,6 +41,12 @@ pub fn key_class(identity: Identity) -> KeyClass {
   identity.key_class
 }
 
+/// Summary: returns the non-secret identity name used for journal attribution.
+/// 返回用于 journal 归因的非机密身份名称。
+pub fn name(identity: Identity) -> String {
+  identity.name
+}
+
 /// Summary: returns the built-in operations identity for the loopback skeleton.
 /// 返回回环骨架使用的内置运维身份。
 /// Invariants: this placeholder contains no credential and is replaced by the

@@ -34,6 +34,8 @@ const r_walk = 111
 
 const r_read = 117
 
+const r_write = 119
+
 const r_clunk = 121
 
 const r_getattr = 25
@@ -65,6 +67,7 @@ pub type Response {
   AttachReply(tag: Int, qid: qid.Qid)
   WalkReply(tag: Int, qids: List(qid.Qid))
   ReadReply(tag: Int, data: BitArray)
+  WriteReply(tag: Int, count: Int)
   GetattrReply(tag: Int, valid: Int, qid: qid.Qid, mode: Int, size: Int)
   ClunkReply(tag: Int)
   ErrorReply(tag: Int, errno: Int)
@@ -269,6 +272,11 @@ pub fn encode_response(response: Response) -> BitArray {
       tag:little-size(16),
       bit_array.byte_size(data):little-size(32),
       data:bits,
+    >>
+    WriteReply(tag:, count:) -> <<
+      r_write:8,
+      tag:little-size(16),
+      count:little-size(32),
     >>
     GetattrReply(tag:, valid:, qid:, mode:, size:) -> {
       let directory = mode >= 2_147_483_648

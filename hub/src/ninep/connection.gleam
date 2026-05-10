@@ -14,6 +14,8 @@ import namespace/projection
 import ninep/wire
 import qid
 import store/connection as store_connection
+import store/registry
+import verb/pipeline
 
 const no_fid = 0xFFFF_FFFF
 
@@ -23,7 +25,11 @@ const e_noent = 2
 
 const e_io = 5
 
+const e_too_big = 7
+
 const e_badf = 9
+
+const e_busy = 16
 
 const e_exist = 17
 
@@ -34,8 +40,6 @@ const e_inval = 22
 const e_proto = 71
 
 const e_not_supported = 95
-
-const max_write_body = 65_536
 
 const getattr_all = 0x3FFF
 
@@ -57,6 +61,7 @@ pub opaque type State {
     services: projection.ServiceSource,
     identity: identity.Identity,
     fids: Dict(Int, Fid),
+    write_pipeline: pipeline.Dependencies,
     negotiated: Bool,
     msize: Int,
   )
@@ -96,11 +101,30 @@ pub fn new_state_with_identity(
   services: projection.ServiceSource,
   connection_identity: identity.Identity,
 ) -> State {
+  new_state_with_dependencies(
+    store,
+    services,
+    connection_identity,
+    pipeline.default_dependencies(),
+  )
+}
+
+/// Summary: constructs state with explicit write-pipeline side-effect boundaries.
+/// 使用显式写入管道副作用边界构造状态。
+/// Invariants: dependencies survive protocol negotiation resets exactly like identity.
+/// 不变量：依赖与身份一样在协议协商重置后保留。
+pub fn new_state_with_dependencies(
+  store: store_connection.Store,
+  services: projection.ServiceSource,
+  connection_identity: identity.Identity,
+  write_pipeline: pipeline.Dependencies,
+) -> State {
   State(
     store:,
     services:,
     identity: connection_identity,
     fids: dict.new(),
+    write_pipeline:,
     negotiated: False,
     msize: wire.max_msize,
   )
@@ -154,7 +178,12 @@ fn handle_version(state: State, request: wire.Request) -> Outcome {
       case version == wire.protocol_version {
         False ->
           close_with(
-            new_state_with_identity(state.store, state.services, state.identity),
+            new_state_with_dependencies(
+              state.store,
+              state.services,
+              state.identity,
+              state.write_pipeline,
+            ),
             wire.VersionReply(
               tag:,
               msize: wire.min_msize,
@@ -165,10 +194,11 @@ fn handle_version(state: State, request: wire.Request) -> Outcome {
           case requested < wire.min_msize {
             True ->
               close_with(
-                new_state_with_identity(
+                new_state_with_dependencies(
                   state.store,
                   state.services,
                   state.identity,
+                  state.write_pipeline,
                 ),
                 wire.ErrorReply(tag:, errno: e_inval),
               )
@@ -183,6 +213,7 @@ fn handle_version(state: State, request: wire.Request) -> Outcome {
                   services: state.services,
                   identity: state.identity,
                   fids: dict.new(),
+                  write_pipeline: state.write_pipeline,
                   negotiated: True,
                   msize: negotiated,
                 ),
@@ -536,20 +567,36 @@ fn handle_write(
   state: State,
   tag: Int,
   fid: Int,
-  _offset: Int,
+  offset: Int,
   data: BitArray,
 ) -> Outcome {
   case dict.get(state.fids, fid) {
     Error(Nil) -> reply(state, wire.ErrorReply(tag:, errno: e_badf))
     Ok(entry) ->
-      case view.authorize(entry.visibility, entry.path, view.Write) {
-        Error(error) ->
-          reply(state, wire.ErrorReply(tag:, errno: authz_errno(error)))
-        Ok(Nil) ->
-          case bit_array.byte_size(data) > max_write_body {
-            True -> reply(state, wire.ErrorReply(tag:, errno: e_inval))
-            False -> reply(state, wire.ErrorReply(tag:, errno: e_noent))
+      case offset == 0 {
+        False -> reply(state, wire.ErrorReply(tag:, errno: e_inval))
+        True -> {
+          let request =
+            pipeline.Request(
+              path: entry.path,
+              visibility: entry.visibility,
+              connection_identity: state.identity,
+              body: data,
+            )
+          case
+            pipeline.execute(
+              store: state.store,
+              services: state.services,
+              request:,
+              dependencies: state.write_pipeline,
+            )
+          {
+            Ok(accepted) ->
+              reply(state, wire.WriteReply(tag:, count: accepted.body_size))
+            Error(error) ->
+              reply(state, wire.ErrorReply(tag:, errno: pipeline_errno(error)))
           }
+        }
       }
   }
 }
@@ -570,6 +617,26 @@ fn child_path(parent: String, name: String) -> String {
   case parent {
     "/" -> "/" <> name
     _ -> parent <> "/" <> name
+  }
+}
+
+fn pipeline_errno(error: pipeline.PipelineError) -> Int {
+  case error {
+    pipeline.BodyTooLarge(..) -> e_too_big
+    pipeline.AuthorizationFailed(error:) -> authz_errno(error)
+    pipeline.InvalidTarget(..) -> e_noent
+    pipeline.RegistryFailed(registry.VerbNotFound(..)) -> e_noent
+    pipeline.RegistryFailed(registry.LookupSqlError(..)) -> e_io
+    pipeline.ProjectionFailed(error:) -> projection_errno(error)
+    pipeline.VerbNotApplicable(..) -> e_inval
+    pipeline.ArgumentsMalformed(..) | pipeline.ArgumentsRejected(..) -> e_inval
+    pipeline.ConditionsUnavailable(..) -> e_io
+    pipeline.PreconditionMalformed(..) -> e_inval
+    pipeline.PreconditionFailed(..) -> e_perm
+    pipeline.TargetLockFailed(..) -> e_busy
+    pipeline.JournalFailed(..)
+    | pipeline.IntentEncodingFailed(..)
+    | pipeline.SendFailed(..) -> e_io
   }
 }
 
