@@ -17,6 +17,7 @@ lint:
     cd hub && gleam check
     cd executors/gleam-ref && gleam check
     cd sdks/python-executor && ruff check .
+    scripts/check-key-material.sh
 
 test:
     cargo test --workspace

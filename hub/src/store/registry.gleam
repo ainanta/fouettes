@@ -15,6 +15,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import qid
+import security/reviewer
 import sqlight.{type Connection}
 import store/audit
 import store/connection.{type Store}
@@ -43,9 +44,8 @@ pub type Verb {
   )
 }
 
-/// Summary: signature verification interface; P14 replaces the stub with real
-/// reviewer-key verification without changing this signature.
-/// 验签接口：P14 用真验签替换桩实现，接口签名不变。
+/// Summary: signature verification interface for the registration validation pipeline.
+/// 注册校验管道使用的验签接口。
 /// Params: verb is the full registration request (name, reviewers, signature).
 /// 参数为完整注册请求（name、reviewers、signature）。
 /// Returns: Ok(Nil) to accept, Error(Nil) to reject. 通过返回 Ok，拒绝返回 Error。
@@ -125,10 +125,55 @@ fn verb_decoder() -> decode.Decoder(Verb) {
   ))
 }
 
-/// Summary: stub verifier accepting every signature; used until P14 lands the
-/// reviewer-key infrastructure. 桩验签：一律通过，待 P14 密钥体系落地后替换。
-pub fn stub_verifier(_verb: Verb) -> Result(Nil, Nil) {
-  Ok(Nil)
+/// Summary: constructs CA-backed reviewer verification with an explicit trust policy.
+/// 使用显式信任策略构造基于 CA 的 reviewer 验签器。
+/// Invariants: there is no accept-all verifier; every registration needs a trusted signature.
+/// 不变量：不存在全通过验签器；每次注册都需要受信签名。
+pub fn ca_verifier(config: reviewer.Config) -> Verifier {
+  fn(verb: Verb) {
+    reviewer.verify(
+      config,
+      verb.reviewers,
+      signing_payload(verb),
+      verb.signature,
+    )
+  }
+}
+
+/// Summary: encodes every registration field except signature as deterministic CBOR.
+/// 将除 signature 外的全部注册字段编码为确定性 CBOR。
+/// Invariants: map keys are canonicalized by the CBOR encoder; Null preserves an absent
+/// snapshot hook, and negative integers remain representable for total validation behavior.
+/// 不变量：map 键由 CBOR 编码器规范化；Null 保留缺失的 snapshot hook，
+/// 负整数也可表示，以保证校验行为的全函数性。
+pub fn signing_payload(verb: Verb) -> BitArray {
+  cbor.encode(
+    cbor.Map([
+      #(cbor.Text("name"), cbor.Text(verb.name)),
+      #(cbor.Text("node_classes"), cbor.Text(verb.node_classes)),
+      #(cbor.Text("applies_to"), cbor.Text(verb.applies_to)),
+      #(cbor.Text("request_schema"), cbor.Bytes(verb.request_schema)),
+      #(cbor.Text("preconditions"), cbor.Text(verb.preconditions)),
+      #(cbor.Text("inverse"), cbor.Text(verb.inverse)),
+      #(cbor.Text("touches_data"), signed_integer(verb.touches_data)),
+      #(cbor.Text("snapshot_hook"), case verb.snapshot_hook {
+        Some(hook) -> cbor.Text(hook)
+        None -> cbor.Null
+      }),
+      #(cbor.Text("timeout_ms"), signed_integer(verb.timeout_ms)),
+      #(cbor.Text("policy_default"), cbor.Text(verb.policy_default)),
+      #(cbor.Text("idempotent"), signed_integer(verb.idempotent)),
+      #(cbor.Text("reviewers"), cbor.Text(verb.reviewers)),
+      #(cbor.Text("registered_at"), signed_integer(verb.registered_at)),
+    ]),
+  )
+}
+
+fn signed_integer(value: Int) -> cbor.Value {
+  case value >= 0 {
+    True -> cbor.Uint(value)
+    False -> cbor.Nint(-1 - value)
+  }
 }
 
 /// Summary: rejection modes of the registration flow. 注册流程的拒绝类别。
@@ -144,6 +189,9 @@ pub type RegisterError {
   /// registered_at cannot be represented by the audit CBOR unsigned integer.
   /// registered_at 无法由审计 CBOR 无符号整数表示。
   InvalidRegisteredAt(name: String)
+  /// A numeric registration field cannot be represented as a CBOR unsigned integer.
+  /// 数值注册字段无法由 CBOR 无符号整数表示。
+  NumericOutOfRange(name: String, field: String)
   /// Audit path derived from the verb name is not canonical.
   /// 由动词名派生的审计路径不符合规范形式。
   InvalidAuditPath(name: String, reason: qid.PathError)
@@ -166,11 +214,11 @@ const mask64: Int = 0xFFFF_FFFF_FFFF_FFFF
 /// Returns: Nil when the whole batch committed. 整批提交成功返回 Nil。
 /// Errors: any rejection aborts the batch and rolls back; nothing is persisted.
 /// 任一拒绝即中止并回滚，不落任何数据。
-/// Invariants: validation order is timestamp range -> schema parse -> data flag
-/// and snapshot hook -> signature -> dangling inverse; no application-level
-/// NULL-inverse fallback exists.
-/// 校验顺序：时间戳范围 → schema 解析 → 数据标志与 snapshot hook → 验签 →
-/// inverse 悬空；不存在 inverse 为空的兜底放行。
+/// Invariants: validation order is timestamp and unsigned-numeric ranges -> schema
+/// parse -> data flag and snapshot hook -> signature -> dangling inverse; numeric
+/// range checks always precede CBOR signing and no NULL-inverse fallback exists.
+/// 校验顺序：时间戳与无符号数值范围 → schema 解析 → 数据标志与 snapshot hook →
+/// 验签 → inverse 悬空；数值范围校验先于 CBOR 签名，不存在 inverse 为空的兜底放行。
 /// Side effects: one transaction with verb INSERTs and audit INSERTs.
 /// 副作用：单事务内执行动词与审计的 INSERT。
 pub fn register(
@@ -206,6 +254,9 @@ fn validate_batch(
     }),
   )
   use _ <- result.try(
+    list.try_fold(verbs, Nil, fn(_, verb) { validate_unsigned_fields(verb) }),
+  )
+  use _ <- result.try(
     list.try_fold(verbs, Nil, fn(_, verb) {
       case cbor.decode(verb.request_schema) {
         Ok(_) -> Ok(Nil)
@@ -236,6 +287,27 @@ fn validate_batch(
     }),
   )
   Ok(Nil)
+}
+
+fn validate_unsigned_fields(verb: Verb) -> Result(Nil, RegisterError) {
+  validate_unsigned_field(verb.name, [
+    #("timeout_ms", verb.timeout_ms),
+    #("idempotent", verb.idempotent),
+  ])
+}
+
+fn validate_unsigned_field(
+  name: String,
+  fields: List(#(String, Int)),
+) -> Result(Nil, RegisterError) {
+  case fields {
+    [] -> Ok(Nil)
+    [#(field, value), ..rest] ->
+      case value >= 0 && value <= mask64 {
+        True -> validate_unsigned_field(name, rest)
+        False -> Error(NumericOutOfRange(name:, field:))
+      }
+  }
 }
 
 fn insert_batch(

@@ -1,6 +1,7 @@
 import gleam/io
 import gleam/result
 import ninep/server
+import security/tls
 import store/connection
 import store/migrate
 
@@ -14,12 +15,16 @@ pub fn main() -> Nil {
     Ok(port) ->
       case database_path_from_env(default_database_path) {
         Error(message) -> io.println("error: " <> message)
-        Ok(database_path) -> run_hub(port, database_path)
+        Ok(database_path) ->
+          case tls.from_env() {
+            Error(message) -> io.println("error: " <> message)
+            Ok(tls_config) -> run_hub(port, database_path, tls_config)
+          }
       }
   }
 }
 
-fn run_hub(port: Int, database_path: String) -> Nil {
+fn run_hub(port: Int, database_path: String, tls_config: tls.Config) -> Nil {
   case connection.open(database_path) {
     Error(_) -> io.println("error: could not open hub store")
     Ok(store) ->
@@ -29,7 +34,7 @@ fn run_hub(port: Int, database_path: String) -> Nil {
           io.println("error: " <> message)
         }
         Ok(Nil) -> {
-          case server.run(port, store) {
+          case server.run(port, store, tls_config) {
             Ok(Nil) -> Nil
             Error(message) -> io.println("error: " <> message)
           }

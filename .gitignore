@@ -12,3 +12,12 @@ __pycache__/
 
 # Tooling
 .mise/
+
+# Server key material; only explicit test fixtures may be committed.
+config/*
+!config/.gitignore
+*.key
+*-key.pem
+*.p12
+*.pfx
+!pki/testdata/**

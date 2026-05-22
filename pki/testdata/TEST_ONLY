@@ -1,0 +1,6 @@
+TEST KEY MATERIAL ONLY / 仅测试密钥材料
+
+Every private key below this directory is a disposable public test fixture.
+本目录下的所有私钥都是可公开、可丢弃的测试夹具。
+Never use these certificates or keys outside automated tests.
+严禁在自动化测试之外使用这些证书或密钥。

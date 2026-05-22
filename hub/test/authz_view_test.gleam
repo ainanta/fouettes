@@ -11,21 +11,23 @@ import qid
 pub fn key_class_when_reserved_is_not_assignable_test() {
   list.each([identity.Audit, identity.Emergency], fn(key_class) {
     let assert Error(identity.KeyClassUnavailable(key_class: actual)) =
-      identity.assign("reserved", key_class)
+      identity.assign("reserved", key_class, "people")
     assert actual == key_class
   })
 
-  let assert Ok(operations) = identity.assign("operations", identity.Operations)
+  let assert Ok(operations) =
+    identity.assign("operations", identity.Operations, "people")
   let assert Ok(development) =
-    identity.assign("development", identity.Development)
+    identity.assign("development", identity.Development, "people")
   assert identity.key_class(operations) == identity.Operations
   assert identity.key_class(development) == identity.Development
 }
 
 pub fn view_when_identity_differs_isolates_node_without_prefix_leaks_test() {
-  let assert Ok(operations) = identity.assign("operations", identity.Operations)
+  let assert Ok(operations) =
+    identity.assign("operations", identity.Operations, "people")
   let assert Ok(development) =
-    identity.assign("development", identity.Development)
+    identity.assign("development", identity.Development, "people")
   let operations_view = view.for_identity(operations)
   let development_view = view.for_identity(development)
 
@@ -41,7 +43,7 @@ pub fn view_when_identity_differs_isolates_node_without_prefix_leaks_test() {
 
 pub fn authorize_when_mode_differs_enforces_read_and_write_independently_test() {
   let assert Ok(development) =
-    identity.assign("development", identity.Development)
+    identity.assign("development", identity.Development, "people")
   let current = view.for_identity(development)
 
   assert view.authorize(current, "/sys/status", view.Read) == Ok(Nil)

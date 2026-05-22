@@ -9,6 +9,7 @@ import gleam/result
 import gleam/string
 import intent
 import namespace/projection
+import reviewer_fixtures
 import sqlight
 import store/connection
 import store/journal
@@ -319,7 +320,7 @@ fn execute(
   dependencies: pipeline.Dependencies,
 ) -> Result(pipeline.Accepted, pipeline.PipelineError) {
   let assert Ok(connection_identity) =
-    identity.assign("test-key", identity.Operations)
+    identity.assign("test-key", identity.Operations, "people")
   pipeline.execute(
     store:,
     services:,
@@ -367,8 +368,8 @@ fn register_verb(
       store:,
       actor: "operations-key",
       occurred_at: "2026-11-15T00:00:00.000Z",
-      verbs: [verb],
-      verifier: registry.stub_verifier,
+      verbs: [reviewer_fixtures.signed(verb)],
+      verifier: reviewer_fixtures.verifier(),
     )
   Nil
 }

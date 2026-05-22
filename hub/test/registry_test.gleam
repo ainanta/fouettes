@@ -3,6 +3,7 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
 import qid
+import reviewer_fixtures
 import sqlight
 import store/connection.{type Store}
 import store/migrate
@@ -55,7 +56,7 @@ fn sample_verb(name: String, inverse: String) -> registry.Verb {
     policy_default: "rollback",
     idempotent: 1,
     signature: <<"stub-signature">>,
-    reviewers: "ops-key",
+    reviewers: "operations-key",
     registered_at: 1_762_000_000,
   )
 }
@@ -64,12 +65,18 @@ fn register_one(
   store: Store,
   verb: registry.Verb,
 ) -> Result(Nil, registry.RegisterError) {
+  let prepared = case
+    verb.registered_at >= 0 && verb.registered_at <= 18_446_744_073_709_551_615
+  {
+    True -> reviewer_fixtures.signed(verb)
+    False -> verb
+  }
   registry.register(
     store:,
     actor: "ops-key",
     occurred_at: "2026-11-14T00:00:00.000Z",
-    verbs: [verb],
-    verifier: registry.stub_verifier,
+    verbs: [prepared],
+    verifier: reviewer_fixtures.verifier(),
   )
 }
 
@@ -135,11 +142,14 @@ pub fn register_when_batch_inverses_point_to_each_other_succeeds_test() {
       store:,
       actor: "ops-key",
       occurred_at: "2026-11-14T00:00:00.000Z",
-      verbs: [
-        sample_verb("svc.stop", "svc.start"),
-        sample_verb("svc.start", "svc.stop"),
-      ],
-      verifier: registry.stub_verifier,
+      verbs: list.map(
+        [
+          sample_verb("svc.stop", "svc.start"),
+          sample_verb("svc.start", "svc.stop"),
+        ],
+        reviewer_fixtures.signed,
+      ),
+      verifier: reviewer_fixtures.verifier(),
     )
 
   let assert Ok(names) =
@@ -286,6 +296,57 @@ pub fn register_when_registered_at_is_outside_u64_rejects_test() {
   cleanup(store, dir)
 }
 
+pub fn register_when_numeric_fields_are_outside_u64_rejects_before_signing_test() {
+  let #(store, dir) = migrated_store()
+  let overflow = 18_446_744_073_709_551_616
+  let cases = [
+    #(
+      registry.Verb(
+        ..sample_verb("svc.timeout-low", "svc.timeout-low"),
+        timeout_ms: -1,
+      ),
+      "timeout_ms",
+    ),
+    #(
+      registry.Verb(
+        ..sample_verb("svc.timeout-high", "svc.timeout-high"),
+        timeout_ms: overflow,
+      ),
+      "timeout_ms",
+    ),
+    #(
+      registry.Verb(
+        ..sample_verb("svc.idempotent-low", "svc.idempotent-low"),
+        idempotent: -1,
+      ),
+      "idempotent",
+    ),
+    #(
+      registry.Verb(
+        ..sample_verb("svc.idempotent-high", "svc.idempotent-high"),
+        idempotent: overflow,
+      ),
+      "idempotent",
+    ),
+  ]
+  list.each(cases, fn(test_case) {
+    let #(verb, field) = test_case
+    let result =
+      registry.register(
+        store:,
+        actor: "operations-key",
+        occurred_at: "2026-11-14T00:00:00.000Z",
+        verbs: [verb],
+        verifier: fn(_verb) {
+          panic as "numeric validation must precede signing"
+        },
+      )
+    assert result == Error(registry.NumericOutOfRange(name: verb.name, field:))
+  })
+  assert_registration_left_no_rows(store)
+  cleanup(store, dir)
+}
+
 pub fn register_when_audit_path_is_not_canonical_rejects_and_rolls_back_test() {
   let #(store, dir) = migrated_store()
 
@@ -331,6 +392,53 @@ pub fn register_when_verifier_rejects_returns_signature_invalid_test() {
   cleanup(store, dir)
 }
 
+pub fn register_when_signed_content_is_tampered_rejects_signature_test() {
+  let #(store, dir) = migrated_store()
+  let signed = reviewer_fixtures.signed(sample_verb("svc.stop", "svc.stop"))
+  let tampered = registry.Verb(..signed, name: "svc.changed")
+  let result =
+    registry.register(
+      store:,
+      actor: "operations-key",
+      occurred_at: "2026-11-14T00:00:00.000Z",
+      verbs: [tampered],
+      verifier: reviewer_fixtures.verifier(),
+    )
+  assert result == Error(registry.SignatureInvalid(name: "svc.changed"))
+  assert_registration_left_no_rows(store)
+  cleanup(store, dir)
+}
+
+pub fn verifier_when_reviewer_is_unknown_untrusted_or_revoked_rejects_test() {
+  let verify = reviewer_fixtures.verifier()
+  let unknown =
+    reviewer_fixtures.signed(
+      registry.Verb(
+        ..sample_verb("svc.unknown", "svc.unknown"),
+        reviewers: "missing-key",
+      ),
+    )
+  let wrong_ca =
+    reviewer_fixtures.signed_with(
+      registry.Verb(
+        ..sample_verb("svc.wrong", "svc.wrong"),
+        reviewers: "wrong-key",
+      ),
+      "wrong-key",
+    )
+  let revoked =
+    reviewer_fixtures.signed_with(
+      registry.Verb(
+        ..sample_verb("svc.revoked", "svc.revoked"),
+        reviewers: "revoked-key",
+      ),
+      "revoked-key",
+    )
+  assert verify(unknown) == Error(Nil)
+  assert verify(wrong_ca) == Error(Nil)
+  assert verify(revoked) == Error(Nil)
+}
+
 pub fn register_when_second_verb_fails_rolls_back_first_test() {
   let #(store, dir) = migrated_store()
 
@@ -339,11 +447,14 @@ pub fn register_when_second_verb_fails_rolls_back_first_test() {
       store:,
       actor: "ops-key",
       occurred_at: "2026-11-14T00:00:00.000Z",
-      verbs: [
-        sample_verb("svc.good", "svc.good"),
-        registry.Verb(..sample_verb("svc.bad", "svc.bad"), touches_data: 1),
-      ],
-      verifier: registry.stub_verifier,
+      verbs: list.map(
+        [
+          sample_verb("svc.good", "svc.good"),
+          registry.Verb(..sample_verb("svc.bad", "svc.bad"), touches_data: 1),
+        ],
+        reviewer_fixtures.signed,
+      ),
+      verifier: reviewer_fixtures.verifier(),
     )
   assert result == Error(registry.MissingSnapshotHook(name: "svc.bad"))
 

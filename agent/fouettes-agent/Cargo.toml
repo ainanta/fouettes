@@ -9,3 +9,5 @@ publish.workspace = true
 
 [dependencies]
 fouettes-agent-core = { path = "../fouettes-agent-core" }
+# NOTE: certificate loading and TLS 1.3 client configuration are shared with the enrollment CA crate. 证书加载与 TLS 1.3 客户端配置同 enrollment CA crate 共享。
+fouettes-pki = { path = "../../pki" }

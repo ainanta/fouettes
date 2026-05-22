@@ -1,6 +1,7 @@
 //// Real-byte read-path tests over negotiation, attach, walk, read and getattr.
 //// 覆盖协商、attach、walk、read 与 getattr 的真实字节读路径测试。
 
+import authz/identity
 import gleam/bit_array
 import gleam/list
 import gleam/option.{None}
@@ -8,6 +9,7 @@ import namespace/projection
 import ninep/connection.{type Outcome}
 import ninep/wire
 import qid
+import reviewer_fixtures
 import store/connection as store_connection
 import store/migrate
 import store/qid_versions
@@ -307,10 +309,14 @@ pub fn qid_when_version_advances_is_consistent_across_operations_test() {
 }
 
 fn attached_state(store: store_connection.Store) -> connection.State {
+  let assert Ok(connection_identity) =
+    identity.assign("operations-key", identity.Operations, "people")
   let initial =
-    connection.new_state_with_services(store, fn(_store) {
-      Ok([projection.Service(name: "web", node_class: "prod")])
-    })
+    connection.new_state_with_services(
+      store,
+      fn(_store) { Ok([projection.Service(name: "web", node_class: "prod")]) },
+      connection_identity,
+    )
   let version =
     connection.handle_frame(
       initial,
@@ -407,7 +413,7 @@ fn register_verb(
       policy_default: "rollback",
       idempotent: 1,
       signature: <<"stub-signature">>,
-      reviewers: "ops-key",
+      reviewers: "operations-key",
       registered_at: 1_762_000_000,
     )
   let assert Ok(Nil) =
@@ -415,8 +421,8 @@ fn register_verb(
       store:,
       actor: "ops-key",
       occurred_at: "2026-11-15T00:00:00.000Z",
-      verbs: [verb],
-      verifier: registry.stub_verifier,
+      verbs: [reviewer_fixtures.signed(verb)],
+      verifier: reviewer_fixtures.verifier(),
     )
   Nil
 }

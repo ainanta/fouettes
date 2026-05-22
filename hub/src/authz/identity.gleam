@@ -13,7 +13,7 @@ pub type KeyClass {
 /// Summary: authenticated connection identity without key material.
 /// 不含密钥材料的已认证连接身份。
 pub opaque type Identity {
-  Identity(name: String, key_class: KeyClass)
+  Identity(name: String, key_class: KeyClass, node_class: String)
 }
 
 /// Summary: identity assignment failures.
@@ -29,9 +29,10 @@ pub type AssignmentError {
 pub fn assign(
   name: String,
   key_class: KeyClass,
+  node_class: String,
 ) -> Result(Identity, AssignmentError) {
   case key_class {
-    Operations | Development -> Ok(Identity(name:, key_class:))
+    Operations | Development -> Ok(Identity(name:, key_class:, node_class:))
     Audit | Emergency -> Error(KeyClassUnavailable(key_class:))
   }
 }
@@ -47,11 +48,8 @@ pub fn name(identity: Identity) -> String {
   identity.name
 }
 
-/// Summary: returns the built-in operations identity for the loopback skeleton.
-/// 返回回环骨架使用的内置运维身份。
-/// Invariants: this placeholder contains no credential and is replaced by the
-/// authenticated connection identity when transport authentication is wired.
-/// 不变量：该占位身份不含凭据；传输认证接线后由已认证连接身份替代。
-pub fn stub_operations() -> Identity {
-  Identity(name: "loopback-operations", key_class: Operations)
+/// Summary: returns the authenticated certificate's node class.
+/// 返回已认证证书中的节点类别。
+pub fn node_class(identity: Identity) -> String {
+  identity.node_class
 }

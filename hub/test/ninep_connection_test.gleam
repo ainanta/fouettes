@@ -1,6 +1,7 @@
 //// Connection-state and operation-dispatch tests for the 9P server.
 //// 9P 服务端的连接状态与操作分派测试。
 
+import authz/identity
 import gleam/list
 import ninep/connection.{Outcome}
 import ninep/wire
@@ -19,7 +20,7 @@ fn priv_dir(app: String) -> Result(String, String)
 
 pub fn version_when_valid_negotiates_within_server_bounds_test() {
   with_store(fn(store) {
-    let initial = connection.new_state(store)
+    let initial = connection.new_state(store, test_identity())
     let low = connection.handle_request(initial, version(65_540))
     assert low.response
       == wire.VersionReply(tag: 1, msize: 65_540, version: "9P2000.L")
@@ -37,7 +38,7 @@ pub fn version_when_protocol_differs_returns_unknown_and_closes_test() {
   with_store(fn(store) {
     let outcome =
       connection.handle_request(
-        connection.new_state(store),
+        connection.new_state(store, test_identity()),
         wire.Version(tag: 9, msize: 65_540, version: "9P2000"),
       )
     assert outcome.response
@@ -49,7 +50,10 @@ pub fn version_when_protocol_differs_returns_unknown_and_closes_test() {
 pub fn version_when_msize_is_below_minimum_rejects_and_closes_test() {
   with_store(fn(store) {
     let outcome =
-      connection.handle_request(connection.new_state(store), version(65_539))
+      connection.handle_request(
+        connection.new_state(store, test_identity()),
+        version(65_539),
+      )
     assert outcome.response == wire.ErrorReply(tag: 1, errno: 22)
     assert outcome.close
   })
@@ -58,7 +62,10 @@ pub fn version_when_msize_is_below_minimum_rejects_and_closes_test() {
 pub fn request_before_version_when_received_is_rejected_test() {
   with_store(fn(store) {
     let outcome =
-      connection.handle_request(connection.new_state(store), clunk(1))
+      connection.handle_request(
+        connection.new_state(store, test_identity()),
+        clunk(1),
+      )
     assert outcome.response == wire.ErrorReply(tag: 1, errno: 71)
     assert outcome.close
   })
@@ -169,6 +176,12 @@ pub fn malformed_frame_when_dispatched_returns_einval_with_tag_test() {
   })
 }
 
+fn test_identity() -> identity.Identity {
+  let assert Ok(value) =
+    identity.assign("operations-key", identity.Operations, "people")
+  value
+}
+
 fn version(msize: Int) -> wire.Request {
   wire.Version(tag: 1, msize:, version: "9P2000.L")
 }
@@ -190,7 +203,10 @@ fn clunk(fid: Int) -> wire.Request {
 
 fn negotiated_state(store: store_connection.Store) -> connection.State {
   let Outcome(state:, ..) =
-    connection.handle_request(connection.new_state(store), version(65_540))
+    connection.handle_request(
+      connection.new_state(store, test_identity()),
+      version(65_540),
+    )
   state
 }
 

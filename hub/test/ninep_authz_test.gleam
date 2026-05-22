@@ -9,6 +9,7 @@ import gleam/string
 import namespace/projection
 import ninep/connection
 import ninep/wire
+import reviewer_fixtures
 import store/connection as store_connection
 import store/migrate
 import store/registry
@@ -221,7 +222,8 @@ fn attached_state(
   store: store_connection.Store,
   key_class: identity.KeyClass,
 ) -> connection.State {
-  let assert Ok(connection_identity) = identity.assign("test-key", key_class)
+  let assert Ok(connection_identity) =
+    identity.assign("test-key", key_class, "people")
   let initial =
     connection.new_state_with_identity(
       store,
@@ -305,8 +307,8 @@ fn register_verb(store: store_connection.Store, name: String) -> Nil {
       store:,
       actor: "operations-key",
       occurred_at: "2026-11-15T00:00:00.000Z",
-      verbs: [verb],
-      verifier: registry.stub_verifier,
+      verbs: [reviewer_fixtures.signed(verb)],
+      verifier: reviewer_fixtures.verifier(),
     )
   Nil
 }

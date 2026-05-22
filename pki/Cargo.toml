@@ -1,0 +1,28 @@
+[package]
+name = "fouettes-pki"
+description = "Enrollment CA, certificate policy, and shared TLS configuration."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "fouettes_pki"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fouettes-ca"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+rand = "0.9"
+rcgen = { version = "0.14", features = ["x509-parser"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pemfile = "2.2"
+time = "0.3"
+x509-parser = "0.18"
+
+[dev-dependencies]
+tempfile = "3.23"

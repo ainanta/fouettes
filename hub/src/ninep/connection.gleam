@@ -75,8 +75,11 @@ pub type Outcome {
 
 /// Summary: constructs unnegotiated state with no fids and an owned store.
 /// 使用独占存储句柄构造无 fid 的未协商状态。
-pub fn new_state(store: store_connection.Store) -> State {
-  new_state_with_services(store, projection.list_services)
+pub fn new_state(
+  store: store_connection.Store,
+  connection_identity: identity.Identity,
+) -> State {
+  new_state_with_services(store, projection.list_services, connection_identity)
 }
 
 /// Summary: construct state with an explicit live service source.
@@ -86,8 +89,9 @@ pub fn new_state(store: store_connection.Store) -> State {
 pub fn new_state_with_services(
   store: store_connection.Store,
   services: projection.ServiceSource,
+  connection_identity: identity.Identity,
 ) -> State {
-  new_state_with_identity(store, services, identity.stub_operations())
+  new_state_with_identity(store, services, connection_identity)
 }
 
 /// Summary: constructs state with the identity supplied by connection setup.

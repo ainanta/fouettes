@@ -38,6 +38,10 @@
 - **挂载强制 `cache=none`**：内核属性缓存会导致 status 刷新不可见，该兼容性代价写入运维文档。
 - **Twrite = 一次完整的动词消息**，body 上限 64KiB，超限返回 Rerror。
 - 认证在连接层完成：mTLS，证书即密钥（由 enrollment CA 签发）。Tattach 仅选择视图，无会话状态。
+  - 9P 监听仅接受 TLS 1.3，强制 `verify_peer + fail_if_no_peer_cert`；无证书、错 CA、被吊销证书及 TLS 1.2 均在进入 9P 分派前拒绝，不提供跳过证书校验的开关。
+  - 证书通用名与 DNS SAN 表示身份；扩展 `1.3.6.1.4.1.57264.1.1`、`1.3.6.1.4.1.57264.1.2` 分别以原始 UTF-8 字节编码 `key_class`、`node_class`。M0 只接受 `operations`、`development`。
+  - 服务端必须通过 `FOUETTES_HUB_TLS_CA_CERT`、`FOUETTES_HUB_TLS_SERVER_CERT`、`FOUETTES_HUB_TLS_SERVER_KEY`、`FOUETTES_HUB_TLS_REVOCATIONS` 提供全部文件，缺失或空值均拒绝启动。
+  - M0 吊销列表为十六进制证书序列号的静态文本，启动时加载；修改后重启 Hub 生效。密钥材料目录 `config/` 必须为 `0700`，私钥文件由 CA 工具以 `0600` 排他创建；仅 `pki/testdata/` 可提交明确标注的测试私钥。
 - 内核挂载仅支持 Linux；Windows 上的人员访问走自带 CLI（内部为 9P client）。
 
 ### 2.2 Intent 面（hub→agent，本地模式 = loopback TCP）
@@ -305,6 +309,9 @@ snapshot_id + 对账基线写 journal before-image 行
 - 四类密钥（审计/运维/开发/紧急通道）+ 节点 class 二次验签。M0 仅发放运维、开发两把。
 - 密钥不授予动词级权限，不存在允许任意 shell 执行的密钥。
 - mTLS 即连接层鉴权：证书即密钥，Attach 时计算视图，连接即状态。
+- 动词注册使用 Ed25519。签名载荷是确定性 CBOR map，包含 `name / node_classes / applies_to / request_schema / preconditions / inverse / touches_data / snapshot_hook / timeout_ms / policy_default / idempotent / reviewers / registered_at`，只排除 `signature` 自身；`snapshot_hook` 缺失编码为 null。所有数值字段先通过非负 u64 范围校验，越界返回注册错误，不进入签名编码或验签。
+- `reviewers` 是逗号分隔的证书身份集合，同一签名由至少一名 reviewer 验证通过即可；对应证书必须由 enrollment CA 签发、通过路径与有效期校验且不在静态吊销列表中。M0 不定义多签阈值。验签只读取服务端公开证书，不加载 reviewer 私钥。
+- `fouettes-ca` 提供 `init-ca / issue / revoke`；Rust 共享 PKI 库同时提供 PEM 加载和仅 TLS 1.3、强制客户端证书的 `rustls` 出向配置，供 Agent 连接模块复用。
 - **审计边界**：可复现的是**执行面**——意图、参数、结果、journal、补偿链。模型行为本身不可按比特复现（temp=0 亦然：浮点运算不满足结合律、batching、并列 logit）。审计记录的是“模型在当时的决策内容”，不承诺“模型的必然决策”。replay 仅对执行面承诺。
 - 审计格式：path 与 qid 并排存储、追加式、预留 `prev_hash`、外部锚定插件化。
 

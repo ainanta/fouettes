@@ -1,14 +1,17 @@
-//// TCP transport and BEAM process wiring for the 9P server.
-//// 9P 服务端的 TCP 传输与 BEAM 进程接线。
+//// TLS transport and BEAM process wiring for the 9P server.
+//// 9P 服务端的 TLS 传输与 BEAM 进程接线。
 
+import authz/identity
 import gleam/int
 import gleam/io
+import gleam/result
 import ninep/connection
 import ninep/wire
+import security/tls
 import store/connection as store_connection
 
-/// Summary: accepted TCP socket owned by one connection process.
-/// 由单个连接进程持有的已接受 TCP socket。
+/// Summary: accepted TLS socket owned by one connection process.
+/// 由单个连接进程持有的已接受 TLS socket。
 pub type Socket
 
 /// Summary: listener process identifier. 监听进程标识。
@@ -26,8 +29,8 @@ type ReadFailure {
   Transport(message: String)
 }
 
-/// Summary: starts a loopback TCP listener with one BEAM process per connection.
-/// 启动回环 TCP 监听器，每个连接使用一个 BEAM 进程。
+/// Summary: starts a loopback mTLS listener with one BEAM process per connection.
+/// 启动回环 mTLS 监听器，每个连接使用一个 BEAM 进程。
 /// Params: port 0 requests an ephemeral port; store must already be migrated.
 /// port 为 0 时请求临时端口；store 必须已完成迁移。
 /// Invariants: accepted connections open independent stores at the same path;
@@ -38,8 +41,18 @@ type ReadFailure {
 pub fn start(
   port: Int,
   store: store_connection.Store,
+  tls_config: tls.Config,
 ) -> Result(Server, String) {
-  case start_listener(port, store_connection.path(store)) {
+  case
+    start_listener(
+      port,
+      store_connection.path(store),
+      tls_config.ca_certificate_file,
+      tls_config.server_certificate_file,
+      tls_config.server_private_key_file,
+      tls_config.revocation_file,
+    )
+  {
     Ok(#(listener, bound_port)) -> Ok(Server(listener:, port: bound_port))
     Error(message) -> Error(message)
   }
@@ -63,8 +76,9 @@ pub fn stop(server: Server) -> Nil {
 pub fn run(
   requested_port: Int,
   store: store_connection.Store,
+  tls_config: tls.Config,
 ) -> Result(Nil, String) {
-  case start(requested_port, store) {
+  case start(requested_port, store, tls_config) {
     Error(message) -> Error(message)
     Ok(server) -> {
       io.println(
@@ -76,24 +90,50 @@ pub fn run(
   }
 }
 
-/// Summary: opens the connection-owned store and runs the accepted socket loop.
-/// 打开连接独占的存储句柄并运行已接受 socket 的处理循环。
-/// Concurrency: exactly one process calls this for each accepted socket.
-/// 每个已接受 socket 恰好由一个进程调用。
-pub fn serve_connection(socket: Socket, database_path: String) -> Nil {
-  case store_connection.open(database_path) {
-    Error(_) -> {
-      log_transport("could not open connection store")
-      close_socket(socket)
-    }
-    Ok(store) ->
-      case await_start() {
-        Ok(Nil) -> connection_loop(socket, connection.new_state(store))
-        Error(Nil) -> {
-          let _ = store_connection.close(store)
+/// Summary: binds a certificate-authenticated identity to one accepted TLS socket.
+/// 将证书认证身份绑定到一个已接受的 TLS socket。
+/// Concurrency: exactly one handshake-owner process calls this for each accepted socket.
+/// 每个已接受 socket 恰好由其握手属主进程调用一次。
+/// Invariants: unauthenticated sockets never reach the 9P connection loop.
+/// 不变量：未认证 socket 绝不进入 9P 连接循环。
+pub fn serve_connection(
+  socket: Socket,
+  database_path: String,
+  name: String,
+  encoded_key_class: String,
+  node_class: String,
+) -> Nil {
+  case authenticated_identity(name, encoded_key_class, node_class) {
+    Error(Nil) -> close_socket(socket)
+    Ok(connection_identity) ->
+      case store_connection.open(database_path) {
+        Error(_) -> {
+          log_transport("could not open connection store")
           close_socket(socket)
         }
+        Ok(store) ->
+          connection_loop(
+            socket,
+            connection.new_state(store, connection_identity),
+          )
       }
+  }
+}
+
+fn authenticated_identity(
+  name: String,
+  encoded_key_class: String,
+  node_class: String,
+) -> Result(identity.Identity, Nil) {
+  let key_class = case encoded_key_class {
+    "operations" -> Ok(identity.Operations)
+    "development" -> Ok(identity.Development)
+    _ -> Error(Nil)
+  }
+  case key_class {
+    Error(Nil) -> Error(Nil)
+    Ok(class) ->
+      identity.assign(name, class, node_class) |> result.replace_error(Nil)
   }
 }
 
@@ -138,13 +178,14 @@ fn close_connection(socket: Socket, state: connection.State) -> Nil {
 fn start_listener(
   port: Int,
   database_path: String,
+  ca_certificate: String,
+  server_certificate: String,
+  server_private_key: String,
+  revocations: String,
 ) -> Result(#(Listener, Int), String)
 
 @external(erlang, "ninep_server_ffi", "stop_listener")
 fn stop_listener(listener: Listener) -> Nil
-
-@external(erlang, "ninep_server_ffi", "await_start")
-fn await_start() -> Result(Nil, Nil)
 
 @external(erlang, "ninep_server_ffi", "read_frame")
 fn read_frame(socket: Socket, limit: Int) -> Result(BitArray, ReadFailure)

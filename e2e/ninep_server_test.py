@@ -5,6 +5,7 @@ Hub 9P2000.L 服务端的真实字节 socket 测试。
 import os
 from pathlib import Path
 import socket
+import ssl
 import struct
 import subprocess
 import tempfile
@@ -14,6 +15,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 HUB = ROOT / "hub"
+FIXTURES = ROOT / "pki" / "testdata"
 MIN_MSIZE = 65_540
 MAX_MSIZE = 131_072
 NO_FID = 0xFFFFFFFF
@@ -60,6 +62,25 @@ def read_frame(connection):
     return recv_exact(connection, size - 4)
 
 
+def open_tls_connection(port):
+    raw = socket.create_connection(("127.0.0.1", port), timeout=2)
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        context.maximum_version = ssl.TLSVersion.TLSv1_3
+        context.load_verify_locations(cafile=FIXTURES / "ca-cert.pem")
+        context.load_cert_chain(
+            certfile=FIXTURES / "operations-key-cert.pem",
+            keyfile=FIXTURES / "operations-key-key.pem",
+        )
+        connection = context.wrap_socket(raw, server_hostname="localhost")
+        connection.settimeout(2)
+        return connection
+    except Exception:
+        raw.close()
+        raise
+
+
 def fnv1a64(value):
     result = 0xCBF29CE484222325
     for byte in value:
@@ -79,6 +100,12 @@ class NinePServerTest(unittest.TestCase):
         cls.database_path = Path(cls.temp_dir.name) / "hub.db"
         environment["FOUETTES_HUB_9P_PORT"] = str(cls.port)
         environment["FOUETTES_HUB_DB_PATH"] = str(cls.database_path)
+        environment["FOUETTES_HUB_TLS_CA_CERT"] = str(FIXTURES / "ca-cert.pem")
+        environment["FOUETTES_HUB_TLS_SERVER_CERT"] = str(
+            FIXTURES / "localhost-cert.pem"
+        )
+        environment["FOUETTES_HUB_TLS_SERVER_KEY"] = str(FIXTURES / "localhost-key.pem")
+        environment["FOUETTES_HUB_TLS_REVOCATIONS"] = str(FIXTURES / "revoked.txt")
         cls.process = subprocess.Popen(
             ["gleam", "run"],
             cwd=HUB,
@@ -93,7 +120,7 @@ class NinePServerTest(unittest.TestCase):
                 output = cls.process.stdout.read()
                 raise RuntimeError(f"hub exited before listening:\n{output}")
             try:
-                with socket.create_connection(("127.0.0.1", cls.port), timeout=0.2):
+                with open_tls_connection(cls.port):
                     return
             except OSError:
                 if time.monotonic() >= deadline:
@@ -111,8 +138,7 @@ class NinePServerTest(unittest.TestCase):
         cls.temp_dir.cleanup()
 
     def connect(self):
-        connection = socket.create_connection(("127.0.0.1", self.port), timeout=2)
-        connection.settimeout(2)
+        connection = open_tls_connection(self.port)
         self.addCleanup(connection.close)
         return connection
 
