@@ -14,6 +14,7 @@ import namespace/projection
 import ninep/wire
 import qid
 import store/connection as store_connection
+import store/node_identity
 import store/registry
 import verb/pipeline
 
@@ -638,6 +639,14 @@ fn pipeline_errno(error: pipeline.PipelineError) -> Int {
     pipeline.PreconditionMalformed(..) -> e_inval
     pipeline.PreconditionFailed(..) -> e_perm
     pipeline.TargetLockFailed(..) -> e_busy
+    pipeline.FencingFailed(node_identity.NodeNotFound(..))
+    | pipeline.FencingFailed(node_identity.NodeUnavailable(..)) -> e_noent
+    pipeline.FencingFailed(node_identity.InvalidName(..))
+    | pipeline.FencingFailed(node_identity.InvalidFingerprint)
+    | pipeline.FencingFailed(node_identity.InvalidNodeClass)
+    | pipeline.FencingFailed(node_identity.InvalidTime(..))
+    | pipeline.FencingFailed(node_identity.InvalidTtl(..)) -> e_inval
+    pipeline.FencingFailed(node_identity.SqlError(..)) -> e_io
     pipeline.JournalFailed(..)
     | pipeline.IntentEncodingFailed(..)
     | pipeline.SendFailed(..) -> e_io

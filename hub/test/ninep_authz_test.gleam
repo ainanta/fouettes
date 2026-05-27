@@ -13,6 +13,7 @@ import reviewer_fixtures
 import store/connection as store_connection
 import store/migrate
 import store/registry
+import verb/pipeline
 
 @external(erlang, "store_ffi", "make_temp_dir")
 fn make_temp_dir(prefix: String) -> String
@@ -225,10 +226,14 @@ fn attached_state(
   let assert Ok(connection_identity) =
     identity.assign("test-key", key_class, "people")
   let initial =
-    connection.new_state_with_identity(
+    connection.new_state_with_dependencies(
       store,
       fn(_store) { Ok([projection.Service(name: "web", node_class: "prod")]) },
       connection_identity,
+      pipeline.Dependencies(
+        ..pipeline.default_dependencies(),
+        fencing_token: fn(_, _, _) { Ok(1) },
+      ),
     )
   let version =
     connection.handle_request(

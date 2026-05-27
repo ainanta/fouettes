@@ -12,7 +12,6 @@ pub type IntentContext {
   IntentContext(
     intent_id: BitArray,
     goal_id: String,
-    fencing_token: Int,
     idempotency_key: String,
     accepted_at: Int,
     deadline: Int,
@@ -27,16 +26,17 @@ pub type Source =
 
 /// Summary: builds standalone-write metadata from the infrastructure clock and
 /// random source. 使用基础设施时钟与随机源构造独立写入元数据。
-/// Invariants: goal and fencing remain placeholders until their owning modules
-/// supply them; compensation contains exactly the registered inverse.
-/// 不变量：goal 与 fencing 在所属模块提供真实值前保持占位；补偿列表恰好包含注册的逆动词。
+/// Invariants: goal remains a placeholder until its owning module supplies it;
+/// fencing is read separately from the identity layer at dispatch time.
+/// Compensation contains exactly the registered inverse.
+/// 不变量：goal 在所属模块提供真实值前保持占位；fencing 在调度时单独从身份层读取。
+/// 补偿列表恰好包含注册的逆动词。
 pub fn standalone(verb: registry.Verb, _target: String) -> IntentContext {
   let #(intent_id, idempotency_key, accepted_at, deadline) =
     execution_metadata(verb.timeout_ms)
   IntentContext(
     intent_id:,
     goal_id: "",
-    fencing_token: 0,
     idempotency_key:,
     accepted_at:,
     deadline:,

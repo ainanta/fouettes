@@ -146,6 +146,10 @@ fn resolve_service_path(
         False -> Error(NotFound)
       }
     }
+    ["", "node", node_name] -> {
+      use _node <- result.try(find_service(store, services, node_name))
+      directory(store, path)
+    }
     _ -> Error(NotFound)
   }
 }
@@ -158,17 +162,9 @@ fn list_children(
   case path {
     "/" ->
       static_children(store, path, ["goal", "node", "svc", "sys"], services)
-    "/goal" | "/node" -> Ok([])
+    "/goal" -> Ok([])
     "/sys" -> static_children(store, path, ["status"], services)
-    "/svc" -> {
-      use current <- result.try(services(store))
-      current
-      |> list.sort(fn(a, b) { string.compare(a.name, b.name) })
-      |> list.try_map(fn(service) {
-        use entry <- result.try(directory(store, child_path(path, service.name)))
-        Ok(Child(name: service.name, entry:))
-      })
-    }
+    "/node" | "/svc" -> identity_children(store, path, services)
     _ ->
       case string.split(path, "/") {
         ["", "svc", service_name] -> {
@@ -188,6 +184,20 @@ fn list_children(
         _ -> Error(NotFound)
       }
   }
+}
+
+fn identity_children(
+  store: Store,
+  path: String,
+  services: ServiceSource,
+) -> Result(List(Child), ProjectionError) {
+  use current <- result.try(services(store))
+  current
+  |> list.sort(fn(a, b) { string.compare(a.name, b.name) })
+  |> list.try_map(fn(service) {
+    use entry <- result.try(directory(store, child_path(path, service.name)))
+    Ok(Child(name: service.name, entry:))
+  })
 }
 
 fn static_children(
@@ -273,12 +283,25 @@ fn find_service(
   |> result.replace_error(NotFound)
 }
 
-/// Summary: production service source until the node/lease identity layer lands.
-/// 节点/租约身份层落地前的生产服务来源。
-/// Returns: an empty list; no service existence is invented without identity data.
-/// 返回空列表；没有身份数据时不虚构服务存在性。
-pub fn list_services(_store: Store) -> Result(List(Service), ProjectionError) {
-  Ok([])
+/// Summary: production identity source backed by the current node/lease join.
+/// 由当前节点/租约连接查询支撑的生产身份来源。
+/// Invariants: only nodes with a current lease row are visible; every call runs
+/// fresh SQL and returns names in stable order. 仅持有当前租约记录的节点可见；
+/// 每次调用都执行新 SQL，并以稳定名称顺序返回。
+pub fn list_services(store: Store) -> Result(List(Service), ProjectionError) {
+  sqlight.query(
+    "SELECT nodes.name, nodes.node_class FROM nodes JOIN leases ON leases.node_name = nodes.name ORDER BY nodes.name",
+    on: connection.connection(store),
+    with: [],
+    expecting: service_decoder(),
+  )
+  |> result.map_error(SqlError)
+}
+
+fn service_decoder() -> decode.Decoder(Service) {
+  use name <- decode.subfield([0], decode.string)
+  use node_class <- decode.subfield([1], decode.string)
+  decode.success(Service(name:, node_class:))
 }
 
 /// Summary: byte length exposed by synthetic attributes.

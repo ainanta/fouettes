@@ -16,6 +16,7 @@ import namespace/projection
 import qid
 import store/connection.{type Store}
 import store/journal
+import store/node_identity
 import store/registry
 import verb/agent_channel
 import verb/precondition
@@ -50,6 +51,7 @@ pub type Dependencies {
     conditions: ConditionSource,
     context: runtime.Source,
     target_lock: target_lock.Check,
+    fencing_token: node_identity.TokenSource,
     journal: journal.Writer,
     sender: agent_channel.Sender,
   )
@@ -76,13 +78,14 @@ pub type PipelineError {
   PreconditionMalformed(error: precondition.ParseError)
   PreconditionFailed(expression: String)
   TargetLockFailed(error: target_lock.LockError)
+  FencingFailed(error: node_identity.IdentityError)
   JournalFailed(error: journal.JournalError)
   IntentEncodingFailed(error: intent.IntentError)
   SendFailed(error: agent_channel.SendError)
 }
 
 type Route {
-  Route(target: String, verb: String)
+  Route(target: String, node_name: String, verb: String)
 }
 
 /// Summary: production dependencies with in-process channel and lock stubs.
@@ -95,6 +98,7 @@ pub fn default_dependencies() -> Dependencies {
     conditions: live_conditions,
     context: runtime.standalone,
     target_lock: target_lock.allow,
+    fencing_token: node_identity.fencing_token,
     journal: journal.append,
     sender: agent_channel.in_process_stub,
   )
@@ -157,8 +161,18 @@ pub fn execute(
         dependencies.target_lock(route.target, context.goal_id)
         |> result.map_error(TargetLockFailed),
       )
+      use fencing_token <- result.try(
+        dependencies.fencing_token(store, route.node_name, context.accepted_at)
+        |> result.map_error(FencingFailed),
+      )
       let work_order =
-        to_intent(registered, route.target, request.body, context)
+        to_intent(
+          registered,
+          route.target,
+          request.body,
+          context,
+          fencing_token,
+        )
       let before_image = encode_before_image(current, route.target)
       let entry =
         journal.Entry(
@@ -199,7 +213,7 @@ fn live_conditions(
 fn parse_route(path: String) -> Result(Route, PipelineError) {
   case string.split(path, "/") {
     ["", "svc", service, "ctl", verb] if service != "" && verb != "" ->
-      Ok(Route(target: "/svc/" <> service, verb:))
+      Ok(Route(target: "/svc/" <> service, node_name: service, verb:))
     _ -> Error(InvalidTarget(path:))
   }
 }
@@ -220,11 +234,12 @@ fn to_intent(
   target: String,
   arguments: BitArray,
   context: runtime.IntentContext,
+  fencing_token: Int,
 ) -> intent.Intent {
   intent.Intent(
     intent_id: context.intent_id,
     goal_id: context.goal_id,
-    fencing_token: context.fencing_token,
+    fencing_token:,
     idempotency_key: context.idempotency_key,
     verb: registered.name,
     target:,

@@ -14,6 +14,7 @@ import sqlight
 import store/connection
 import store/journal
 import store/migrate
+import store/node_identity
 import store/qid_versions
 import store/registry
 import verb/agent_channel
@@ -224,6 +225,7 @@ pub fn execute_when_all_stages_pass_persists_before_sending_test() {
     assert accepted.intent.verb == "svc.stop"
     assert accepted.intent.target == "/svc/web"
     assert accepted.intent.args == <<0xA0>>
+    assert accepted.intent.fencing_token == 7
     assert accepted.intent.saga.compensation == ["svc.stop"]
 
     let assert [encoded] = sent_messages()
@@ -236,6 +238,46 @@ pub fn execute_when_all_stages_pass_persists_before_sending_test() {
     let assert Ok(version) =
       qid_versions.current_version(store:, path: "/svc/web/ctl/svc.stop")
     assert version == 1
+  })
+}
+
+pub fn execute_when_identity_layer_supplies_epoch_encodes_current_token_test() {
+  with_store(fn(store) {
+    reset_trace()
+    register_verb(store, "svc.stop", <<0xA0>>, "true")
+    register_node(store, 30_000)
+    let assert Ok(2) = node_identity.allocate_epoch(store:, name: "web")
+    let dependencies =
+      pipeline.Dependencies(
+        ..default_dependencies(),
+        fencing_token: node_identity.fencing_token,
+      )
+    let assert Ok(accepted) =
+      execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
+    assert accepted.intent.fencing_token == 2
+    let assert [encoded] = sent_messages()
+    let assert Ok(decoded) = intent.decode(encoded)
+    assert decoded.fencing_token == 2
+  })
+}
+
+pub fn execute_when_lease_is_expired_fences_and_does_not_journal_test() {
+  with_store(fn(store) {
+    reset_trace()
+    register_verb(store, "svc.stop", <<0xA0>>, "true")
+    register_node_at(store, 1_761_999_999_999, 1)
+    let dependencies =
+      pipeline.Dependencies(
+        ..default_dependencies(),
+        fencing_token: node_identity.fencing_token,
+      )
+    let result = execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
+    assert result
+      == Error(pipeline.FencingFailed(node_identity.NodeUnavailable("web")))
+    let assert Ok(3) = node_identity.allocate_epoch(store:, name: "web")
+    assert call_trace() == ["conditions", "context", "lock"]
+    assert journal_count(store) == 0
+    assert sent_messages() == []
   })
 }
 
@@ -289,6 +331,7 @@ fn default_dependencies() -> pipeline.Dependencies {
       record_stage("lock")
       Ok(Nil)
     },
+    fencing_token: fn(_, _, _) { Ok(7) },
     journal: fn(store, entry) {
       record_stage("journal")
       journal.append(store:, entry:)
@@ -305,7 +348,6 @@ fn fixed_context_with_id(intent_id: BitArray) -> runtime.IntentContext {
   runtime.IntentContext(
     intent_id:,
     goal_id: "goal-test",
-    fencing_token: 7,
     idempotency_key: "fixed-idempotency-key",
     accepted_at: 1_762_000_000_000,
     deadline: 1_762_000_030_000,
@@ -338,6 +380,23 @@ fn services(
   _store: connection.Store,
 ) -> Result(List(projection.Service), projection.ProjectionError) {
   Ok([projection.Service(name: "web", node_class: "prod")])
+}
+
+fn register_node(store: connection.Store, ttl_ms: Int) -> Nil {
+  register_node_at(store, 1_762_000_000_000, ttl_ms)
+}
+
+fn register_node_at(store: connection.Store, now: Int, ttl_ms: Int) -> Nil {
+  let assert Ok(1) =
+    node_identity.register(
+      store:,
+      name: "web",
+      certificate_fingerprint: string.repeat("a", 64),
+      node_class: "prod",
+      now:,
+      ttl_ms:,
+    )
+  Nil
 }
 
 fn register_verb(
