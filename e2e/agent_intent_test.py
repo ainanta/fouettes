@@ -1,0 +1,420 @@
+"""Real Hub and Agent process tests over loopback TCP and mTLS.
+真实 Hub 与 Agent 进程通过回环 TCP 和 mTLS 进行测试。
+"""
+
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import sqlite3
+import ssl
+import subprocess
+import tempfile
+import time
+import unittest
+
+from ninep_server_test import (
+    FIXTURES,
+    HUB,
+    MIN_MSIZE,
+    NO_FID,
+    ROOT,
+    open_tls_connection,
+    read_frame,
+    request,
+    string,
+    u16,
+    u32,
+    u64,
+)
+
+
+NODE_NAME = "development-key"
+VERB_PATH = f"/svc/{NODE_NAME}/ctl/svc.stop"
+CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def cbor_length(data, offset, additional):
+    if additional < 24:
+        return additional, offset
+    widths = {24: 1, 25: 2, 26: 4, 27: 8}
+    width = widths.get(additional)
+    if width is None or offset + width > len(data):
+        raise ValueError("unsupported or truncated CBOR length")
+    return int.from_bytes(data[offset : offset + width], "big"), offset + width
+
+
+def cbor_value(data, offset=0):
+    initial = data[offset]
+    major, additional = initial >> 5, initial & 0x1F
+    length, offset = cbor_length(data, offset + 1, additional)
+    if major == 0:
+        return length, offset
+    if major in (2, 3):
+        end = offset + length
+        value = data[offset:end]
+        if len(value) != length:
+            raise ValueError("truncated CBOR byte or text string")
+        return (value.decode("utf-8") if major == 3 else value), end
+    if major == 4:
+        values = []
+        for _ in range(length):
+            value, offset = cbor_value(data, offset)
+            values.append(value)
+        return values, offset
+    if major == 5:
+        values = {}
+        for _ in range(length):
+            key, offset = cbor_value(data, offset)
+            value, offset = cbor_value(data, offset)
+            values[key] = value
+        return values, offset
+    raise ValueError(f"unsupported CBOR major type {major}")
+
+
+def decode_cbor(data):
+    value, offset = cbor_value(data)
+    if offset != len(data):
+        raise ValueError("trailing CBOR bytes")
+    return value
+
+
+def ulid_text(identifier):
+    value = int.from_bytes(identifier, "big")
+    return "".join(CROCKFORD[(value >> shift) & 0x1F] for shift in range(125, -1, -5))
+
+
+class AgentIntentTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        subprocess.run(
+            ["cargo", "build", "-p", "fouettes-agent"],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        cls.agent_binary = ROOT / "target" / "debug" / "fouettes-agent"
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(prefix="fouettes-agent-e2e-")
+        self.database_path = Path(self.temp_dir.name) / "hub.db"
+        self.hub_log_path = Path(self.temp_dir.name) / "hub.log"
+        self.agent_log_path = Path(self.temp_dir.name) / "agent.log"
+        with socket.socket() as ninep_probe, socket.socket() as intent_probe:
+            ninep_probe.bind(("127.0.0.1", 0))
+            intent_probe.bind(("127.0.0.1", 0))
+            self.ninep_port = ninep_probe.getsockname()[1]
+            self.intent_port = intent_probe.getsockname()[1]
+        self.environment = os.environ.copy()
+        self.environment.update(
+            {
+                "FOUETTES_HUB_9P_PORT": str(self.ninep_port),
+                "FOUETTES_HUB_INTENT_PORT": str(self.intent_port),
+                "FOUETTES_HUB_DB_PATH": str(self.database_path),
+                "FOUETTES_HUB_TLS_CA_CERT": str(FIXTURES / "ca-cert.pem"),
+                "FOUETTES_HUB_TLS_SERVER_CERT": str(FIXTURES / "localhost-cert.pem"),
+                "FOUETTES_HUB_TLS_SERVER_KEY": str(FIXTURES / "localhost-key.pem"),
+                "FOUETTES_HUB_TLS_REVOCATIONS": str(FIXTURES / "revoked.txt"),
+            }
+        )
+        self.hub = None
+        self.agent = None
+        self.start_hub()
+
+    def tearDown(self):
+        self.stop_agent()
+        self.stop_hub()
+        self.temp_dir.cleanup()
+
+    def start_hub(self):
+        environment = self.environment.copy()
+        log = open(self.hub_log_path, "ab")
+        self.hub = subprocess.Popen(
+            ["gleam", "run"],
+            cwd=HUB,
+            env=environment,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        log.close()
+        self.wait_for(self.hub_is_ready, description="Hub listeners")
+
+    def stop_hub(self):
+        if self.hub is not None:
+            self.stop_process(self.hub)
+            self.hub = None
+            self.wait_for(
+                lambda: (
+                    not port_is_open(self.ninep_port)
+                    and not port_is_open(self.intent_port)
+                ),
+                "Hub process-group shutdown",
+                check_processes=False,
+            )
+
+    def start_agent(self, ttl_ms=1000, renew_ms=100):
+        environment = self.environment.copy()
+        environment.update(
+            {
+                "FOUETTES_AGENT_HUB_ADDR": f"localhost:{self.intent_port}",
+                "FOUETTES_AGENT_TLS_CA_CERT": str(FIXTURES / "ca-cert.pem"),
+                "FOUETTES_AGENT_TLS_CERT": str(FIXTURES / f"{NODE_NAME}-cert.pem"),
+                "FOUETTES_AGENT_TLS_KEY": str(FIXTURES / f"{NODE_NAME}-key.pem"),
+                "FOUETTES_AGENT_LEASE_TTL_MS": str(ttl_ms),
+                "FOUETTES_AGENT_LEASE_RENEW_MS": str(renew_ms),
+                "FOUETTES_AGENT_RECONNECT_INITIAL_MS": "50",
+                "FOUETTES_AGENT_RECONNECT_MAX_MS": "200",
+            }
+        )
+        log = open(self.agent_log_path, "ab")
+        self.agent = subprocess.Popen(
+            [str(self.agent_binary)],
+            cwd=ROOT,
+            env=environment,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        log.close()
+        self.wait_for(self.node_state, description="registered node lease")
+
+    def stop_agent(self):
+        if self.agent is not None:
+            self.stop_process(self.agent)
+            self.agent = None
+
+    @staticmethod
+    def stop_process(process):
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=5)
+
+    def hub_is_ready(self):
+        try:
+            with open_tls_connection(self.ninep_port):
+                return True
+        except OSError:
+            return False
+
+    def wait_for(self, predicate, description, check_processes=True, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            value = predicate()
+            if value:
+                return value
+            if check_processes:
+                for name, process in (("hub", self.hub), ("agent", self.agent)):
+                    if process is not None and process.poll() is not None:
+                        self.fail(
+                            f"{name} exited while waiting for {description}:\n{self.logs()}"
+                        )
+            time.sleep(0.05)
+        self.fail(f"timed out waiting for {description}:\n{self.logs()}")
+
+    def logs(self):
+        hub = self.hub_log_path.read_text(errors="replace")
+        agent = self.agent_log_path.read_text(errors="replace")
+        return f"HUB:\n{hub}\nAGENT:\n{agent}"
+
+    def agent_log(self):
+        return self.agent_log_path.read_text(errors="replace")
+
+    def query(self, sql, parameters=()):
+        with sqlite3.connect(self.database_path, timeout=5) as connection:
+            return connection.execute(sql, parameters)
+
+    def node_state(self):
+        return self.query(
+            "SELECT nodes.fencing_epoch, leases.expires_at FROM nodes "
+            "JOIN leases ON leases.node_name = nodes.name WHERE nodes.name = ?",
+            (NODE_NAME,),
+        ).fetchone()
+
+    def node_epoch(self):
+        return self.query(
+            "SELECT fencing_epoch FROM nodes WHERE name = ?", (NODE_NAME,)
+        ).fetchone()[0]
+
+    def seed_verb(self):
+        with sqlite3.connect(self.database_path, timeout=5) as connection:
+            connection.execute(
+                "INSERT INTO verbs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "svc.stop",
+                    "people",
+                    "svc",
+                    b"\xa0",
+                    "true",
+                    "svc.stop",
+                    0,
+                    None,
+                    5000,
+                    "abort",
+                    1,
+                    b"",
+                    "",
+                    1,
+                ),
+            )
+
+    def trigger_twrite(self):
+        connection = open_tls_connection(self.ninep_port)
+        self.addCleanup(connection.close)
+        connection.sendall(request(100, 1, u32(MIN_MSIZE) + string("9P2000.L")))
+        self.assertEqual(read_frame(connection)[0], 101)
+        connection.sendall(
+            request(
+                104, 2, u32(7) + u32(NO_FID) + string("root") + string("/") + u32(0)
+            )
+        )
+        self.assertEqual(read_frame(connection)[0], 105)
+        names = ["svc", NODE_NAME, "ctl", "svc.stop"]
+        body = (
+            u32(7) + u32(8) + u16(len(names)) + b"".join(string(name) for name in names)
+        )
+        connection.sendall(request(110, 3, body))
+        self.assertEqual(read_frame(connection)[0], 111)
+        connection.sendall(request(118, 4, u32(8) + u64(0) + u32(1) + b"\xa0"))
+        response = read_frame(connection)
+        self.assertEqual(response, bytes([119]) + u16(4) + u32(1))
+
+    def test_intent_when_twrite_is_accepted_reaches_agent_and_returns_ack_then_result(
+        self,
+    ):
+        self.start_agent()
+        self.seed_verb()
+        self.trigger_twrite()
+        rows = self.query(
+            "SELECT intent FROM twrite_journal WHERE path = ?", (VERB_PATH,)
+        ).fetchall()
+        self.assertEqual(len(rows), 1)
+        work_order = decode_cbor(rows[0][0])
+        intent_id = ulid_text(work_order["intent_id"])
+        self.assertEqual(work_order["verb"], "svc.stop")
+        self.assertEqual(work_order["target"], f"/svc/{NODE_NAME}")
+        self.assertEqual(work_order["fencing_token"], 1)
+        self.wait_for(
+            lambda: (
+                intent_id in self.agent_log()
+                and self.agent_log().count("agent.response.sent") >= 2
+            ),
+            "Agent Intent decode and two responses",
+        )
+        responses = [
+            json.loads(line)
+            for line in self.agent_log().splitlines()
+            if "agent.response.sent" in line
+        ]
+        self.assertEqual(
+            [response["fields"]["status"] for response in responses[:2]],
+            ["ack", "result"],
+        )
+        self.assertTrue(
+            all(
+                intent_id in line
+                for line in self.agent_log().splitlines()
+                if "agent.response.sent" in line
+            )
+        )
+
+    def test_agent_when_hub_restarts_reconnects_without_changing_live_epoch(self):
+        self.start_agent(ttl_ms=5000, renew_ms=200)
+        agent_pid = self.agent.pid
+        self.assertEqual(self.node_state()[0], 1)
+        established = self.agent_log().count("agent.connection.established")
+        self.stop_hub()
+        time.sleep(0.2)
+        self.start_hub()
+        self.wait_for(
+            lambda: (
+                self.agent_log().count("agent.connection.established") > established
+            ),
+            "automatic Agent reconnect",
+        )
+        self.assertEqual(self.agent.pid, agent_pid)
+        self.wait_for(
+            lambda: self.node_state(), description="renewed lease after reconnect"
+        )
+        self.assertEqual(self.node_state()[0], 1)
+
+    def test_agent_disconnect_when_ttl_expires_removes_lease_and_fences_once(self):
+        self.start_agent(ttl_ms=600, renew_ms=50)
+        self.assertEqual(self.node_state()[0], 1)
+        self.stop_agent()
+        self.assertIsNotNone(
+            self.node_state(), "disconnect must not delete a live lease"
+        )
+        self.wait_for(
+            lambda: self.node_state() is None,
+            "lease countdown expiry",
+            check_processes=False,
+        )
+        self.assertEqual(self.node_epoch(), 2)
+        time.sleep(0.25)
+        self.assertEqual(self.node_epoch(), 2)
+
+    def test_intent_listener_when_peer_is_untrusted_or_tls12_rejects_connection(self):
+        cases = ["without-certificate", "wrong-key", "revoked-key", "tls12"]
+        for case in cases:
+            with self.subTest(case=case):
+                assert_intent_rejected(self.intent_port, case)
+
+
+def port_is_open(port):
+    with socket.socket() as probe:
+        probe.settimeout(0.1)
+        return probe.connect_ex(("127.0.0.1", port)) == 0
+
+
+def assert_intent_rejected(port, case):
+    try:
+        connection = open_intent_tls(port, case)
+    except (ssl.SSLError, OSError):
+        return
+    with connection:
+        connection.settimeout(2)
+        try:
+            body = bytes.fromhex(
+                "a264747970656d6c656173655f726571756573746674746c5f6d73191388"
+            )
+            connection.sendall(len(body).to_bytes(4, "big") + body)
+            if connection.recv(1) != b"":
+                raise AssertionError("untrusted Intent peer received application data")
+        except (ssl.SSLError, OSError):
+            pass
+
+
+def open_intent_tls(port, case):
+    raw = socket.create_connection(("127.0.0.1", port), timeout=2)
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        version = ssl.TLSVersion.TLSv1_2 if case == "tls12" else ssl.TLSVersion.TLSv1_3
+        context.minimum_version = version
+        context.maximum_version = version
+        context.load_verify_locations(cafile=FIXTURES / "ca-cert.pem")
+        if case not in ("without-certificate",):
+            context.load_cert_chain(
+                certfile=FIXTURES / f"{case}-cert.pem",
+                keyfile=FIXTURES / f"{case}-key.pem",
+            )
+        connection = context.wrap_socket(raw, server_hostname="localhost")
+        return connection
+    except Exception:
+        raw.close()
+        raise
+
+
+if __name__ == "__main__":
+    unittest.main()

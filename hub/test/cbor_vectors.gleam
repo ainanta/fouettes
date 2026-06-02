@@ -29,6 +29,10 @@ pub const cross_lang_hex_file = "../proto/test-vectors/cbor/cross-lang-1000.hex"
 /// 共享 Intent 与响应 golden 向量，每文件一个用例。
 pub const intent_vector_dir = "../proto/test-vectors/intent"
 
+/// Shared uplink envelope golden vectors, one JSON file per case.
+/// 共享 uplink envelope golden 向量，每文件一个用例。
+pub const uplink_vector_dir = "../proto/test-vectors/uplink"
+
 /// Summary: one loaded vector file.
 /// 一个已加载的向量文件。
 pub type Vector {

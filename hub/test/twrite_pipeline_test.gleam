@@ -193,7 +193,7 @@ pub fn execute_when_send_fails_returns_error_after_durable_journal_test() {
     reset_trace()
     register_verb(store, "svc.stop", <<0xA0>>, "true")
     let dependencies =
-      pipeline.Dependencies(..default_dependencies(), sender: fn(_) {
+      pipeline.Dependencies(..default_dependencies(), sender: fn(_, _) {
         record_stage("send")
         Error(agent_channel.ChannelUnavailable("injected send failure"))
       })
@@ -336,7 +336,7 @@ fn default_dependencies() -> pipeline.Dependencies {
       record_stage("journal")
       journal.append(store:, entry:)
     },
-    sender: fn(bytes) {
+    sender: fn(_node_name, bytes) {
       record_send(bytes)
       record_stage("send")
       Ok(Nil)

@@ -27,6 +27,15 @@ pub const SAGA_VISIBLE_FIELDS: [&str; 2] = ["step", "compensation"];
 /// ACK、result 与 uncertain 响应中可见字段的并集。
 pub const INTENT_RESPONSE_VISIBLE_FIELDS: [&str; 4] = ["intent_id", "status", "result", "reason"];
 
+/// Summary: union of fields visible in agent lease and response envelopes.
+/// Agent 租约与响应 envelope 中可见字段的并集。
+pub const AGENT_UPLINK_VISIBLE_FIELDS: [&str; 3] = ["type", "ttl_ms", "response"];
+
+/// Summary: union of fields visible in hub lease and Intent envelopes.
+/// Hub 租约与 Intent envelope 中可见字段的并集。
+pub const HUB_DOWNLINK_VISIBLE_FIELDS: [&str; 4] =
+    ["type", "fencing_token", "expires_at", "intent"];
+
 /// Summary: executor registration fields visible on the child-to-agent boundary.
 /// 子进程到 agent 边界可见的 executor 注册字段。
 pub const EXECUTOR_REGISTER_VISIBLE_FIELDS: [&str; 5] = [
@@ -89,6 +98,8 @@ pub fn is_field_visible(object: &str, field: &str) -> bool {
         "intent" => INTENT_VISIBLE_FIELDS.contains(&field),
         "saga" => SAGA_VISIBLE_FIELDS.contains(&field),
         "intent_response" => INTENT_RESPONSE_VISIBLE_FIELDS.contains(&field),
+        "agent_uplink" => AGENT_UPLINK_VISIBLE_FIELDS.contains(&field),
+        "hub_downlink" => HUB_DOWNLINK_VISIBLE_FIELDS.contains(&field),
         "executor_register" => EXECUTOR_REGISTER_VISIBLE_FIELDS.contains(&field),
         "executor_invoke" => EXECUTOR_INVOKE_VISIBLE_FIELDS.contains(&field),
         "executor_progress" => EXECUTOR_PROGRESS_VISIBLE_FIELDS.contains(&field),
@@ -137,6 +148,8 @@ mod tests {
             ("intent", &INTENT_VISIBLE_FIELDS[..]),
             ("saga", &SAGA_VISIBLE_FIELDS[..]),
             ("intent_response", &INTENT_RESPONSE_VISIBLE_FIELDS[..]),
+            ("agent_uplink", &AGENT_UPLINK_VISIBLE_FIELDS[..]),
+            ("hub_downlink", &HUB_DOWNLINK_VISIBLE_FIELDS[..]),
         ] {
             for field in fields {
                 assert!(is_field_visible(object, field));

@@ -84,6 +84,80 @@ pub fn register_when_certificate_fingerprint_is_reused_rejects_test() {
   cleanup(store, dir)
 }
 
+pub fn establish_lease_when_identity_matches_registers_and_renews_test() {
+  let #(store, dir) = migrated_store()
+  let fingerprint = string.repeat("a", 64)
+  let assert Ok(node_identity.Lease(fencing_token: 1, expires_at: 1100)) =
+    node_identity.establish_lease(
+      store:,
+      name: "web",
+      certificate_fingerprint: fingerprint,
+      node_class: "prod",
+      now: 1000,
+      ttl_ms: 100,
+    )
+  let assert Ok(node_identity.Lease(fencing_token: 1, expires_at: 1250)) =
+    node_identity.establish_lease(
+      store:,
+      name: "web",
+      certificate_fingerprint: fingerprint,
+      node_class: "prod",
+      now: 1050,
+      ttl_ms: 200,
+    )
+  cleanup(store, dir)
+}
+
+pub fn establish_lease_when_identity_changes_rejects_without_renewal_test() {
+  let #(store, dir) = migrated_store()
+  let assert Ok(1) = register(store, "web", "a", 1000, 100)
+  assert node_identity.establish_lease(
+      store:,
+      name: "web",
+      certificate_fingerprint: string.repeat("b", 64),
+      node_class: "prod",
+      now: 1001,
+      ttl_ms: 100,
+    )
+    == Error(node_identity.NodeIdentityMismatch(name: "web"))
+  assert node_identity.establish_lease(
+      store:,
+      name: "web",
+      certificate_fingerprint: string.repeat("a", 64),
+      node_class: "staging",
+      now: 1001,
+      ttl_ms: 100,
+    )
+    == Error(node_identity.NodeIdentityMismatch(name: "web"))
+  assert node_identity.fencing_token(store:, name: "web", now: 1001) == Ok(1)
+  cleanup(store, dir)
+}
+
+pub fn establish_lease_when_previous_lease_expired_fences_once_test() {
+  let #(store, dir) = migrated_store()
+  let fingerprint = string.repeat("a", 64)
+  let assert Ok(node_identity.Lease(fencing_token: 1, expires_at: 1100)) =
+    node_identity.establish_lease(
+      store:,
+      name: "web",
+      certificate_fingerprint: fingerprint,
+      node_class: "prod",
+      now: 1000,
+      ttl_ms: 100,
+    )
+  let assert Ok(node_identity.Lease(fencing_token: 2, expires_at: 1200)) =
+    node_identity.establish_lease(
+      store:,
+      name: "web",
+      certificate_fingerprint: fingerprint,
+      node_class: "prod",
+      now: 1100,
+      ttl_ms: 100,
+    )
+  assert stored_epoch(store, "web") == 2
+  cleanup(store, dir)
+}
+
 fn register(
   store: Store,
   name: String,

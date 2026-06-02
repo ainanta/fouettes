@@ -104,6 +104,14 @@ pub fn default_dependencies() -> Dependencies {
   )
 }
 
+/// Summary: production dependencies with an explicit transport sender and lock stub.
+/// 使用显式传输 sender 与锁桩的生产依赖。
+/// Side effects: journal/context sources perform IO; sender waits only for channel acceptance.
+/// 副作用：journal 与上下文来源执行 IO；sender 只等待通道接受。
+pub fn dependencies_with_sender(sender: agent_channel.Sender) -> Dependencies {
+  Dependencies(..default_dependencies(), sender:)
+}
+
 /// Summary: executes the seven Twrite stages in their semantic order.
 /// 按语义顺序执行 Twrite 的七个阶段。
 /// Returns: Accepted only after durable commit, Intent encoding and channel handoff.
@@ -189,7 +197,8 @@ pub fn execute(
         intent.encode(work_order) |> result.map_error(IntentEncodingFailed),
       )
       use _ <- result.try(
-        dependencies.sender(encoded) |> result.map_error(SendFailed),
+        dependencies.sender(route.node_name, encoded)
+        |> result.map_error(SendFailed),
       )
       Ok(Accepted(intent: work_order, before_image:, body_size:))
     }

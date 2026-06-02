@@ -5,10 +5,13 @@ import authz/identity
 import gleam/int
 import gleam/io
 import gleam/result
+import namespace/projection
 import ninep/connection
 import ninep/wire
 import security/tls
 import store/connection as store_connection
+import verb/agent_channel
+import verb/pipeline
 
 /// Summary: accepted TLS socket owned by one connection process.
 /// 由单个连接进程持有的已接受 TLS socket。
@@ -41,12 +44,14 @@ type ReadFailure {
 pub fn start(
   port: Int,
   store: store_connection.Store,
+  sender: agent_channel.Sender,
   tls_config: tls.Config,
 ) -> Result(Server, String) {
   case
     start_listener(
       port,
       store_connection.path(store),
+      sender,
       tls_config.ca_certificate_file,
       tls_config.server_certificate_file,
       tls_config.server_private_key_file,
@@ -76,9 +81,10 @@ pub fn stop(server: Server) -> Nil {
 pub fn run(
   requested_port: Int,
   store: store_connection.Store,
+  sender: agent_channel.Sender,
   tls_config: tls.Config,
 ) -> Result(Nil, String) {
-  case start(requested_port, store, tls_config) {
+  case start(requested_port, store, sender, tls_config) {
     Error(message) -> Error(message)
     Ok(server) -> {
       io.println(
@@ -99,6 +105,7 @@ pub fn run(
 pub fn serve_connection(
   socket: Socket,
   database_path: String,
+  sender: agent_channel.Sender,
   name: String,
   encoded_key_class: String,
   node_class: String,
@@ -114,7 +121,12 @@ pub fn serve_connection(
         Ok(store) ->
           connection_loop(
             socket,
-            connection.new_state(store, connection_identity),
+            connection.new_state_with_dependencies(
+              store,
+              projection.list_services,
+              connection_identity,
+              pipeline.dependencies_with_sender(sender),
+            ),
           )
       }
   }
@@ -178,6 +190,7 @@ fn close_connection(socket: Socket, state: connection.State) -> Nil {
 fn start_listener(
   port: Int,
   database_path: String,
+  sender: agent_channel.Sender,
   ca_certificate: String,
   server_certificate: String,
   server_private_key: String,

@@ -3,7 +3,7 @@
 -module(ninep_server_ffi).
 
 -export([
-    start_listener/6,
+    start_listener/7,
     stop_listener/1,
     read_frame/2,
     send_frame/2,
@@ -19,7 +19,7 @@
 
 %% Summary: own the TLS listener in its acceptor process and report the bound port.
 %% 由 acceptor 进程持有 TLS 监听 socket，并报告绑定端口。
-start_listener(Port, DatabasePath, CaCertificate, ServerCertificate, ServerKey, RevocationPath) ->
+start_listener(Port, DatabasePath, Sender, CaCertificate, ServerCertificate, ServerKey, RevocationPath) ->
     case certificate_ffi:load_revocations(RevocationPath) of
         {error, Message} -> {error, Message};
         {ok, RevokedSerials} ->
@@ -28,7 +28,7 @@ start_listener(Port, DatabasePath, CaCertificate, ServerCertificate, ServerKey, 
                     Parent = self(),
                     Pid = spawn(fun() ->
                         acceptor(
-                            Port, DatabasePath, CaCertificate, ServerCertificate, ServerKey,
+                            Port, DatabasePath, Sender, CaCertificate, ServerCertificate, ServerKey,
                             RevokedSerials, Parent
                         )
                     end),
@@ -43,7 +43,7 @@ start_listener(Port, DatabasePath, CaCertificate, ServerCertificate, ServerKey, 
             end
     end.
 
-acceptor(Port, DatabasePath, CaCertificate, ServerCertificate, ServerKey, Revoked, Parent) ->
+acceptor(Port, DatabasePath, Sender, CaCertificate, ServerCertificate, ServerKey, Revoked, Parent) ->
     Options = [
         binary,
         {packet, raw},
@@ -62,37 +62,37 @@ acceptor(Port, DatabasePath, CaCertificate, ServerCertificate, ServerKey, Revoke
         {ok, Socket} ->
             {ok, {_, BoundPort}} = ssl:sockname(Socket),
             Parent ! {self(), {ok, BoundPort}},
-            accept_loop(Socket, DatabasePath);
+            accept_loop(Socket, DatabasePath, Sender);
         {error, Reason} ->
             Parent ! {self(), {error, reason_message(Reason)}}
     end.
 
-accept_loop(Listener, DatabasePath) ->
+accept_loop(Listener, DatabasePath, Sender) ->
     case ssl:transport_accept(Listener) of
         {ok, Socket} ->
-            Pid = spawn(fun() -> handshake_owner(Socket, DatabasePath) end),
+            Pid = spawn(fun() -> handshake_owner(Socket, DatabasePath, Sender) end),
             case ssl:controlling_process(Socket, Pid) of
                 ok -> Pid ! start;
                 {error, _} ->
                     exit(Pid, shutdown),
                     ssl:close(Socket)
             end,
-            accept_loop(Listener, DatabasePath);
+            accept_loop(Listener, DatabasePath, Sender);
         {error, closed} ->
             nil;
         {error, Reason} ->
             log_transport(reason_message(Reason)),
-            accept_loop(Listener, DatabasePath)
+            accept_loop(Listener, DatabasePath, Sender)
     end.
 
-handshake_owner(Socket, DatabasePath) ->
+handshake_owner(Socket, DatabasePath, Sender) ->
     receive
-        start -> handshake(Socket, DatabasePath)
+        start -> handshake(Socket, DatabasePath, Sender)
     after 5000 ->
         ssl:close(Socket)
     end.
 
-handshake(Socket, DatabasePath) ->
+handshake(Socket, DatabasePath, Sender) ->
     case ssl:handshake(Socket, 5000) of
         {ok, TlsSocket} ->
             case ssl:peercert(TlsSocket) of
@@ -100,7 +100,7 @@ handshake(Socket, DatabasePath) ->
                     case certificate_ffi:identity_from_der(Der) of
                         {ok, {Name, KeyClass, NodeClass}} ->
                             'ninep@server':serve_connection(
-                                TlsSocket, DatabasePath, Name, KeyClass, NodeClass
+                                TlsSocket, DatabasePath, Sender, Name, KeyClass, NodeClass
                             );
                         {error, Message} ->
                             log_transport(Message),

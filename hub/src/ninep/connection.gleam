@@ -640,7 +640,8 @@ fn pipeline_errno(error: pipeline.PipelineError) -> Int {
     pipeline.PreconditionFailed(..) -> e_perm
     pipeline.TargetLockFailed(..) -> e_busy
     pipeline.FencingFailed(node_identity.NodeNotFound(..))
-    | pipeline.FencingFailed(node_identity.NodeUnavailable(..)) -> e_noent
+    | pipeline.FencingFailed(node_identity.NodeUnavailable(..))
+    | pipeline.FencingFailed(node_identity.NodeIdentityMismatch(..)) -> e_noent
     pipeline.FencingFailed(node_identity.InvalidName(..))
     | pipeline.FencingFailed(node_identity.InvalidFingerprint)
     | pipeline.FencingFailed(node_identity.InvalidNodeClass)

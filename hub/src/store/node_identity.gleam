@@ -19,6 +19,18 @@ pub type Epoch {
   Epoch(node_name: String, value: Int)
 }
 
+/// Summary: durable lease state returned to an authenticated connection.
+/// 返回给已认证连接的持久租约状态。
+pub type Lease {
+  Lease(fencing_token: Int, expires_at: Int)
+}
+
+/// Summary: certificate-derived identity stored for a node.
+/// 为节点存储的证书派生身份。
+type StoredIdentity {
+  StoredIdentity(fingerprint: String, node_class: String)
+}
+
 /// Summary: node identity and lease operation failures.
 /// 节点身份与租约操作的失败类别。
 pub type IdentityError {
@@ -29,6 +41,7 @@ pub type IdentityError {
   InvalidTtl(ttl_ms: Int)
   NodeNotFound(name: String)
   NodeUnavailable(name: String)
+  NodeIdentityMismatch(name: String)
   SqlError(error: sqlight.Error)
 }
 
@@ -70,6 +83,45 @@ pub fn register(
     ))
     use _ <- result.try(insert_lease(conn, name, now + ttl_ms, ttl_ms))
     Ok(epoch)
+  }
+  finish(conn, outcome)
+}
+
+/// Summary: registers a missing node or verifies its certificate identity, then renews its lease.
+/// 注册缺失节点或核验其证书身份，然后续租。
+/// Invariants: name, fingerprint and node_class must match an existing row; an expired
+/// lease is fenced exactly once before renewal. 已有记录的名称、指纹与 node_class 必须匹配；过期租约在续租前恰好 fencing 一次。
+/// Side effects: identity verification, possible insertion, expiry and lease upsert share one transaction.
+/// 副作用：身份核验、可能插入、过期处理与租约 upsert 共用一个事务。
+pub fn establish_lease(
+  store store: Store,
+  name name: String,
+  certificate_fingerprint certificate_fingerprint: String,
+  node_class node_class: String,
+  now now: Int,
+  ttl_ms ttl_ms: Int,
+) -> Result(Lease, IdentityError) {
+  use _ <- result.try(validate_registration(
+    name,
+    certificate_fingerprint,
+    node_class,
+    now,
+    ttl_ms,
+  ))
+  let conn = connection.connection(store)
+  use _ <- result.try(exec(conn, "BEGIN IMMEDIATE"))
+  let outcome = {
+    use _ <- result.try(ensure_identity(
+      conn,
+      name,
+      certificate_fingerprint,
+      node_class,
+    ))
+    use _ <- result.try(expire_node(conn, name, now))
+    use _ <- result.try(delete_expired_lease(conn, name, now))
+    use _ <- result.try(insert_lease(conn, name, now + ttl_ms, ttl_ms))
+    use epoch <- result.try(current_epoch(conn, name))
+    Ok(Lease(fencing_token: epoch, expires_at: now + ttl_ms))
   }
   finish(conn, outcome)
 }
@@ -309,6 +361,39 @@ fn insert_lease(
   )
   |> result.map_error(SqlError)
   |> result.replace(Nil)
+}
+
+fn ensure_identity(
+  conn: Connection,
+  name: String,
+  fingerprint: String,
+  node_class: String,
+) -> Result(Nil, IdentityError) {
+  use rows <- result.try(
+    sqlight.query(
+      "SELECT certificate_fingerprint, node_class FROM nodes WHERE name = ?",
+      on: conn,
+      with: [sqlight.text(name)],
+      expecting: stored_identity_decoder(),
+    )
+    |> result.map_error(SqlError),
+  )
+  case rows {
+    [] ->
+      insert_node(conn, name, fingerprint, node_class) |> result.replace(Nil)
+    [StoredIdentity(fingerprint: stored, node_class: stored_class)] ->
+      case stored == fingerprint && stored_class == node_class {
+        True -> Ok(Nil)
+        False -> Error(NodeIdentityMismatch(name:))
+      }
+    _ -> Error(unexpected_rows("node primary key returned multiple identities"))
+  }
+}
+
+fn stored_identity_decoder() -> decode.Decoder(StoredIdentity) {
+  use fingerprint <- decode.subfield([0], decode.string)
+  use node_class <- decode.subfield([1], decode.string)
+  decode.success(StoredIdentity(fingerprint:, node_class:))
 }
 
 fn require_node(conn: Connection, name: String) -> Result(Nil, IdentityError) {

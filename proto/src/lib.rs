@@ -5,6 +5,7 @@ mod cbor;
 pub mod executor;
 mod intent;
 mod qid;
+mod uplink;
 mod value;
 pub mod visible_fields;
 
@@ -21,6 +22,7 @@ pub use qid::{
     decode_qid, encode_qid, fnv1a64, hash_path, validate_canonical_path, PathError, Qid, QidError,
     QidType,
 };
+pub use uplink::{AgentUplink, HubDownlink, UplinkError};
 pub use value::Value;
 
 /// Summary: lists the protocol boundary names this crate will define types for.

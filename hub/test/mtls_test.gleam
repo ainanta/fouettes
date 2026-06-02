@@ -5,6 +5,7 @@ import ninep/server
 import security/tls
 import store/connection as store_connection
 import store/migrate
+import verb/agent_channel
 
 pub type Socket
 
@@ -119,7 +120,8 @@ fn with_server(run: fn(Int) -> Nil) -> Nil {
       server_private_key_file: fixtures <> "/localhost-key.pem",
       revocation_file: fixtures <> "/revoked.txt",
     )
-  let assert Ok(running) = server.start(0, store, config)
+  let assert Ok(running) =
+    server.start(0, store, agent_channel.in_process_stub, config)
   run(server.port(running))
   server.stop(running)
   let assert Ok(_) = store_connection.close(store)

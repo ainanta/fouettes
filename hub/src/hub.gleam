@@ -1,11 +1,15 @@
 import gleam/io
 import gleam/result
+import intent_transport/server as intent_server
 import ninep/server
 import security/tls
 import store/connection
 import store/migrate
+import verb/agent_channel
 
 const default_ninep_port = 5640
+
+const default_intent_port = 5641
 
 const default_database_path = "fouettes-hub.db"
 
@@ -13,18 +17,28 @@ pub fn main() -> Nil {
   case port_from_env(default_ninep_port) {
     Error(message) -> io.println("error: " <> message)
     Ok(port) ->
-      case database_path_from_env(default_database_path) {
+      case intent_port_from_env(default_intent_port) {
         Error(message) -> io.println("error: " <> message)
-        Ok(database_path) ->
-          case tls.from_env() {
+        Ok(intent_port) ->
+          case database_path_from_env(default_database_path) {
             Error(message) -> io.println("error: " <> message)
-            Ok(tls_config) -> run_hub(port, database_path, tls_config)
+            Ok(database_path) ->
+              case tls.from_env() {
+                Error(message) -> io.println("error: " <> message)
+                Ok(tls_config) ->
+                  run_hub(port, intent_port, database_path, tls_config)
+              }
           }
       }
   }
 }
 
-fn run_hub(port: Int, database_path: String, tls_config: tls.Config) -> Nil {
+fn run_hub(
+  port: Int,
+  intent_port: Int,
+  database_path: String,
+  tls_config: tls.Config,
+) -> Nil {
   case connection.open(database_path) {
     Error(_) -> io.println("error: could not open hub store")
     Ok(store) ->
@@ -34,9 +48,24 @@ fn run_hub(port: Int, database_path: String, tls_config: tls.Config) -> Nil {
           io.println("error: " <> message)
         }
         Ok(Nil) -> {
-          case server.run(port, store, tls_config) {
-            Ok(Nil) -> Nil
+          let manager = agent_channel.start()
+          case intent_server.start(intent_port, store, manager, tls_config) {
             Error(message) -> io.println("error: " <> message)
+            Ok(running_intent) -> {
+              intent_server.announce(running_intent)
+              case
+                server.run(
+                  port,
+                  store,
+                  agent_channel.sender(manager),
+                  tls_config,
+                )
+              {
+                Ok(Nil) -> Nil
+                Error(message) -> io.println("error: " <> message)
+              }
+              intent_server.stop(running_intent)
+            }
           }
           let _ = connection.close(store)
           Nil
@@ -56,6 +85,9 @@ fn migrate_store(store: connection.Store) -> Result(Nil, String) {
 
 @external(erlang, "ninep_server_ffi", "port_from_env")
 fn port_from_env(default: Int) -> Result(Int, String)
+
+@external(erlang, "intent_server_ffi", "port_from_env")
+fn intent_port_from_env(default: Int) -> Result(Int, String)
 
 @external(erlang, "ninep_server_ffi", "database_path_from_env")
 fn database_path_from_env(default: String) -> Result(String, String)

@@ -54,3 +54,37 @@ intent-uncertain = {
   ; NOTE: diagnostic text for human review, not a secret-bearing execution log. 供人工审查的诊断文本，不得携带机密执行日志。
   reason: text,
 }
+
+; NOTE: every transport frame has a four-byte big-endian body length and at most 1 MiB of CBOR. 每个传输帧使用四字节大端 body 长度，CBOR 最多 1 MiB。
+agent-uplink = lease-request / intent-response-envelope
+hub-downlink = lease-grant / intent-envelope
+
+lease-request = {
+  ; NOTE: closed agent-to-hub lease discriminator. 封闭的 agent→Hub 租约判别值。
+  type: "lease_request",
+  ; NOTE: requested lease lifetime in milliseconds; zero is rejected by the identity layer. 请求的租约寿命，单位毫秒；身份层拒绝零值。
+  ttl_ms: uint,
+}
+
+lease-grant = {
+  ; NOTE: closed hub-to-agent lease discriminator. 封闭的 Hub→agent 租约判别值。
+  type: "lease_grant",
+  ; NOTE: current durable fencing epoch after registration or renewal. 注册或续租后的当前持久 fencing epoch。
+  fencing_token: uint,
+  ; NOTE: absolute Unix-millisecond expiry stored with the lease. 与租约一并存储的 Unix 毫秒绝对过期时间。
+  expires_at: uint,
+}
+
+intent-envelope = {
+  ; NOTE: closed hub-to-agent work-order discriminator. 封闭的 Hub→agent 工作指令判别值。
+  type: "intent",
+  ; NOTE: one complete deterministic-CBOR Intent; transport never changes its bytes. 一个完整的确定性 CBOR Intent；传输层绝不改变其字节。
+  intent: bytes,
+}
+
+intent-response-envelope = {
+  ; NOTE: closed agent-to-hub response discriminator. 封闭的 agent→Hub 响应判别值。
+  type: "intent_response",
+  ; NOTE: one complete deterministic-CBOR ACK, result, or uncertain response. 一个完整的确定性 CBOR ACK、result 或 uncertain 响应。
+  response: bytes,
+}

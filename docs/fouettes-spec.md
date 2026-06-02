@@ -48,6 +48,11 @@
 
 同机部署仍走真实协议，不走 in-process 调用——否则接入真实节点时协议层会出现大量意外问题。mTLS：agent 出向连接，证书即节点身份。
 
+- Intent 监听与 9P 监听分离，仅绑定 loopback；端口由 `FOUETTES_HUB_INTENT_PORT` 配置，默认 `5641`。Agent 通过 `FOUETTES_AGENT_HUB_ADDR` 连接，默认 `localhost:5641`，主机名同时用于 TLS 服务端身份验证。
+- Agent 必须提供 `FOUETTES_AGENT_TLS_CA_CERT`、`FOUETTES_AGENT_TLS_CERT`、`FOUETTES_AGENT_TLS_KEY`，不存在跳过证书校验的开关。续租间隔与 TTL 分别由 `FOUETTES_AGENT_LEASE_RENEW_MS`、`FOUETTES_AGENT_LEASE_TTL_MS` 配置，默认 1000/5000 毫秒且续租间隔必须小于 TTL；重连初始/最大退避由 `FOUETTES_AGENT_RECONNECT_INITIAL_MS`、`FOUETTES_AGENT_RECONNECT_MAX_MS` 配置，默认 200/5000 毫秒。
+- 传输帧为四字节大端长度前缀加封闭确定性 CBOR envelope，body 上限 1 MiB。控制消息仅承载租约请求/授予；Intent 与 ACK/result/uncertain 以嵌套原始 CBOR 字节承载，字段与拒绝规则见 `proto/intent.cddl`，未知类型、错误方向、缺字段及变体外字段一律拒绝。
+- Hub 从已验证证书取得节点名与 node_class，以 DER 证书的小写 SHA-256 指纹核验持久身份；同名异证书或 node_class 变化拒绝续租。连接建立与周期消息均通过 P15 事务续租。断连只停止续租，不立即删除租约或提升 epoch；后台仅按 `expires_at <= now` 过期租约并单调 fencing，重连不引入其他死亡信号。
+
 ```cddl
 intent = {
   intent_id: bytes,            ; ULID

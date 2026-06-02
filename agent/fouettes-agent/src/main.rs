@@ -1,3 +1,57 @@
-fn main() {
-    println!("{}", fouettes_agent_core::banner());
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use fouettes_config::{agent_hub_host, load_agent_from_env};
+use fouettes_pki::{load_client_config, ClientTlsPaths};
+use rustls::pki_types::ServerName;
+use tracing::{error, info};
+
+mod uplink;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let _ = tracing_subscriber::fmt()
+        .json()
+        .with_current_span(false)
+        .with_span_list(false)
+        .try_init();
+    let config = match load_agent_from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            error!(event = "agent.config.invalid", error = %error);
+            return ExitCode::FAILURE;
+        }
+    };
+    let tls_paths = ClientTlsPaths {
+        ca_certificate: config.ca_certificate.clone(),
+        certificate: config.certificate.clone(),
+        private_key: config.private_key.clone(),
+    };
+    let tls_config = match load_client_config(&tls_paths) {
+        Ok(config) => Arc::new(config),
+        Err(error) => {
+            error!(event = "agent.tls.invalid", error = %error);
+            return ExitCode::FAILURE;
+        }
+    };
+    let server_name = match agent_hub_host(&config)
+        .map_err(|error| error.to_string())
+        .and_then(|host| {
+            ServerName::try_from(host.to_owned())
+                .map_err(|_| "TLS server name is invalid".to_owned())
+        }) {
+        Ok(name) => name,
+        Err(error) => {
+            error!(event = "agent.tls.invalid", error);
+            return ExitCode::FAILURE;
+        }
+    };
+    info!(event = "agent.started", version = env!("CARGO_PKG_VERSION"));
+    match uplink::run(config, tls_config, server_name).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            error!(event = "agent.runtime.failed", error);
+            ExitCode::FAILURE
+        }
+    }
 }

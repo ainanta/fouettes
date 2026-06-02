@@ -6,6 +6,7 @@
 
 -export([
     identity_from_der/1,
+    fingerprint_from_der/1,
     is_revoked/2,
     load_revocations/1,
     verify_reviewer_signature/6
@@ -33,6 +34,11 @@ identity_from_der(Certificate) ->
     catch
         _:_ -> {error, <<"certificate cannot be decoded">>}
     end.
+
+%% Summary: hash the public DER certificate into the stored lowercase SHA-256 identity.
+%% 对公开 DER 证书计算 SHA-256，得到存储用小写十六进制身份。
+fingerprint_from_der(Certificate) when is_binary(Certificate) ->
+    string:lowercase(binary:encode_hex(crypto:hash(sha256, Certificate))).
 
 %% Summary: test whether a DER certificate serial occurs in the loaded static list.
 %% 检查 DER 证书序列号是否存在于已加载的静态列表中。

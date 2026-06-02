@@ -1,0 +1,9 @@
+{
+  "description": "Hub 授予 epoch 7 与绝对过期时间 6000。",
+  "message": "lease_grant",
+  "decoded": {
+    "fencing_token": 7,
+    "expires_at": 6000
+  },
+  "hex": "a364747970656b6c656173655f6772616e746a657870697265735f61741917706d66656e63696e675f746f6b656e07"
+}

@@ -1,0 +1,248 @@
+//! Central environment loading and defaults for deployed components.
+//! 部署组件的集中环境变量加载与默认值。
+
+use std::env;
+use std::fmt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+const DEFAULT_HUB_ADDR: &str = "localhost:5641";
+const DEFAULT_LEASE_TTL_MS: u64 = 5_000;
+const DEFAULT_LEASE_RENEW_MS: u64 = 1_000;
+const DEFAULT_RECONNECT_INITIAL_MS: u64 = 200;
+const DEFAULT_RECONNECT_MAX_MS: u64 = 5_000;
+
+/// Summary: validated Agent socket, certificate and timing configuration.
+/// 经校验的 Agent socket、证书与定时配置。
+/// Invariants: all durations are non-zero, renewal precedes expiry, and maximum
+/// reconnect delay is not below the initial delay. 所有时长非零，续租早于过期，最大重连延迟不小于初始值。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentConfig {
+    /// Hub host and port used for both TCP resolution and TLS server identity.
+    /// 同时用于 TCP 解析与 TLS 服务端身份的 Hub 主机和端口。
+    pub hub_addr: String,
+    /// Enrollment CA certificate used to authenticate Hub. 用于认证 Hub 的 enrollment CA 证书。
+    pub ca_certificate: PathBuf,
+    /// Node certificate presented to Hub. 向 Hub 出示的节点证书。
+    pub certificate: PathBuf,
+    /// Node private key loaded only by the Agent process. 仅由 Agent 进程加载的节点私钥。
+    pub private_key: PathBuf,
+    /// Requested lease lifetime. 请求的租约寿命。
+    pub lease_ttl: Duration,
+    /// Interval between successful lease requests. 成功租约请求之间的间隔。
+    pub lease_renew_interval: Duration,
+    /// First reconnect backoff ceiling. 首次重连退避上限。
+    pub reconnect_initial: Duration,
+    /// Maximum reconnect backoff ceiling. 最大重连退避上限。
+    pub reconnect_max: Duration,
+}
+
+/// Summary: configuration loading failure without environment or key-material contents.
+/// 不包含环境变量值或密钥材料内容的配置加载失败。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigError {
+    message: String,
+}
+
+impl ConfigError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Summary: loads Agent configuration from `FOUETTES_AGENT_*` environment variables.
+/// 从 `FOUETTES_AGENT_*` 环境变量加载 Agent 配置。
+/// Errors: missing/empty certificate paths, malformed socket addresses and invalid timing values are rejected.
+/// 缺失或空证书路径、畸形 socket 地址及非法定时值均被拒绝。
+/// Side effects: reads process environment only; no certificate file is opened here.
+/// 副作用：仅读取进程环境；此处不打开证书文件。
+pub fn load_agent_from_env() -> Result<AgentConfig, ConfigError> {
+    load_agent(|name| env::var(name).ok())
+}
+
+fn load_agent(read: impl Fn(&str) -> Option<String>) -> Result<AgentConfig, ConfigError> {
+    let hub_addr = optional(&read, "FOUETTES_AGENT_HUB_ADDR", DEFAULT_HUB_ADDR)?;
+    validate_hub_addr(&hub_addr)?;
+    let lease_ttl = duration(&read, "FOUETTES_AGENT_LEASE_TTL_MS", DEFAULT_LEASE_TTL_MS)?;
+    let lease_renew_interval = duration(
+        &read,
+        "FOUETTES_AGENT_LEASE_RENEW_MS",
+        DEFAULT_LEASE_RENEW_MS,
+    )?;
+    if lease_renew_interval >= lease_ttl {
+        return Err(ConfigError::new(
+            "FOUETTES_AGENT_LEASE_RENEW_MS must be less than FOUETTES_AGENT_LEASE_TTL_MS",
+        ));
+    }
+    let reconnect_initial = duration(
+        &read,
+        "FOUETTES_AGENT_RECONNECT_INITIAL_MS",
+        DEFAULT_RECONNECT_INITIAL_MS,
+    )?;
+    let reconnect_max = duration(
+        &read,
+        "FOUETTES_AGENT_RECONNECT_MAX_MS",
+        DEFAULT_RECONNECT_MAX_MS,
+    )?;
+    if reconnect_max < reconnect_initial {
+        return Err(ConfigError::new(
+            "FOUETTES_AGENT_RECONNECT_MAX_MS must not be less than FOUETTES_AGENT_RECONNECT_INITIAL_MS",
+        ));
+    }
+    Ok(AgentConfig {
+        hub_addr,
+        ca_certificate: required(&read, "FOUETTES_AGENT_TLS_CA_CERT")?,
+        certificate: required(&read, "FOUETTES_AGENT_TLS_CERT")?,
+        private_key: required(&read, "FOUETTES_AGENT_TLS_KEY")?,
+        lease_ttl,
+        lease_renew_interval,
+        reconnect_initial,
+        reconnect_max,
+    })
+}
+
+/// Summary: extracts the validated host portion for rustls server-name verification.
+/// 提取经校验的主机部分，供 rustls 服务端名称验证。
+/// Errors: rejects missing ports, unbracketed IPv6, empty hosts and out-of-range ports.
+/// 拒绝缺少端口、未加方括号的 IPv6、空主机及越界端口。
+pub fn agent_hub_host(config: &AgentConfig) -> Result<&str, ConfigError> {
+    hub_host(&config.hub_addr)
+}
+
+fn hub_host(address: &str) -> Result<&str, ConfigError> {
+    if let Some(rest) = address.strip_prefix('[') {
+        let (host, port) = rest.split_once("]:").ok_or_else(invalid_hub_addr)?;
+        if host.is_empty() || port.parse::<u16>().is_err() {
+            return Err(invalid_hub_addr());
+        }
+        return Ok(host);
+    }
+    let (host, port) = address.rsplit_once(':').ok_or_else(invalid_hub_addr)?;
+    if host.is_empty() || host.contains(':') || port.parse::<u16>().is_err() {
+        return Err(invalid_hub_addr());
+    }
+    Ok(host)
+}
+
+fn validate_hub_addr(address: &str) -> Result<(), ConfigError> {
+    hub_host(address).map(|_| ())
+}
+
+fn invalid_hub_addr() -> ConfigError {
+    ConfigError::new("FOUETTES_AGENT_HUB_ADDR must be host:port or [IPv6]:port")
+}
+
+fn required(read: &impl Fn(&str) -> Option<String>, name: &str) -> Result<PathBuf, ConfigError> {
+    match read(name) {
+        None => Err(ConfigError::new(format!("{name} must be set"))),
+        Some(value) if value.trim().is_empty() => {
+            Err(ConfigError::new(format!("{name} must not be empty")))
+        }
+        Some(value) => Ok(PathBuf::from(value)),
+    }
+}
+
+fn optional(
+    read: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: &str,
+) -> Result<String, ConfigError> {
+    match read(name) {
+        Some(value) if value.trim().is_empty() => {
+            Err(ConfigError::new(format!("{name} must not be empty")))
+        }
+        Some(value) => Ok(value),
+        None => Ok(default.to_owned()),
+    }
+}
+
+fn duration(
+    read: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default_ms: u64,
+) -> Result<Duration, ConfigError> {
+    let value = match read(name) {
+        None => default_ms,
+        Some(value) if value.trim().is_empty() => {
+            return Err(ConfigError::new(format!("{name} must not be empty")));
+        }
+        Some(value) => value
+            .parse::<u64>()
+            .map_err(|_| ConfigError::new(format!("{name} must be an unsigned integer")))?,
+    };
+    if value == 0 {
+        return Err(ConfigError::new(format!("{name} must be positive")));
+    }
+    Ok(Duration::from_millis(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn values() -> HashMap<&'static str, &'static str> {
+        HashMap::from([
+            ("FOUETTES_AGENT_TLS_CA_CERT", "/test/ca.pem"),
+            ("FOUETTES_AGENT_TLS_CERT", "/test/node.pem"),
+            ("FOUETTES_AGENT_TLS_KEY", "/test/node-key.pem"),
+        ])
+    }
+
+    fn load(values: &HashMap<&'static str, &'static str>) -> Result<AgentConfig, ConfigError> {
+        load_agent(|name| values.get(name).map(|value| (*value).to_owned()))
+    }
+
+    #[test]
+    fn agent_config_when_only_certificates_are_set_uses_validated_defaults() {
+        let config = load(&values()).expect("valid defaults");
+        assert_eq!(config.hub_addr, DEFAULT_HUB_ADDR);
+        assert_eq!(agent_hub_host(&config), Ok("localhost"));
+        assert_eq!(config.lease_ttl, Duration::from_millis(5_000));
+        assert!(config.lease_renew_interval < config.lease_ttl);
+        assert!(config.reconnect_initial <= config.reconnect_max);
+    }
+
+    #[test]
+    fn agent_config_when_renewal_is_not_before_expiry_rejects() {
+        let mut values = values();
+        values.insert("FOUETTES_AGENT_LEASE_TTL_MS", "100");
+        values.insert("FOUETTES_AGENT_LEASE_RENEW_MS", "100");
+        assert!(load(&values).is_err());
+    }
+
+    #[test]
+    fn agent_config_when_certificate_path_is_missing_rejects_without_values() {
+        let mut values = values();
+        values.remove("FOUETTES_AGENT_TLS_KEY");
+        let error = load(&values).expect_err("missing key path");
+        assert_eq!(error.to_string(), "FOUETTES_AGENT_TLS_KEY must be set");
+    }
+
+    #[test]
+    fn agent_config_when_hub_address_is_valid_extracts_tls_host() {
+        for (address, expected) in [
+            ("localhost:5641", "localhost"),
+            ("127.0.0.1:5641", "127.0.0.1"),
+            ("[::1]:5641", "::1"),
+        ] {
+            let mut values = values();
+            values.insert("FOUETTES_AGENT_HUB_ADDR", address);
+            let config = load(&values).expect("valid Hub address");
+            assert_eq!(agent_hub_host(&config), Ok(expected));
+        }
+        let mut values = values();
+        values.insert("FOUETTES_AGENT_HUB_ADDR", "::1:5641");
+        assert!(load(&values).is_err());
+    }
+}

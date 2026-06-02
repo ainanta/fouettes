@@ -1,0 +1,8 @@
+{
+  "description": "Agent 请求 5000 毫秒租约。",
+  "message": "lease_request",
+  "decoded": {
+    "ttl_ms": 5000
+  },
+  "hex": "a264747970656d6c656173655f726571756573746674746c5f6d73191388"
+}

@@ -4,6 +4,7 @@ Hub 9P2000.L 服务端的真实字节 socket 测试。
 
 import os
 from pathlib import Path
+import signal
 import socket
 import ssl
 import struct
@@ -92,13 +93,16 @@ def fnv1a64(value):
 class NinePServerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            cls.port = probe.getsockname()[1]
+        with socket.socket() as ninep_probe, socket.socket() as intent_probe:
+            ninep_probe.bind(("127.0.0.1", 0))
+            intent_probe.bind(("127.0.0.1", 0))
+            cls.port = ninep_probe.getsockname()[1]
+            cls.intent_port = intent_probe.getsockname()[1]
         environment = os.environ.copy()
         cls.temp_dir = tempfile.TemporaryDirectory(prefix="fouettes-hub-e2e-")
         cls.database_path = Path(cls.temp_dir.name) / "hub.db"
         environment["FOUETTES_HUB_9P_PORT"] = str(cls.port)
+        environment["FOUETTES_HUB_INTENT_PORT"] = str(cls.intent_port)
         environment["FOUETTES_HUB_DB_PATH"] = str(cls.database_path)
         environment["FOUETTES_HUB_TLS_CA_CERT"] = str(FIXTURES / "ca-cert.pem")
         environment["FOUETTES_HUB_TLS_SERVER_CERT"] = str(
@@ -113,6 +117,7 @@ class NinePServerTest(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            start_new_session=True,
         )
         deadline = time.monotonic() + 20
         while True:
@@ -129,11 +134,11 @@ class NinePServerTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.process.terminate()
+        os.killpg(cls.process.pid, signal.SIGTERM)
         try:
             cls.process.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            cls.process.kill()
+            os.killpg(cls.process.pid, signal.SIGKILL)
             cls.process.wait(timeout=5)
         cls.temp_dir.cleanup()
 
