@@ -182,7 +182,7 @@ log_transport(Message) ->
     nil.
 
 log_response(Status) ->
-    logger:info("Agent response received: ~ts", [Status]),
+    logger:notice("Agent response received: ~ts", [Status]),
     nil.
 
 print_listener(Port) ->

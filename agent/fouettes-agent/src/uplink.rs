@@ -1,7 +1,8 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fouettes_agent_core::{echo_responses, ReconnectBackoff};
+use fouettes_agent_core::ReconnectBackoff;
 use fouettes_config::AgentConfig;
 use fouettes_proto::{read_frame, write_frame, AgentUplink, Frame, HubDownlink, IntentResponse};
 use rustls::pki_types::ServerName;
@@ -14,23 +15,41 @@ use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 use tokio_rustls::TlsConnector;
 use tracing::{info, warn};
 
+use crate::state_machine::AgentStateMachine;
+
 type AgentStream = tokio_rustls::client::TlsStream<TcpStream>;
 type AgentWriter = WriteHalf<AgentStream>;
 type SharedWriter = Arc<Mutex<AgentWriter>>;
 
-/// Summary: runs the reconnecting uplink until cancelled.
-/// 持续运行可重连 uplink 直至取消。
+/// Summary: recovers the journal, then runs the reconnecting uplink until cancelled.
+/// 恢复 journal，随后持续运行可重连 uplink 直至取消。
 /// Params: TLS configuration and server name are fully validated before the first connection.
 /// TLS 配置与服务端名称在首次连接前完成全部校验。
-/// Errors: returns only invalid internal timing configuration; network failures trigger reconnect.
-/// 仅返回内部定时配置错误；网络失败触发重连。
-/// Side effects: performs TCP/TLS IO, sleeps with jitter and emits non-secret structured logs.
-/// 副作用：执行 TCP/TLS IO、带抖动休眠并输出不含机密的结构化日志。
+/// Errors: recovery or invalid internal timing failures stop startup; network failures trigger reconnect.
+/// 恢复或内部定时配置失败会停止启动；网络失败触发重连。
+/// Side effects: resumes durable work, performs TCP/TLS IO, sleeps with jitter and emits non-secret logs.
+/// 副作用：恢复持久工作、执行 TCP/TLS IO、带抖动休眠并输出不含机密的日志。
 pub async fn run(
     config: AgentConfig,
     tls_config: Arc<ClientConfig>,
     server_name: ServerName<'static>,
+    state_machine: &AgentStateMachine,
 ) -> Result<(), String> {
+    let mut pending_responses = VecDeque::new();
+    let recovered = state_machine.recover().map_err(|error| error.to_string())?;
+    info!(
+        event = "agent.journal.recovery.scanned",
+        rows = recovered.len()
+    );
+    for work in recovered {
+        info!(
+            event = "agent.journal.recovered",
+            intent_id = %work.intent_id,
+            state = work.state.as_str(),
+            responses = work.responses.len(),
+        );
+        pending_responses.extend(work.responses);
+    }
     let mut backoff = ReconnectBackoff::new(
         duration_ms(config.reconnect_initial)?,
         duration_ms(config.reconnect_max)?,
@@ -42,6 +61,8 @@ pub async fn run(
             tls_config.clone(),
             server_name.clone(),
             &mut backoff,
+            state_machine,
+            &mut pending_responses,
         )
         .await
         {
@@ -60,6 +81,8 @@ async fn run_connection(
     tls_config: Arc<ClientConfig>,
     server_name: ServerName<'static>,
     backoff: &mut ReconnectBackoff,
+    state_machine: &AgentStateMachine,
+    pending_responses: &mut VecDeque<IntentResponse>,
 ) -> Result<(), String> {
     let tcp = timeout(
         config.lease_ttl,
@@ -91,7 +114,14 @@ async fn run_connection(
         duration_ms(config.lease_ttl)?,
         config.lease_renew_interval,
     );
-    let outcome = receive_messages(&mut reader, &writer, backoff).await;
+    let outcome = receive_messages(
+        &mut reader,
+        &writer,
+        backoff,
+        state_machine,
+        pending_responses,
+    )
+    .await;
     renewal.abort();
     let _ = renewal.await;
     outcome
@@ -121,6 +151,8 @@ async fn receive_messages(
     reader: &mut ReadHalf<AgentStream>,
     writer: &SharedWriter,
     backoff: &mut ReconnectBackoff,
+    state_machine: &AgentStateMachine,
+    pending_responses: &mut VecDeque<IntentResponse>,
 ) -> Result<(), String> {
     loop {
         let frame = read_frame(reader)
@@ -133,6 +165,7 @@ async fn receive_messages(
             } => {
                 backoff.reset();
                 info!(event = "agent.lease.granted", fencing_token, expires_at,);
+                flush_responses(writer, pending_responses).await?;
             }
             HubDownlink::Intent(work_order) => {
                 info!(
@@ -142,13 +175,31 @@ async fn receive_messages(
                     target = %work_order.target,
                     fencing_token = work_order.fencing_token,
                 );
-                for response in echo_responses(&work_order) {
-                    let mut locked = writer.lock().await;
-                    send_response(&mut *locked, response).await?;
-                }
+                let acknowledgement = state_machine
+                    .receive(&work_order)
+                    .map_err(|error| error.to_string())?;
+                pending_responses.push_back(acknowledgement);
+                flush_responses(writer, pending_responses).await?;
+                let result = state_machine
+                    .advance(&work_order.idempotency_key)
+                    .map_err(|error| error.to_string())?;
+                pending_responses.push_back(result);
+                flush_responses(writer, pending_responses).await?;
             }
         }
     }
+}
+
+async fn flush_responses(
+    writer: &SharedWriter,
+    pending_responses: &mut VecDeque<IntentResponse>,
+) -> Result<(), String> {
+    while let Some(response) = pending_responses.front() {
+        let mut locked = writer.lock().await;
+        send_response(&mut *locked, response.clone()).await?;
+        pending_responses.pop_front();
+    }
+    Ok(())
 }
 
 async fn send_response<W>(writer: &mut W, response: IntentResponse) -> Result<(), String>

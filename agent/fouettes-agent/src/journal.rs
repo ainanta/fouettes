@@ -1,0 +1,388 @@
+//! SQLite-backed Agent journal; durable IO stays outside agent-core.
+//! SQLite 支撑的 Agent journal；持久 IO 保持在 agent-core 之外。
+
+use std::error::Error;
+use std::fmt;
+use std::path::Path;
+use std::time::Duration;
+
+use fouettes_agent_core::journal::JournalState;
+use fouettes_proto::{Intent, IntentError};
+use rusqlite::{params, Connection, OptionalExtension, Row};
+
+const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
+
+/// Summary: one decoded journal row with its original payload bytes.
+/// 一条解码后的 journal 行，保留原始载荷字节。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JournalEntry {
+    /// Last durable execution state. 最后持久化的执行状态。
+    pub state: JournalState,
+    /// Intent decoded from the persisted deterministic CBOR. 从持久化的确定性 CBOR 解码的 Intent。
+    pub intent: Intent,
+    /// Captured bytes once before-image is reached. 到达 before-image 后捕获的字节。
+    pub before_image: Option<Vec<u8>>,
+    /// Original result bytes once result is reached. 到达 result 后的原始结果字节。
+    pub result: Option<Vec<u8>>,
+}
+
+/// Summary: owns the Agent-local SQLite journal, independent from Hub storage.
+/// 持有 Agent 本地 SQLite journal，与 Hub 存储相互独立。
+/// Concurrency: methods are serialized by the caller; no cross-thread sharing is provided.
+/// 并发：方法由调用方串行调用，不提供跨线程共享。
+pub struct Journal {
+    pub(crate) connection: Connection,
+}
+
+impl Journal {
+    /// Summary: opens or creates a WAL journal with full synchronous commits.
+    /// 打开或创建 WAL journal，并启用完整同步提交。
+    /// Params: `path` identifies only the Agent database, never the Hub database.
+    /// `path` 仅标识 Agent 数据库，绝不指向 Hub 数据库。
+    /// Errors: rejects SQLite setup, schema creation and invalid path failures.
+    /// 拒绝 SQLite 初始化、建表及非法路径失败。
+    /// Side effects: creates or upgrades the local database and its WAL sidecars.
+    /// 副作用：创建或升级本地数据库及其 WAL 附属文件。
+    pub fn open(path: &Path) -> Result<Self, JournalError> {
+        let connection = Connection::open(path)?;
+        connection.busy_timeout(BUSY_TIMEOUT)?;
+        connection.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = FULL;
+            CREATE TABLE IF NOT EXISTS journal (
+                idempotency_key TEXT PRIMARY KEY,
+                state TEXT NOT NULL CHECK (state IN ('received', 'before-image', 'executed', 'result')),
+                intent BLOB NOT NULL,
+                before_image BLOB,
+                result BLOB,
+                updated_at_ms INTEGER NOT NULL,
+                CHECK (
+                    (state = 'received' AND before_image IS NULL AND result IS NULL)
+                    OR (state = 'before-image' AND before_image IS NOT NULL AND result IS NULL)
+                    OR (state = 'executed' AND before_image IS NOT NULL AND result IS NULL)
+                    OR (state = 'result' AND before_image IS NOT NULL AND result IS NOT NULL)
+                )
+            );
+            CREATE TRIGGER IF NOT EXISTS journal_forward_only
+            BEFORE UPDATE OF state ON journal
+            WHEN NOT (
+                (OLD.state = 'received' AND NEW.state = 'before-image')
+                OR (OLD.state = 'before-image' AND NEW.state = 'executed')
+                OR (OLD.state = 'executed' AND NEW.state = 'result')
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'journal state must move forward');
+            END;
+            ",
+        )?;
+        Ok(Self { connection })
+    }
+
+    /// Summary: commits a new globally unique Intent in `received` state.
+    /// 以 `received` 状态提交一份全局唯一的新 Intent。
+    /// Returns: success only after SQLite has committed the insert.
+    /// 仅在 SQLite 已提交插入后返回成功。
+    /// Errors: duplicate keys, encoding failures and durability failures return no acknowledgement.
+    /// 重复键、编码失败及持久化失败均不返回可确认结果。
+    pub fn insert_received(&self, intent: &Intent, timestamp_ms: u64) -> Result<(), JournalError> {
+        let encoded = intent.encode()?;
+        self.connection.execute(
+            "INSERT INTO journal (idempotency_key, state, intent, before_image, result, updated_at_ms)
+             VALUES (?1, 'received', ?2, NULL, NULL, ?3)",
+            params![
+                intent.idempotency_key,
+                encoded,
+                timestamp(timestamp_ms)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Summary: atomically advances `received` to `before-image` with captured bytes.
+    /// 以捕获字节原子地从 `received` 推进到 `before-image`。
+    /// Errors: returns `TransitionRejected` unless the row is exactly in `received`.
+    /// 除非行恰好处于 `received`，否则返回 `TransitionRejected`。
+    pub fn record_before_image(
+        &self,
+        idempotency_key: &str,
+        before_image: &[u8],
+        timestamp_ms: u64,
+    ) -> Result<(), JournalError> {
+        let changed = self.connection.execute(
+            "UPDATE journal
+             SET state = 'before-image', before_image = ?2, updated_at_ms = ?3
+             WHERE idempotency_key = ?1 AND state = 'received'",
+            params![idempotency_key, before_image, timestamp(timestamp_ms)?],
+        )?;
+        require_transition(changed)
+    }
+
+    /// Summary: atomically advances `before-image` to `executed`.
+    /// 原子地从 `before-image` 推进到 `executed`。
+    /// Errors: returns `TransitionRejected` unless the row is exactly in `before-image`.
+    /// 除非行恰好处于 `before-image`，否则返回 `TransitionRejected`。
+    pub fn record_executed(
+        &self,
+        idempotency_key: &str,
+        timestamp_ms: u64,
+    ) -> Result<(), JournalError> {
+        let changed = self.connection.execute(
+            "UPDATE journal SET state = 'executed', updated_at_ms = ?2
+             WHERE idempotency_key = ?1 AND state = 'before-image'",
+            params![idempotency_key, timestamp(timestamp_ms)?],
+        )?;
+        require_transition(changed)
+    }
+
+    /// Summary: atomically advances `executed` to `result` with original CBOR bytes.
+    /// 以原始 CBOR 字节原子地从 `executed` 推进到 `result`。
+    /// Invariants: result bytes are stored verbatim and never re-encoded.
+    /// 结果字节原样存储，绝不重新编码。
+    pub fn record_result(
+        &self,
+        idempotency_key: &str,
+        result: &[u8],
+        timestamp_ms: u64,
+    ) -> Result<(), JournalError> {
+        let changed = self.connection.execute(
+            "UPDATE journal SET state = 'result', result = ?2, updated_at_ms = ?3
+             WHERE idempotency_key = ?1 AND state = 'executed'",
+            params![idempotency_key, result, timestamp(timestamp_ms)?],
+        )?;
+        require_transition(changed)
+    }
+
+    /// Summary: loads one row by its globally unique idempotency key.
+    /// 按全局唯一幂等键加载一行。
+    /// Errors: malformed persisted state or Intent bytes fail closed.
+    /// 非法持久状态或 Intent 字节一律失败关闭。
+    pub fn load(&self, idempotency_key: &str) -> Result<Option<JournalEntry>, JournalError> {
+        let row = self
+            .connection
+            .query_row(
+                "SELECT state, intent, before_image, result FROM journal
+                 WHERE idempotency_key = ?1",
+                params![idempotency_key],
+                read_row,
+            )
+            .optional()?;
+        row.map(decode_row).transpose()
+    }
+
+    /// Summary: scans every durable state in stable recovery order.
+    /// 按稳定恢复顺序扫描所有持久状态。
+    /// Invariants: result rows are included so an unsent cached result can be reported.
+    /// 包含 result 行，以便补报尚未发送的缓存结果。
+    pub fn scan(&self) -> Result<Vec<JournalEntry>, JournalError> {
+        let mut statement = self.connection.prepare(
+            "SELECT state, intent, before_image, result FROM journal
+             ORDER BY updated_at_ms, idempotency_key",
+        )?;
+        let rows = statement.query_map([], read_row)?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(decode_row(row?)?);
+        }
+        Ok(entries)
+    }
+}
+
+fn timestamp(value: u64) -> Result<i64, JournalError> {
+    i64::try_from(value).map_err(|_| JournalError::TimestampOutOfRange)
+}
+
+fn require_transition(changed: usize) -> Result<(), JournalError> {
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(JournalError::TransitionRejected)
+    }
+}
+
+struct StoredRow {
+    state: String,
+    intent: Vec<u8>,
+    before_image: Option<Vec<u8>>,
+    result: Option<Vec<u8>>,
+}
+
+fn read_row(row: &Row<'_>) -> rusqlite::Result<StoredRow> {
+    Ok(StoredRow {
+        state: row.get(0)?,
+        intent: row.get(1)?,
+        before_image: row.get(2)?,
+        result: row.get(3)?,
+    })
+}
+
+fn decode_row(row: StoredRow) -> Result<JournalEntry, JournalError> {
+    let state = JournalState::parse(&row.state).ok_or(JournalError::InvalidStoredState)?;
+    Ok(JournalEntry {
+        state,
+        intent: Intent::decode(&row.intent)?,
+        before_image: row.before_image,
+        result: row.result,
+    })
+}
+
+/// Summary: journal persistence or decoding failure without payload disclosure.
+/// journal 持久化或解码失败，错误不披露载荷。
+#[derive(Debug)]
+pub enum JournalError {
+    /// SQLite rejected the operation. SQLite 拒绝了操作。
+    Sqlite(rusqlite::Error),
+    /// Persisted or outbound Intent encoding is invalid. 持久或外发 Intent 编码非法。
+    Intent(IntentError),
+    /// A conditional forward transition did not match exactly one row.
+    /// 条件前向迁移未精确匹配一行。
+    TransitionRejected,
+    /// Stored state text is outside the four-state contract. 持久状态文本超出四状态契约。
+    InvalidStoredState,
+    /// Injected time exceeds SQLite's signed integer range. 注入时间超出 SQLite 有符号整数范围。
+    TimestampOutOfRange,
+}
+
+impl fmt::Display for JournalError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sqlite(error) => write!(formatter, "journal SQLite operation failed: {error}"),
+            Self::Intent(error) => write!(formatter, "journal Intent coding failed: {error}"),
+            Self::TransitionRejected => {
+                formatter.write_str("journal forward transition was rejected")
+            }
+            Self::InvalidStoredState => formatter.write_str("journal contains an invalid state"),
+            Self::TimestampOutOfRange => formatter.write_str("journal timestamp exceeds i64"),
+        }
+    }
+}
+
+impl Error for JournalError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Sqlite(error) => Some(error),
+            Self::Intent(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for JournalError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+impl From<IntentError> for JournalError {
+    fn from(error: IntentError) -> Self {
+        Self::Intent(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fouettes_proto::{Saga, Ulid};
+    use tempfile::TempDir;
+
+    fn intent(key: &str) -> Intent {
+        Intent {
+            intent_id: Ulid::from_bytes([7; 16]),
+            goal_id: String::new(),
+            fencing_token: 1,
+            idempotency_key: key.to_owned(),
+            verb: "svc.stop".to_owned(),
+            target: "/svc/web".to_owned(),
+            args: vec![0xa0],
+            deadline: 100,
+            saga: Saga {
+                step: 0,
+                compensation: vec!["svc.start".to_owned()],
+            },
+        }
+    }
+
+    fn open_journal() -> (TempDir, Journal) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let journal = Journal::open(&directory.path().join("agent.db")).expect("open journal");
+        (directory, journal)
+    }
+
+    #[test]
+    fn journal_when_opened_uses_wal_and_stores_received_intent_bytes() {
+        let (_directory, journal) = open_journal();
+        let mode: String = journal
+            .connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal mode");
+        assert_eq!(mode, "wal");
+        journal.insert_received(&intent("key"), 10).expect("insert");
+        let entry = journal.load("key").expect("load").expect("entry");
+        assert_eq!(entry.state, JournalState::Received);
+        assert_eq!(entry.intent, intent("key"));
+        assert_eq!(entry.before_image, None);
+        assert_eq!(entry.result, None);
+    }
+
+    #[test]
+    fn journal_when_key_is_duplicated_rejects_second_received_row() {
+        let (_directory, journal) = open_journal();
+        journal.insert_received(&intent("key"), 10).expect("first");
+        assert!(matches!(
+            journal.insert_received(&intent("key"), 11),
+            Err(JournalError::Sqlite(_))
+        ));
+        assert_eq!(journal.scan().expect("scan").len(), 1);
+    }
+
+    #[test]
+    fn journal_when_transition_skips_or_moves_backward_rejects_update() {
+        let (_directory, journal) = open_journal();
+        journal.insert_received(&intent("key"), 10).expect("insert");
+        assert!(matches!(
+            journal.record_executed("key", 11),
+            Err(JournalError::TransitionRejected)
+        ));
+        journal
+            .record_before_image("key", &[0xa0], 12)
+            .expect("before-image");
+        let backward = journal.connection.execute(
+            "UPDATE journal SET state = 'received' WHERE idempotency_key = 'key'",
+            [],
+        );
+        assert!(backward.is_err());
+        assert_eq!(
+            journal.load("key").expect("load").expect("entry").state,
+            JournalState::BeforeImage
+        );
+    }
+
+    #[test]
+    fn journal_when_result_is_persisted_reopens_with_identical_raw_bytes() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("agent.db");
+        let result = vec![0xa1, 0x61, 0x78, 0x01];
+        {
+            let journal = Journal::open(&path).expect("open");
+            journal.insert_received(&intent("key"), 10).expect("insert");
+            journal
+                .record_before_image("key", &[0xa0], 11)
+                .expect("before-image");
+            journal.record_executed("key", 12).expect("executed");
+            journal.record_result("key", &result, 13).expect("result");
+        }
+        let journal = Journal::open(&path).expect("reopen");
+        let entry = journal.load("key").expect("load").expect("entry");
+        assert_eq!(entry.state, JournalState::Result);
+        assert_eq!(entry.result, Some(result));
+    }
+
+    #[test]
+    fn journal_when_timestamp_exceeds_sqlite_range_rejects_insert() {
+        let (_directory, journal) = open_journal();
+        assert!(matches!(
+            journal.insert_received(&intent("key"), u64::MAX),
+            Err(JournalError::TimestampOutOfRange)
+        ));
+    }
+}

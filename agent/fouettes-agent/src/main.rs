@@ -6,6 +6,9 @@ use fouettes_pki::{load_client_config, ClientTlsPaths};
 use rustls::pki_types::ServerName;
 use tracing::{error, info};
 
+mod crash_injection;
+mod journal;
+mod state_machine;
 mod uplink;
 
 #[tokio::main]
@@ -22,6 +25,20 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let journal = match journal::Journal::open(&config.journal_path) {
+        Ok(journal) => journal,
+        Err(error) => {
+            error!(event = "agent.journal.open_failed", error = %error);
+            return ExitCode::FAILURE;
+        }
+    };
+    let state_machine = state_machine::StateMachine::new(
+        journal,
+        state_machine::EmptyMapBeforeImage,
+        state_machine::EmptyMapExecutor,
+        state_machine::UncertainExecutedRecovery,
+        state_machine::SystemClock,
+    );
     let tls_paths = ClientTlsPaths {
         ca_certificate: config.ca_certificate.clone(),
         certificate: config.certificate.clone(),
@@ -47,7 +64,7 @@ async fn main() -> ExitCode {
         }
     };
     info!(event = "agent.started", version = env!("CARGO_PKG_VERSION"));
-    match uplink::run(config, tls_config, server_name).await {
+    match uplink::run(config, tls_config, server_name, &state_machine).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             error!(event = "agent.runtime.failed", error);

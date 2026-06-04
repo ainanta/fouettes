@@ -11,6 +11,7 @@ const DEFAULT_LEASE_TTL_MS: u64 = 5_000;
 const DEFAULT_LEASE_RENEW_MS: u64 = 1_000;
 const DEFAULT_RECONNECT_INITIAL_MS: u64 = 200;
 const DEFAULT_RECONNECT_MAX_MS: u64 = 5_000;
+const DEFAULT_AGENT_JOURNAL_PATH: &str = "fouettes-agent.db";
 
 /// Summary: validated Agent socket, certificate and timing configuration.
 /// 经校验的 Agent socket、证书与定时配置。
@@ -35,6 +36,9 @@ pub struct AgentConfig {
     pub reconnect_initial: Duration,
     /// Maximum reconnect backoff ceiling. 最大重连退避上限。
     pub reconnect_max: Duration,
+    /// Agent-local SQLite journal path, independent from Hub storage.
+    /// Agent 本地 SQLite journal 路径，独立于 Hub 存储。
+    pub journal_path: PathBuf,
 }
 
 /// Summary: configuration loading failure without environment or key-material contents.
@@ -99,6 +103,11 @@ fn load_agent(read: impl Fn(&str) -> Option<String>) -> Result<AgentConfig, Conf
             "FOUETTES_AGENT_RECONNECT_MAX_MS must not be less than FOUETTES_AGENT_RECONNECT_INITIAL_MS",
         ));
     }
+    let journal_path = PathBuf::from(optional(
+        &read,
+        "FOUETTES_AGENT_JOURNAL_PATH",
+        DEFAULT_AGENT_JOURNAL_PATH,
+    )?);
     Ok(AgentConfig {
         hub_addr,
         ca_certificate: required(&read, "FOUETTES_AGENT_TLS_CA_CERT")?,
@@ -108,6 +117,7 @@ fn load_agent(read: impl Fn(&str) -> Option<String>) -> Result<AgentConfig, Conf
         lease_renew_interval,
         reconnect_initial,
         reconnect_max,
+        journal_path,
     })
 }
 
@@ -211,6 +221,21 @@ mod tests {
         assert_eq!(config.lease_ttl, Duration::from_millis(5_000));
         assert!(config.lease_renew_interval < config.lease_ttl);
         assert!(config.reconnect_initial <= config.reconnect_max);
+        assert_eq!(
+            config.journal_path,
+            PathBuf::from(DEFAULT_AGENT_JOURNAL_PATH)
+        );
+    }
+
+    #[test]
+    fn agent_config_when_journal_path_is_empty_rejects() {
+        let mut values = values();
+        values.insert("FOUETTES_AGENT_JOURNAL_PATH", " ");
+        let error = load(&values).expect_err("empty journal path");
+        assert_eq!(
+            error.to_string(),
+            "FOUETTES_AGENT_JOURNAL_PATH must not be empty"
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use fouettes_proto::{Intent, IntentResponse};
+pub mod journal;
 
 // NOTE: layering: agent-core depends on proto; the reverse direction is forbidden. 分层：agent-core 依赖 proto，禁止反向依赖。
 pub use fouettes_proto as proto;
@@ -92,26 +92,9 @@ impl fmt::Display for BackoffError {
 
 impl std::error::Error for BackoffError {}
 
-/// Summary: P16 echo stub returning ACK followed by a deterministic empty-map result.
-/// P16 回显桩：先返回 ACK，再返回确定性的空 map 结果。
-/// Invariants: no journal, execution, fencing or external side effect is implied;
-/// P17 replaces this stub with durable received-state handling. 不隐含 journal、执行、fencing 或外部副作用；P17 以持久 received 状态处理替换本桩。
-pub fn echo_responses(intent: &Intent) -> [IntentResponse; 2] {
-    [
-        IntentResponse::Ack {
-            intent_id: intent.intent_id,
-        },
-        IntentResponse::Result {
-            intent_id: intent.intent_id,
-            result: vec![0xa0],
-        },
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fouettes_proto::{Saga, Ulid};
 
     #[test]
     fn banner_contains_binary_name_and_version() {
@@ -142,31 +125,5 @@ mod tests {
             );
         }
         assert_eq!(backoff.next_delay_ms(0.0), Ok(50));
-    }
-
-    #[test]
-    fn echo_responses_when_intent_is_valid_returns_ack_then_empty_map_result() {
-        let intent = Intent {
-            intent_id: Ulid::from_bytes([7; 16]),
-            goal_id: String::new(),
-            fencing_token: 1,
-            idempotency_key: "key".to_owned(),
-            verb: "svc.stop".to_owned(),
-            target: "/svc/web".to_owned(),
-            args: vec![0xa0],
-            deadline: 100,
-            saga: Saga {
-                step: 0,
-                compensation: vec!["svc.start".to_owned()],
-            },
-        };
-        let responses = echo_responses(&intent);
-        assert!(matches!(responses[0], IntentResponse::Ack { .. }));
-        assert!(matches!(
-            &responses[1],
-            IntentResponse::Result { result, .. } if result == &[0xa0]
-        ));
-        assert_eq!(responses[0].encode().expect("encode ACK")[0], 0xa2);
-        assert_eq!(responses[1].encode().expect("encode result")[0], 0xa3);
     }
 }

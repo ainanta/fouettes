@@ -89,7 +89,7 @@ class AgentIntentTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         subprocess.run(
-            ["cargo", "build", "-p", "fouettes-agent"],
+            ["cargo", "build", "-p", "fouettes-agent", "--features", "crash-injection"],
             cwd=ROOT,
             check=True,
             capture_output=True,
@@ -100,6 +100,7 @@ class AgentIntentTest(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory(prefix="fouettes-agent-e2e-")
         self.database_path = Path(self.temp_dir.name) / "hub.db"
+        self.agent_database_path = Path(self.temp_dir.name) / "agent.db"
         self.hub_log_path = Path(self.temp_dir.name) / "hub.log"
         self.agent_log_path = Path(self.temp_dir.name) / "agent.log"
         with socket.socket() as ninep_probe, socket.socket() as intent_probe:
@@ -117,6 +118,7 @@ class AgentIntentTest(unittest.TestCase):
                 "FOUETTES_HUB_TLS_SERVER_CERT": str(FIXTURES / "localhost-cert.pem"),
                 "FOUETTES_HUB_TLS_SERVER_KEY": str(FIXTURES / "localhost-key.pem"),
                 "FOUETTES_HUB_TLS_REVOCATIONS": str(FIXTURES / "revoked.txt"),
+                "FOUETTES_AGENT_JOURNAL_PATH": str(self.agent_database_path),
             }
         )
         self.hub = None
@@ -155,7 +157,7 @@ class AgentIntentTest(unittest.TestCase):
                 check_processes=False,
             )
 
-    def start_agent(self, ttl_ms=1000, renew_ms=100):
+    def start_agent(self, ttl_ms=1000, renew_ms=100, crash_after=None):
         environment = self.environment.copy()
         environment.update(
             {
@@ -169,6 +171,8 @@ class AgentIntentTest(unittest.TestCase):
                 "FOUETTES_AGENT_RECONNECT_MAX_MS": "200",
             }
         )
+        if crash_after is not None:
+            environment["FOUETTES_AGENT_TEST_CRASH_AFTER"] = crash_after
         log = open(self.agent_log_path, "ab")
         self.agent = subprocess.Popen(
             [str(self.agent_binary)],
@@ -230,6 +234,13 @@ class AgentIntentTest(unittest.TestCase):
 
     def agent_log(self):
         return self.agent_log_path.read_text(errors="replace")
+
+    def hub_log(self):
+        return self.hub_log_path.read_text(errors="replace")
+
+    def agent_query(self, sql, parameters=()):
+        with sqlite3.connect(self.agent_database_path, timeout=5) as connection:
+            return connection.execute(sql, parameters).fetchall()
 
     def query(self, sql, parameters=()):
         with sqlite3.connect(self.database_path, timeout=5) as connection:
@@ -328,6 +339,61 @@ class AgentIntentTest(unittest.TestCase):
                 if "agent.response.sent" in line
             )
         )
+
+    def assert_crash_recovery(self, state, expected_response, final_state):
+        self.start_agent(crash_after=state)
+        self.seed_verb()
+        self.trigger_twrite()
+        self.wait_for(
+            lambda: self.agent.poll() is not None,
+            f"Agent SIGKILL after {state}",
+            check_processes=False,
+        )
+        self.assertEqual(self.agent.wait(timeout=1), -signal.SIGKILL)
+        self.agent = None
+        rows = self.agent_query("SELECT state, before_image, result FROM journal")
+        self.assertEqual(len(rows), 1)
+        interrupted = rows[0]
+        self.assertEqual(interrupted[0], state)
+        if state != "received":
+            self.assertEqual(interrupted[1], b"\xa0")
+        if state == "result":
+            self.assertIsNotNone(interrupted[2])
+
+        self.start_agent()
+        self.wait_for(
+            lambda: f"Agent response received: {expected_response}" in self.hub_log(),
+            f"Hub received recovered {expected_response} after {state}",
+        )
+        final = self.agent_query("SELECT state, before_image, result FROM journal")[0]
+        self.assertEqual(final[0], final_state)
+        self.assertEqual(final[1], b"\xa0")
+        self.assertEqual(self.agent_log().count("agent.executor.completed"), 1)
+        self.assertIn("agent.journal.recovered", self.agent_log())
+        if expected_response == "result":
+            self.assertIsNotNone(final[2])
+            if state == "result":
+                self.assertEqual(final[2], interrupted[2])
+        else:
+            self.assertIsNone(final[2])
+
+    def test_journal_crash_after_received_when_restarted_resumes_and_returns_result(
+        self,
+    ):
+        self.assert_crash_recovery("received", "result", "result")
+
+    def test_journal_crash_after_before_image_when_restarted_resumes_and_returns_result(
+        self,
+    ):
+        self.assert_crash_recovery("before-image", "result", "result")
+
+    def test_journal_crash_after_executed_when_restarted_reports_uncertain_without_replay(
+        self,
+    ):
+        self.assert_crash_recovery("executed", "uncertain", "executed")
+
+    def test_journal_crash_after_result_when_restarted_reports_cached_result(self):
+        self.assert_crash_recovery("result", "result", "result")
 
     def test_agent_when_hub_restarts_reconnects_without_changing_live_epoch(self):
         self.start_agent(ttl_ms=5000, renew_ms=200)

@@ -50,6 +50,7 @@
 
 - Intent 监听与 9P 监听分离，仅绑定 loopback；端口由 `FOUETTES_HUB_INTENT_PORT` 配置，默认 `5641`。Agent 通过 `FOUETTES_AGENT_HUB_ADDR` 连接，默认 `localhost:5641`，主机名同时用于 TLS 服务端身份验证。
 - Agent 必须提供 `FOUETTES_AGENT_TLS_CA_CERT`、`FOUETTES_AGENT_TLS_CERT`、`FOUETTES_AGENT_TLS_KEY`，不存在跳过证书校验的开关。续租间隔与 TTL 分别由 `FOUETTES_AGENT_LEASE_RENEW_MS`、`FOUETTES_AGENT_LEASE_TTL_MS` 配置，默认 1000/5000 毫秒且续租间隔必须小于 TTL；重连初始/最大退避由 `FOUETTES_AGENT_RECONNECT_INITIAL_MS`、`FOUETTES_AGENT_RECONNECT_MAX_MS` 配置，默认 200/5000 毫秒。
+- Agent 本地 journal 路径由 `FOUETTES_AGENT_JOURNAL_PATH` 配置，默认 `fouettes-agent.db`，必须使用独立于 Hub 数据库的 SQLite 文件；空路径拒绝启动。
 - 传输帧为四字节大端长度前缀加封闭确定性 CBOR envelope，body 上限 1 MiB。控制消息仅承载租约请求/授予；Intent 与 ACK/result/uncertain 以嵌套原始 CBOR 字节承载，字段与拒绝规则见 `proto/intent.cddl`，未知类型、错误方向、缺字段及变体外字段一律拒绝。
 - Hub 从已验证证书取得节点名与 node_class，以 DER 证书的小写 SHA-256 指纹核验持久身份；同名异证书或 node_class 变化拒绝续租。连接建立与周期消息均通过 P15 事务续租。断连只停止续租，不立即删除租约或提升 epoch；后台仅按 `expires_at <= now` 过期租约并单调 fencing，重连不引入其他死亡信号。
 
@@ -206,9 +207,10 @@ rollback: { scope: failed-stage, approval: human-if-data-written }  # 默认人�
 received → before-image → executed → result
 ```
 
-- `received` 落盘成功才 ACK hub。
+- `received` 落盘成功才 ACK hub。Agent journal 使用 WAL 与 `synchronous=FULL`；插入提交失败时不返回 ACK，也不执行 Intent。
 - `before-image`：config 类读取当前状态；碰数据类先调快照钩子（见 §6）。
-- 崩溃恢复 = 扫描 journal 寻找断头行。
+- 崩溃恢复 = 扫描 journal 寻找断头行。`received` 补 ACK 后继续，`before-image` 从执行前阶段继续；`executed` 交幂等/uncertain 判定接口，未接入动词幂等元数据前保守上报 `uncertain`，不直接重放；`result` 直接重报持久化的原始 CBOR 字节，不再次调用 executor。
+- 恢复扫描写 Agent 本地结构化日志；待 Hub 租约建立后，通过现有 Intent 响应通道上报 ACK/result/uncertain，不增加第四类消息。
 - **有效恰好一次**：idempotency_key 唯一约束；result 行已存在 → 直接返回缓存结果，executor 不再被调用。
 - **非幂等动词在执行（executed）前崩溃** → 标记为 `uncertain`，该节点 saga 停止自动补偿，升级人工处理（在 `/goal/<id>/status` 中以醒目字段显示，标记为审计最高级别；不依赖额外通知通道，人员通过 goal 视图即可看到该状态）。在结果不确定时停止自动处理，不执行任何额外操作。
 
