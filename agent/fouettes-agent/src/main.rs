@@ -36,7 +36,6 @@ async fn main() -> ExitCode {
         journal,
         state_machine::EmptyMapBeforeImage,
         state_machine::EmptyMapExecutor,
-        state_machine::UncertainExecutedRecovery,
         state_machine::SystemClock,
     );
     let tls_paths = ClientTlsPaths {

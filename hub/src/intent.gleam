@@ -34,6 +34,9 @@ pub type Intent {
     fencing_token: Int,
     /// Globally unique execution key. 全局唯一执行键。
     idempotency_key: String,
+    /// Whether replay after an executed interruption is safe; legacy absence means false.
+    /// 执行中断后是否可安全重放；旧数据缺少该字段时按 false 处理。
+    idempotent: Bool,
     /// Registered verb name. 已注册动词名称。
     verb: String,
     /// Canonical target text. 规范目标文本。
@@ -91,6 +94,7 @@ pub fn encode(message: Intent) -> Result(BitArray, IntentError) {
         #(cbor.Text("goal_id"), cbor.Text(message.goal_id)),
         #(cbor.Text("fencing_token"), cbor.Uint(message.fencing_token)),
         #(cbor.Text("idempotency_key"), cbor.Text(message.idempotency_key)),
+        #(cbor.Text("idempotent"), cbor.Bool(message.idempotent)),
         #(cbor.Text("verb"), cbor.Text(message.verb)),
         #(cbor.Text("target"), cbor.Text(message.target)),
         #(cbor.Text("args"), cbor.Bytes(message.args)),
@@ -136,6 +140,7 @@ type IntentFields {
     goal_id: Option(String),
     fencing_token: Option(Int),
     idempotency_key: Option(String),
+    idempotent: Option(Bool),
     verb: Option(String),
     target: Option(String),
     args: Option(BitArray),
@@ -155,7 +160,7 @@ pub fn decode(bytes: BitArray) -> Result(Intent, IntentError) {
     cbor.Map(entries) -> {
       use fields <- result.try(list.try_fold(
         entries,
-        IntentFields(None, None, None, None, None, None, None, None, None),
+        IntentFields(None, None, None, None, None, None, None, None, None, None),
         intent_field,
       ))
       use intent_id <- result.try(required(fields.intent_id, "intent_id"))
@@ -178,6 +183,7 @@ pub fn decode(bytes: BitArray) -> Result(Intent, IntentError) {
         goal_id:,
         fencing_token:,
         idempotency_key:,
+        idempotent: option.unwrap(fields.idempotent, False),
         verb:,
         target:,
         args:,
@@ -260,6 +266,10 @@ fn intent_field(
       use parsed <- result.try(parse_text(value, "idempotency_key"))
       Ok(IntentFields(..fields, idempotency_key: Some(parsed)))
     }
+    #(cbor.Text("idempotent"), value) -> {
+      use parsed <- result.try(parse_bool(value, "idempotent"))
+      Ok(IntentFields(..fields, idempotent: Some(parsed)))
+    }
     #(cbor.Text("verb"), value) -> {
       use parsed <- result.try(parse_text(value, "verb"))
       Ok(IntentFields(..fields, verb: Some(parsed)))
@@ -339,6 +349,13 @@ fn parse_text(value: cbor.Value, name: String) -> Result(String, IntentError) {
 fn parse_uint(value: cbor.Value, name: String) -> Result(Int, IntentError) {
   case value {
     cbor.Uint(number) -> Ok(number)
+    _ -> Error(InvalidField(name:))
+  }
+}
+
+fn parse_bool(value: cbor.Value, name: String) -> Result(Bool, IntentError) {
+  case value {
+    cbor.Bool(boolean) -> Ok(boolean)
     _ -> Error(InvalidField(name:))
   }
 }

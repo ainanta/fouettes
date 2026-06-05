@@ -6,6 +6,7 @@ import intent
 import security/tls
 import store/connection as store_connection
 import store/node_identity
+import store/response as response_store
 import uplink
 import verb/agent_channel
 
@@ -199,8 +200,23 @@ fn handle_response(
         intent.ResponseResult(_, _) -> "result"
         intent.ResponseUncertain(_, _) -> "uncertain"
       }
-      log_response(status)
-      connection_loop(state)
+      case
+        response_store.record(
+          store: state.store,
+          response:,
+          node_name: state.node_name,
+          actor: state.fingerprint,
+          received_at: unix_time_ms(),
+          occurred_at: rfc3339_now(),
+        )
+      {
+        Error(_) ->
+          close_with_transport(state, "Agent response persistence was rejected")
+        Ok(Nil) -> {
+          log_response(status)
+          connection_loop(state)
+        }
+      }
     }
   }
 }
@@ -295,6 +311,9 @@ fn close_socket(socket: Socket) -> Nil
 
 @external(erlang, "intent_server_ffi", "unix_time_ms")
 fn unix_time_ms() -> Int
+
+@external(erlang, "intent_server_ffi", "rfc3339_now")
+fn rfc3339_now() -> String
 
 @external(erlang, "intent_server_ffi", "sleep")
 fn sleep(milliseconds: Int) -> Nil

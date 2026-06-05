@@ -6,11 +6,13 @@ use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fouettes_agent_core::journal::{JournalState, RecoveryAction};
-use fouettes_proto::{Intent, IntentResponse, Ulid};
+use fouettes_proto::{Intent, IntentError, IntentResponse, Ulid};
 use tracing::info;
 
 use crate::crash_injection;
 use crate::journal::{Journal, JournalEntry, JournalError};
+
+const UNCERTAIN_REASON: &str = "non-idempotent execution outcome is unknown after interruption";
 
 /// Summary: captures deterministic before-image bytes before execution.
 /// 在执行前捕获确定性的 before-image 字节。
@@ -22,20 +24,12 @@ pub trait BeforeImageCapture {
     fn capture(&self, intent: &Intent) -> Result<Vec<u8>, String>;
 }
 
-/// Summary: executes an Intent only after its before-image is durable.
-/// 仅在 before-image 持久化后执行 Intent。
+/// Summary: executes an Intent only after its executed state is durable.
+/// 仅在 executed 状态持久化后执行 Intent。
 pub trait IntentExecutor {
     /// Summary: returns original result CBOR bytes for one execution attempt.
     /// 返回一次执行尝试的原始结果 CBOR 字节。
     fn execute(&self, intent: &Intent, before_image: &[u8]) -> Result<Vec<u8>, String>;
-}
-
-/// Summary: resolves an interrupted executed row without implicit replay.
-/// 判定中断的 executed 行，不隐式重放。
-pub trait ExecutedRecovery {
-    /// Summary: returns only an existing-protocol response for the unknown outcome.
-    /// 对未知执行结果仅返回现有协议响应。
-    fn recover(&self, intent: &Intent) -> IntentResponse;
 }
 
 /// Summary: injects Unix milliseconds into journal transitions.
@@ -60,8 +54,8 @@ impl Clock for SystemClock {
     }
 }
 
-/// Summary: P17 deterministic before-image stub containing an empty CBOR map.
-/// P17 确定性 before-image 桩，内容为空 CBOR map。
+/// Summary: deterministic before-image stub containing an empty CBOR map.
+/// 确定性 before-image 桩，内容为空 CBOR map。
 pub struct EmptyMapBeforeImage;
 
 impl BeforeImageCapture for EmptyMapBeforeImage {
@@ -70,8 +64,8 @@ impl BeforeImageCapture for EmptyMapBeforeImage {
     }
 }
 
-/// Summary: P17 executor stub returning an empty CBOR map without external effects.
-/// P17 executor 桩，返回空 CBOR map，不产生外部副作用。
+/// Summary: executor stub returning an empty CBOR map without external effects.
+/// executor 桩，返回空 CBOR map，不产生外部副作用。
 pub struct EmptyMapExecutor;
 
 impl IntentExecutor for EmptyMapExecutor {
@@ -80,17 +74,25 @@ impl IntentExecutor for EmptyMapExecutor {
     }
 }
 
-/// Summary: conservative P17 stub that never replays an executed interruption.
-/// 保守的 P17 桩，绝不重放 executed 中断。
-pub struct UncertainExecutedRecovery;
+/// Summary: tells the transport whether receipt processing should continue the original work.
+/// 告知传输层接收处理后是否应继续原工作。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReceiveDisposition {
+    /// Continue a new or interrupted row through the durable state machine.
+    /// 将新行或中断行继续推进持久状态机。
+    Advance,
+    /// The receipt already contains a terminal cached response.
+    /// 接收结果已包含缓存的终态响应。
+    Complete,
+}
 
-impl ExecutedRecovery for UncertainExecutedRecovery {
-    fn recover(&self, intent: &Intent) -> IntentResponse {
-        IntentResponse::Uncertain {
-            intent_id: intent.intent_id,
-            reason: "executed outcome awaits idempotency resolution".to_owned(),
-        }
-    }
+/// Summary: one protocol response plus its duplicate-aware transport action.
+/// 一个协议响应及其可区分重复意图的传输动作。
+pub struct Receipt {
+    /// ACK, cached result, or persisted uncertainty. ACK、缓存结果或持久化 uncertain。
+    pub response: IntentResponse,
+    /// Whether the caller should advance or finish. 调用方应推进或结束。
+    pub disposition: ReceiveDisposition,
 }
 
 /// Summary: responses generated while recovering one journal row.
@@ -109,96 +111,119 @@ pub struct RecoveredWork {
 /// 协调严格前向迁移、执行与崩溃恢复。
 /// Concurrency: the caller serializes work and owns all injected implementations.
 /// 并发：调用方串行处理工作并持有所有注入实现。
-pub struct StateMachine<B, E, R, C> {
+pub struct StateMachine<B, E, C> {
     journal: Journal,
     before_images: B,
     executor: E,
-    executed_recovery: R,
     clock: C,
 }
 
-/// Summary: concrete production state machine with the P17 execution stubs.
-/// 使用 P17 执行桩的具体生产状态机。
-pub type AgentStateMachine =
-    StateMachine<EmptyMapBeforeImage, EmptyMapExecutor, UncertainExecutedRecovery, SystemClock>;
+/// Summary: concrete production state machine with the current execution stubs.
+/// 使用当前执行桩的具体生产状态机。
+pub type AgentStateMachine = StateMachine<EmptyMapBeforeImage, EmptyMapExecutor, SystemClock>;
 
-impl<B, E, R, C> StateMachine<B, E, R, C>
+impl<B, E, C> StateMachine<B, E, C>
 where
     B: BeforeImageCapture,
     E: IntentExecutor,
-    R: ExecutedRecovery,
     C: Clock,
 {
     /// Summary: constructs a state machine over an initialized Agent-local journal.
     /// 在已初始化的 Agent 本地 journal 上构造状态机。
-    pub fn new(
-        journal: Journal,
-        before_images: B,
-        executor: E,
-        executed_recovery: R,
-        clock: C,
-    ) -> Self {
+    pub fn new(journal: Journal, before_images: B, executor: E, clock: C) -> Self {
         Self {
             journal,
             before_images,
             executor,
-            executed_recovery,
             clock,
         }
     }
 
-    /// Summary: durably records `received` and only then returns an ACK.
-    /// 持久记录 `received`，成功后才返回 ACK。
-    /// Errors: any persistence or clock failure returns no response.
-    /// 任何持久化或时钟失败均不返回响应。
-    pub fn receive(&self, intent: &Intent) -> Result<IntentResponse, StateMachineError> {
+    /// Summary: durably records new work or deduplicates an identical existing Intent.
+    /// 持久记录新工作，或对完全相同的既有 Intent 去重。
+    /// Invariants: duplicate keys compare canonical semantic bytes; legacy absence of an optional
+    /// field and its explicit default are equivalent, while different work is rejected.
+    /// 重复键比较规范化语义字节；旧记录缺少可选字段与显式默认值等价，不同工作仍拒绝。
+    pub fn receive(&self, intent: &Intent) -> Result<Receipt, StateMachineError> {
+        let encoded = intent.encode()?;
+        if let Some(entry) = self.journal.load(&intent.idempotency_key)? {
+            if entry.intent.encode()? != encoded {
+                return Err(StateMachineError::DuplicateKeyConflict);
+            }
+            let intent_id = entry.intent.intent_id;
+            let (response, disposition) = match entry.state {
+                JournalState::Received | JournalState::BeforeImage => (
+                    IntentResponse::Ack { intent_id },
+                    ReceiveDisposition::Advance,
+                ),
+                // NOTE: the serialized uplink cannot observe a live executor call here; durable executed means the prior attempt stopped and needs recovery, not an indefinite wait. 串行 uplink 在此不可能仍有执行中的 executor 调用；持久 executed 表示上次尝试已中断，必须进入恢复而不是无限等待。
+                JournalState::Executed => (
+                    IntentResponse::Ack { intent_id },
+                    ReceiveDisposition::Advance,
+                ),
+                JournalState::Result => (cached_result(&entry)?, ReceiveDisposition::Complete),
+                JournalState::Uncertain => {
+                    (cached_uncertain(&entry)?, ReceiveDisposition::Complete)
+                }
+            };
+            return Ok(Receipt {
+                response,
+                disposition,
+            });
+        }
         self.journal.insert_received(
             intent,
             self.clock.now_ms().map_err(StateMachineError::Clock)?,
         )?;
         crash_injection::after_commit(JournalState::Received, intent.intent_id);
-        Ok(IntentResponse::Ack {
-            intent_id: intent.intent_id,
+        Ok(Receipt {
+            response: IntentResponse::Ack {
+                intent_id: intent.intent_id,
+            },
+            disposition: ReceiveDisposition::Advance,
         })
     }
 
-    /// Summary: advances one acknowledged row through result persistence.
-    /// 将一条已确认行推进至 result 持久化。
-    /// Returns: original result bytes, ready to send over the existing response channel.
-    /// 返回原始结果字节，可通过现有响应通道发送。
+    /// Summary: advances one acknowledged row or returns its terminal cached response.
+    /// 推进一条已确认行，或返回其缓存的终态响应。
+    /// Returns: original result bytes or persistent uncertainty over the existing response channel.
+    /// 通过现有响应通道返回原始结果字节或持久化 uncertain。
     pub fn advance(&self, idempotency_key: &str) -> Result<IntentResponse, StateMachineError> {
         let entry = self
             .journal
             .load(idempotency_key)?
             .ok_or(StateMachineError::MissingEntry)?;
-        self.advance_entry(entry)
+        match entry.state {
+            JournalState::Received | JournalState::BeforeImage => self.resume_entry(entry),
+            JournalState::Executed => self.resolve_executed(entry),
+            JournalState::Result => cached_result(&entry),
+            JournalState::Uncertain => cached_uncertain(&entry),
+        }
     }
 
-    /// Summary: scans all rows and applies the state-specific recovery decision.
-    /// 扫描所有行并应用按状态区分的恢复决策。
-    /// Invariants: executed rows are never directly replayed; result rows never invoke the executor.
-    /// executed 行绝不直接重放；result 行绝不调用 executor。
+    /// Summary: scans all rows and applies state- and idempotency-specific recovery.
+    /// 扫描所有行并应用按状态与幂等性区分的恢复决策。
+    /// Invariants: cached terminal rows never invoke the executor; uncertainty is never auto-cleared.
+    /// 缓存终态行绝不调用 executor；uncertain 绝不自动清除。
     pub fn recover(&self) -> Result<Vec<RecoveredWork>, StateMachineError> {
         let mut recovered = Vec::new();
         for entry in self.journal.scan()? {
             let state = entry.state;
             let intent_id = entry.intent.intent_id;
-            let responses = match state.recovery_action() {
+            let responses = match state.recovery_action(entry.intent.idempotent) {
                 RecoveryAction::Resume => {
                     let mut responses = Vec::with_capacity(2);
                     if state == JournalState::Received {
                         responses.push(IntentResponse::Ack { intent_id });
                     }
-                    responses.push(self.advance_entry(entry)?);
+                    responses.push(self.resume_entry(entry)?);
                     responses
                 }
-                RecoveryAction::ResolveExecuted => {
-                    vec![self.executed_recovery.recover(&entry.intent)]
+                RecoveryAction::ReplayExecuted | RecoveryAction::MarkUncertain => {
+                    vec![self.resolve_executed(entry)?]
                 }
-                RecoveryAction::ReportCachedResult => vec![IntentResponse::Result {
-                    intent_id,
-                    result: entry.result.ok_or(StateMachineError::InvalidEntry)?,
-                }],
+                RecoveryAction::ReportCachedResult => vec![cached_result(&entry)?],
+                RecoveryAction::ReportUncertain => vec![cached_uncertain(&entry)?],
             };
             recovered.push(RecoveredWork {
                 intent_id,
@@ -209,7 +234,15 @@ where
         Ok(recovered)
     }
 
-    fn advance_entry(&self, mut entry: JournalEntry) -> Result<IntentResponse, StateMachineError> {
+    fn resolve_executed(&self, entry: JournalEntry) -> Result<IntentResponse, StateMachineError> {
+        if entry.intent.idempotent {
+            self.execute_and_record_result(entry)
+        } else {
+            self.mark_uncertain(entry)
+        }
+    }
+
+    fn resume_entry(&self, mut entry: JournalEntry) -> Result<IntentResponse, StateMachineError> {
         let intent_id = entry.intent.intent_id;
         if entry.state == JournalState::Received {
             let before_image = self
@@ -228,6 +261,22 @@ where
         if entry.state != JournalState::BeforeImage {
             return Err(StateMachineError::InvalidEntry);
         }
+        self.journal.record_executed(
+            &entry.intent.idempotency_key,
+            self.clock.now_ms().map_err(StateMachineError::Clock)?,
+        )?;
+        entry.state = JournalState::Executed;
+        self.execute_and_record_result(entry)
+    }
+
+    fn execute_and_record_result(
+        &self,
+        entry: JournalEntry,
+    ) -> Result<IntentResponse, StateMachineError> {
+        if entry.state != JournalState::Executed {
+            return Err(StateMachineError::InvalidEntry);
+        }
+        let intent_id = entry.intent.intent_id;
         let before_image = entry
             .before_image
             .as_deref()
@@ -237,10 +286,6 @@ where
             .execute(&entry.intent, before_image)
             .map_err(StateMachineError::Execution)?;
         info!(event = "agent.executor.completed", %intent_id);
-        self.journal.record_executed(
-            &entry.intent.idempotency_key,
-            self.clock.now_ms().map_err(StateMachineError::Clock)?,
-        )?;
         crash_injection::after_commit(JournalState::Executed, intent_id);
         self.journal.record_result(
             &entry.intent.idempotency_key,
@@ -250,6 +295,48 @@ where
         crash_injection::after_commit(JournalState::Result, intent_id);
         Ok(IntentResponse::Result { intent_id, result })
     }
+
+    fn mark_uncertain(&self, entry: JournalEntry) -> Result<IntentResponse, StateMachineError> {
+        if entry.state != JournalState::Executed {
+            return Err(StateMachineError::InvalidEntry);
+        }
+        self.journal.record_uncertain(
+            &entry.intent.idempotency_key,
+            UNCERTAIN_REASON,
+            self.clock.now_ms().map_err(StateMachineError::Clock)?,
+        )?;
+        crash_injection::after_commit(JournalState::Uncertain, entry.intent.intent_id);
+        Ok(IntentResponse::Uncertain {
+            intent_id: entry.intent.intent_id,
+            reason: UNCERTAIN_REASON.to_owned(),
+        })
+    }
+}
+
+fn cached_result(entry: &JournalEntry) -> Result<IntentResponse, StateMachineError> {
+    if entry.state != JournalState::Result {
+        return Err(StateMachineError::InvalidEntry);
+    }
+    Ok(IntentResponse::Result {
+        intent_id: entry.intent.intent_id,
+        result: entry
+            .result
+            .clone()
+            .ok_or(StateMachineError::InvalidEntry)?,
+    })
+}
+
+fn cached_uncertain(entry: &JournalEntry) -> Result<IntentResponse, StateMachineError> {
+    if entry.state != JournalState::Uncertain {
+        return Err(StateMachineError::InvalidEntry);
+    }
+    Ok(IntentResponse::Uncertain {
+        intent_id: entry.intent.intent_id,
+        reason: entry
+            .uncertain_reason
+            .clone()
+            .ok_or(StateMachineError::InvalidEntry)?,
+    })
 }
 
 /// Summary: state-machine failure without Intent, before-image or result payload disclosure.
@@ -258,13 +345,19 @@ where
 pub enum StateMachineError {
     /// Durable storage failed. 持久存储失败。
     Journal(JournalError),
+    /// Outbound Intent encoding failed. 外发 Intent 编码失败。
+    Intent(IntentError),
     /// The acknowledged key no longer has a row. 已确认键不再具有对应行。
     MissingEntry,
+    /// A duplicate key identifies different original Intent bytes.
+    /// 重复键对应不同的原始 Intent 字节。
+    DuplicateKeyConflict,
     /// A row does not satisfy its state invariant. 行不满足状态不变量。
     InvalidEntry,
     /// Before-image capture failed before execution. 执行前 before-image 捕获失败。
     BeforeImage(String),
-    /// Executor failed before an executed transition. executed 迁移前 executor 失败。
+    /// Executor failed after the executed transition; recovery policy owns the next action.
+    /// executor 在 executed 迁移后失败；下一动作由恢复策略决定。
     Execution(String),
     /// Injected clock failed. 注入时钟失败。
     Clock(String),
@@ -274,7 +367,11 @@ impl fmt::Display for StateMachineError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Journal(error) => write!(formatter, "{error}"),
+            Self::Intent(error) => write!(formatter, "Intent encoding failed: {error}"),
             Self::MissingEntry => formatter.write_str("acknowledged journal entry is missing"),
+            Self::DuplicateKeyConflict => {
+                formatter.write_str("idempotency key already belongs to a different Intent")
+            }
             Self::InvalidEntry => formatter.write_str("journal entry violates its state invariant"),
             Self::BeforeImage(error) => write!(formatter, "before-image capture failed: {error}"),
             Self::Execution(error) => write!(formatter, "Intent execution failed: {error}"),
@@ -287,6 +384,7 @@ impl Error for StateMachineError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Journal(error) => Some(error),
+            Self::Intent(error) => Some(error),
             _ => None,
         }
     }
@@ -298,11 +396,18 @@ impl From<JournalError> for StateMachineError {
     }
 }
 
+impl From<IntentError> for StateMachineError {
+    fn from(error: IntentError) -> Self {
+        Self::Intent(error)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
 
-    use fouettes_proto::Saga;
+    use fouettes_proto::{decode, encode, Saga, Value};
+    use rusqlite::params;
     use tempfile::TempDir;
 
     use super::*;
@@ -318,12 +423,16 @@ mod tests {
     struct CountingExecutor {
         calls: Cell<usize>,
         result: Vec<u8>,
+        should_fail: bool,
     }
 
     impl IntentExecutor for CountingExecutor {
         fn execute(&self, _intent: &Intent, before_image: &[u8]) -> Result<Vec<u8>, String> {
             assert_eq!(before_image, &[0xa0]);
             self.calls.set(self.calls.get() + 1);
+            if self.should_fail {
+                return Err("injected executor failure".to_owned());
+            }
             Ok(self.result.clone())
         }
     }
@@ -334,6 +443,7 @@ mod tests {
             goal_id: String::new(),
             fencing_token: 1,
             idempotency_key: "key".to_owned(),
+            idempotent: false,
             verb: "svc.stop".to_owned(),
             target: "/svc/web".to_owned(),
             args: vec![0xa0],
@@ -345,9 +455,28 @@ mod tests {
         }
     }
 
+    fn idempotent_intent() -> Intent {
+        Intent {
+            idempotent: true,
+            ..intent()
+        }
+    }
+
+    fn legacy_intent_bytes(intent: &Intent) -> Vec<u8> {
+        let encoded = intent.encode().expect("encode Intent");
+        let Value::Map(entries) = decode(&encoded).expect("decode Intent") else {
+            panic!("Intent must be a map");
+        };
+        let entries = entries
+            .into_iter()
+            .filter(|(key, _)| key != &Value::Text("idempotent".to_owned()))
+            .collect();
+        encode(&Value::Map(entries))
+    }
+
     fn machine() -> (
         TempDir,
-        StateMachine<EmptyMapBeforeImage, CountingExecutor, UncertainExecutedRecovery, FixedClock>,
+        StateMachine<EmptyMapBeforeImage, CountingExecutor, FixedClock>,
     ) {
         let directory = tempfile::tempdir().expect("temporary directory");
         let journal = Journal::open(&directory.path().join("agent.db")).expect("journal");
@@ -357,11 +486,20 @@ mod tests {
             CountingExecutor {
                 calls: Cell::new(0),
                 result: vec![0xa1, 0x61, 0x78, 0x01],
+                should_fail: false,
             },
-            UncertainExecutedRecovery,
             FixedClock,
         );
         (directory, machine)
+    }
+
+    fn receive(
+        machine: &StateMachine<EmptyMapBeforeImage, CountingExecutor, FixedClock>,
+        intent: &Intent,
+    ) {
+        let receipt = machine.receive(intent).expect("ACK");
+        assert_eq!(receipt.disposition, ReceiveDisposition::Advance);
+        assert!(matches!(receipt.response, IntentResponse::Ack { .. }));
     }
 
     #[test]
@@ -383,10 +521,7 @@ mod tests {
     #[test]
     fn receive_and_advance_when_commits_succeed_return_ack_then_original_result() {
         let (_directory, machine) = machine();
-        assert!(matches!(
-            machine.receive(&intent()).expect("ACK"),
-            IntentResponse::Ack { .. }
-        ));
+        receive(&machine, &intent());
         let response = machine.advance("key").expect("result");
         assert!(matches!(
             response,
@@ -405,9 +540,26 @@ mod tests {
     }
 
     #[test]
+    fn advance_when_executor_fails_leaves_executed_for_recovery_policy() {
+        let (_directory, mut machine) = machine();
+        machine.executor.should_fail = true;
+        receive(&machine, &intent());
+        assert!(machine.advance("key").is_err());
+        assert_eq!(
+            machine
+                .journal
+                .load("key")
+                .expect("load")
+                .expect("entry")
+                .state,
+            JournalState::Executed
+        );
+    }
+
+    #[test]
     fn recover_when_result_was_interrupted_reports_cached_bytes_without_reexecution() {
         let (_directory, machine) = machine();
-        machine.receive(&intent()).expect("ACK");
+        receive(&machine, &intent());
         machine.advance("key").expect("result");
         assert_eq!(machine.executor.calls.get(), 1);
         let recovered = machine.recover().expect("recovery");
@@ -421,9 +573,40 @@ mod tests {
     }
 
     #[test]
-    fn recover_when_executed_was_interrupted_uses_stub_without_reexecution() {
+    fn recover_when_idempotent_executed_was_interrupted_replays_and_caches_result() {
         let (_directory, machine) = machine();
-        machine.receive(&intent()).expect("ACK");
+        receive(&machine, &idempotent_intent());
+        machine
+            .journal
+            .record_before_image("key", &[0xa0], 101)
+            .expect("before-image");
+        machine
+            .journal
+            .record_executed("key", 102)
+            .expect("executed");
+        let recovered = machine.recover().expect("recovery");
+        assert_eq!(machine.executor.calls.get(), 1);
+        assert!(matches!(
+            &recovered[0].responses[0],
+            IntentResponse::Result { result, .. } if result == &machine.executor.result
+        ));
+        assert_eq!(
+            machine
+                .journal
+                .load("key")
+                .expect("load")
+                .expect("entry")
+                .state,
+            JournalState::Result
+        );
+        machine.recover().expect("cached recovery");
+        assert_eq!(machine.executor.calls.get(), 1);
+    }
+
+    #[test]
+    fn recover_when_non_idempotent_executed_was_interrupted_persists_uncertain() {
+        let (_directory, machine) = machine();
+        receive(&machine, &intent());
         machine
             .journal
             .record_before_image("key", &[0xa0], 101)
@@ -445,14 +628,21 @@ mod tests {
                 .expect("load")
                 .expect("entry")
                 .state,
-            JournalState::Executed
+            JournalState::Uncertain
         );
+        let repeated = machine.recover().expect("repeated recovery");
+        assert_eq!(repeated[0].state, JournalState::Uncertain);
+        assert!(matches!(
+            repeated[0].responses[0],
+            IntentResponse::Uncertain { .. }
+        ));
+        assert_eq!(machine.executor.calls.get(), 0);
     }
 
     #[test]
     fn recover_when_received_was_interrupted_returns_ack_and_completes_once() {
         let (_directory, machine) = machine();
-        machine.receive(&intent()).expect("ACK");
+        receive(&machine, &intent());
         let recovered = machine.recover().expect("recovery");
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].responses.len(), 2);
@@ -465,5 +655,118 @@ mod tests {
             IntentResponse::Result { .. }
         ));
         assert_eq!(machine.executor.calls.get(), 1);
+    }
+
+    #[test]
+    fn receive_when_duplicate_preexecution_arrives_continues_one_execution() {
+        let (_directory, machine) = machine();
+        receive(&machine, &intent());
+        let duplicate = machine.receive(&intent()).expect("duplicate ACK");
+        assert_eq!(duplicate.disposition, ReceiveDisposition::Advance);
+        assert!(matches!(duplicate.response, IntentResponse::Ack { .. }));
+        machine.advance("key").expect("result");
+        assert_eq!(machine.executor.calls.get(), 1);
+    }
+
+    #[test]
+    fn receive_when_duplicate_before_image_arrives_continues_one_execution() {
+        let (_directory, machine) = machine();
+        receive(&machine, &intent());
+        machine
+            .journal
+            .record_before_image("key", &[0xa0], 101)
+            .expect("before-image");
+        let duplicate = machine.receive(&intent()).expect("duplicate ACK");
+        assert_eq!(duplicate.disposition, ReceiveDisposition::Advance);
+        assert!(matches!(duplicate.response, IntentResponse::Ack { .. }));
+        machine.advance("key").expect("result");
+        assert_eq!(machine.executor.calls.get(), 1);
+    }
+
+    #[test]
+    fn receive_when_duplicate_interrupted_executed_arrives_resumes_recovery_once() {
+        let (_directory, machine) = machine();
+        receive(&machine, &idempotent_intent());
+        machine
+            .journal
+            .record_before_image("key", &[0xa0], 101)
+            .expect("before-image");
+        machine
+            .journal
+            .record_executed("key", 102)
+            .expect("executed");
+        let duplicate = machine
+            .receive(&idempotent_intent())
+            .expect("duplicate ACK");
+        assert_eq!(duplicate.disposition, ReceiveDisposition::Advance);
+        assert!(matches!(duplicate.response, IntentResponse::Ack { .. }));
+        assert_eq!(machine.executor.calls.get(), 0);
+        machine.advance("key").expect("recovered result");
+        assert_eq!(machine.executor.calls.get(), 1);
+    }
+
+    #[test]
+    fn receive_when_duplicate_result_arrives_returns_identical_bytes_without_reexecution() {
+        let (_directory, machine) = machine();
+        receive(&machine, &intent());
+        let first = machine.advance("key").expect("first result");
+        let duplicate = machine.receive(&intent()).expect("cached result");
+        assert_eq!(duplicate.disposition, ReceiveDisposition::Complete);
+        assert_eq!(duplicate.response, first);
+        assert_eq!(machine.executor.calls.get(), 1);
+    }
+
+    #[test]
+    fn receive_when_duplicate_uncertain_arrives_returns_same_terminal_response() {
+        let (_directory, machine) = machine();
+        receive(&machine, &intent());
+        machine
+            .journal
+            .record_before_image("key", &[0xa0], 101)
+            .expect("before-image");
+        machine
+            .journal
+            .record_executed("key", 102)
+            .expect("executed");
+        machine.recover().expect("uncertain");
+        let duplicate = machine.receive(&intent()).expect("cached uncertain");
+        assert_eq!(duplicate.disposition, ReceiveDisposition::Complete);
+        assert!(matches!(
+            duplicate.response,
+            IntentResponse::Uncertain { reason, .. } if reason == UNCERTAIN_REASON
+        ));
+        assert_eq!(machine.executor.calls.get(), 0);
+    }
+
+    #[test]
+    fn receive_when_legacy_duplicate_lacks_optional_field_accepts_same_work() {
+        let (_directory, machine) = machine();
+        receive(&machine, &intent());
+        let legacy = legacy_intent_bytes(&intent());
+        machine
+            .journal
+            .connection
+            .execute(
+                "UPDATE journal SET intent = ?1 WHERE idempotency_key = 'key'",
+                params![legacy],
+            )
+            .expect("legacy Intent bytes");
+        let duplicate = machine.receive(&intent()).expect("legacy duplicate ACK");
+        assert_eq!(duplicate.disposition, ReceiveDisposition::Advance);
+        assert!(matches!(duplicate.response, IntentResponse::Ack { .. }));
+    }
+
+    #[test]
+    fn receive_when_duplicate_key_has_different_intent_rejects_conflict() {
+        let (_directory, machine) = machine();
+        receive(&machine, &intent());
+        let conflicting = Intent {
+            target: "/svc/other".to_owned(),
+            ..intent()
+        };
+        assert!(matches!(
+            machine.receive(&conflicting),
+            Err(StateMachineError::DuplicateKeyConflict)
+        ));
     }
 }

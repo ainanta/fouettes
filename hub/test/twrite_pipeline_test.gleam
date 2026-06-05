@@ -226,6 +226,7 @@ pub fn execute_when_all_stages_pass_persists_before_sending_test() {
     assert accepted.intent.target == "/svc/web"
     assert accepted.intent.args == <<0xA0>>
     assert accepted.intent.fencing_token == 7
+    assert accepted.intent.idempotent == True
     assert accepted.intent.saga.compensation == ["svc.stop"]
 
     let assert [encoded] = sent_messages()

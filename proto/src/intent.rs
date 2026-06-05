@@ -196,6 +196,9 @@ pub struct Intent {
     pub fencing_token: u64,
     /// Globally unique execution key. 全局唯一执行键。
     pub idempotency_key: String,
+    /// Whether replay after an executed interruption is safe; absent legacy values decode as false.
+    /// 执行中断后是否可安全重放；旧数据缺少该字段时按 false 解码。
+    pub idempotent: bool,
     /// Registered verb name. 已注册动词名称。
     pub verb: String,
     /// Canonical target text. 规范目标文本。
@@ -224,6 +227,7 @@ impl Intent {
             text_entry("goal_id", Value::Text(self.goal_id.clone())),
             text_entry("fencing_token", Value::Uint(self.fencing_token)),
             text_entry("idempotency_key", Value::Text(self.idempotency_key.clone())),
+            text_entry("idempotent", Value::Bool(self.idempotent)),
             text_entry("verb", Value::Text(self.verb.clone())),
             text_entry("target", Value::Text(self.target.clone())),
             text_entry("args", Value::Bytes(self.args.clone())),
@@ -246,6 +250,7 @@ impl Intent {
         let mut goal_id = None;
         let mut fencing_token = None;
         let mut idempotency_key = None;
+        let mut idempotent = None;
         let mut verb = None;
         let mut target = None;
         let mut args = None;
@@ -260,6 +265,7 @@ impl Intent {
                 "goal_id" => goal_id = Some(parse_text(value, "goal_id")?),
                 "fencing_token" => fencing_token = Some(parse_uint(value, "fencing_token")?),
                 "idempotency_key" => idempotency_key = Some(parse_text(value, "idempotency_key")?),
+                "idempotent" => idempotent = Some(parse_bool(value, "idempotent")?),
                 "verb" => verb = Some(parse_text(value, "verb")?),
                 "target" => target = Some(parse_text(value, "target")?),
                 "args" => args = Some(parse_bytes(value, "args")?),
@@ -273,6 +279,7 @@ impl Intent {
             goal_id: required(goal_id, "goal_id")?,
             fencing_token: required(fencing_token, "fencing_token")?,
             idempotency_key: required(idempotency_key, "idempotency_key")?,
+            idempotent: idempotent.unwrap_or(false),
             verb: required(verb, "verb")?,
             target: required(target, "target")?,
             args: required(args, "args")?,
@@ -452,6 +459,13 @@ fn parse_uint(value: Value, name: &'static str) -> Result<u64, IntentError> {
         return Err(IntentError::InvalidField(name));
     };
     Ok(number)
+}
+
+fn parse_bool(value: Value, name: &'static str) -> Result<bool, IntentError> {
+    let Value::Bool(boolean) = value else {
+        return Err(IntentError::InvalidField(name));
+    };
+    Ok(boolean)
 }
 
 fn parse_bytes(value: Value, name: &'static str) -> Result<Vec<u8>, IntentError> {

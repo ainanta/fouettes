@@ -14,6 +14,7 @@ import qid
 import sqlight
 import store/connection.{type Store}
 import store/qid_versions
+import store/response
 
 /// Summary: namespace entry kind used by reads and synthetic attributes.
 /// 读取与合成属性使用的命名空间条目类别。
@@ -130,6 +131,26 @@ fn resolve_service_path(
   services: ServiceSource,
 ) -> Result(Entry, ProjectionError) {
   case string.split(path, "/") {
+    ["", "goal", goal_id] -> {
+      use details <- result.try(
+        response.uncertain_details(store:, goal_id:)
+        |> result.map_error(SqlError),
+      )
+      case details {
+        [] -> Error(NotFound)
+        _ -> directory(store, path)
+      }
+    }
+    ["", "goal", goal_id, "status"] -> {
+      use details <- result.try(
+        response.uncertain_details(store:, goal_id:)
+        |> result.map_error(SqlError),
+      )
+      case details {
+        [] -> Error(NotFound)
+        _ -> file(store, path, response.encode_goal_status(details))
+      }
+    }
     ["", "svc", service_name] -> {
       use _service <- result.try(find_service(store, services, service_name))
       directory(store, path)
@@ -162,7 +183,7 @@ fn list_children(
   case path {
     "/" ->
       static_children(store, path, ["goal", "node", "svc", "sys"], services)
-    "/goal" -> Ok([])
+    "/goal" -> goal_children(store, path)
     "/sys" -> static_children(store, path, ["status"], services)
     "/node" | "/svc" -> identity_children(store, path, services)
     _ ->
@@ -184,6 +205,19 @@ fn list_children(
         _ -> Error(NotFound)
       }
   }
+}
+
+fn goal_children(
+  store: Store,
+  path: String,
+) -> Result(List(Child), ProjectionError) {
+  use goal_ids <- result.try(
+    response.list_uncertain_goal_ids(store:) |> result.map_error(SqlError),
+  )
+  list.try_map(goal_ids, fn(goal_id) {
+    use entry <- result.try(directory(store, child_path(path, goal_id)))
+    Ok(Child(name: goal_id, entry:))
+  })
 }
 
 fn identity_children(

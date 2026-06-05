@@ -21,6 +21,7 @@ type RawIntent {
     goal_id: String,
     fencing_token: Int,
     idempotency_key: String,
+    idempotent: Bool,
     verb: String,
     target: String,
     args: String,
@@ -81,6 +82,7 @@ fn raw_intent_decoder() -> Decoder(RawIntent) {
   use goal_id <- decode.field("goal_id", decode.string)
   use fencing_token <- decode.field("fencing_token", decode.int)
   use idempotency_key <- decode.field("idempotency_key", decode.string)
+  use idempotent <- decode.field("idempotent", decode.bool)
   use verb <- decode.field("verb", decode.string)
   use target <- decode.field("target", decode.string)
   use args_hex <- decode.field(
@@ -94,6 +96,7 @@ fn raw_intent_decoder() -> Decoder(RawIntent) {
     goal_id:,
     fencing_token:,
     idempotency_key:,
+    idempotent:,
     verb:,
     target:,
     args: args_hex,
@@ -113,6 +116,7 @@ fn intent_vector_decoder() -> Decoder(IntentVector) {
       goal_id: raw.goal_id,
       fencing_token: raw.fencing_token,
       idempotency_key: raw.idempotency_key,
+      idempotent: raw.idempotent,
       verb: raw.verb,
       target: raw.target,
       args:,
@@ -242,6 +246,7 @@ fn minimal_intent() -> intent.Intent {
     goal_id: "goal",
     fencing_token: 1,
     idempotency_key: "key",
+    idempotent: True,
     verb: "deploy",
     target: "/svc/web",
     args: <<>>,
@@ -262,6 +267,15 @@ pub fn intent_encode_when_compensation_is_empty_rejects_test() {
 pub fn intent_encode_when_uint_is_out_of_range_rejects_test() {
   let invalid = intent.Intent(..minimal_intent(), deadline: -1)
   assert intent.encode(invalid) == Error(intent.InvalidField(name: "deadline"))
+}
+
+pub fn intent_decode_when_legacy_idempotent_is_absent_defaults_to_false_test() {
+  let assert Ok(encoded) = intent.encode(minimal_intent())
+  let assert Ok(cbor.Map(entries)) = cbor.decode(encoded)
+  let entries =
+    list.filter(entries, fn(entry) { entry.0 != cbor.Text("idempotent") })
+  let assert Ok(decoded) = intent.decode(cbor.encode(cbor.Map(entries)))
+  assert decoded.idempotent == False
 }
 
 pub fn intent_decode_when_field_is_unknown_rejects_test() {

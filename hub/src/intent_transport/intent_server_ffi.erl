@@ -11,6 +11,7 @@
     reply/3,
     close_socket/1,
     unix_time_ms/0,
+    rfc3339_now/0,
     sleep/1,
     log_transport/1,
     log_response/1,
@@ -172,6 +173,14 @@ close_socket(Socket) ->
 
 unix_time_ms() ->
     os:system_time(millisecond).
+
+rfc3339_now() ->
+    unicode:characters_to_binary(
+        calendar:system_time_to_rfc3339(os:system_time(millisecond), [
+            {unit, millisecond},
+            {offset, "Z"}
+        ])
+    ).
 
 sleep(Milliseconds) ->
     timer:sleep(Milliseconds),

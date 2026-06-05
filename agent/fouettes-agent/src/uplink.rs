@@ -15,7 +15,7 @@ use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 use tokio_rustls::TlsConnector;
 use tracing::{info, warn};
 
-use crate::state_machine::AgentStateMachine;
+use crate::state_machine::{AgentStateMachine, ReceiveDisposition};
 
 type AgentStream = tokio_rustls::client::TlsStream<TcpStream>;
 type AgentWriter = WriteHalf<AgentStream>;
@@ -175,16 +175,18 @@ async fn receive_messages(
                     target = %work_order.target,
                     fencing_token = work_order.fencing_token,
                 );
-                let acknowledgement = state_machine
+                let receipt = state_machine
                     .receive(&work_order)
                     .map_err(|error| error.to_string())?;
-                pending_responses.push_back(acknowledgement);
+                pending_responses.push_back(receipt.response);
                 flush_responses(writer, pending_responses).await?;
-                let result = state_machine
-                    .advance(&work_order.idempotency_key)
-                    .map_err(|error| error.to_string())?;
-                pending_responses.push_back(result);
-                flush_responses(writer, pending_responses).await?;
+                if receipt.disposition == ReceiveDisposition::Advance {
+                    let result = state_machine
+                        .advance(&work_order.idempotency_key)
+                        .map_err(|error| error.to_string())?;
+                    pending_responses.push_back(result);
+                    flush_responses(writer, pending_responses).await?;
+                }
             }
         }
     }

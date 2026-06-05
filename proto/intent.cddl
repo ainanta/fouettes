@@ -8,6 +8,8 @@ intent = {
   fencing_token: uint,
   ; NOTE: globally unique execution key used for exactly-once result lookup. 用于恰好一次结果查询的全局唯一执行键。
   idempotency_key: text,
+  ; NOTE: optional for legacy journals; absence is conservatively false and new hub Intents always include it. 为兼容旧 journal 而可选；缺失时保守按 false 处理，新 Hub Intent 始终携带。
+  ? idempotent: bool,
   ; NOTE: registered verb name; this contract does not execute it. 已注册动词名称；本契约不负责执行。
   verb: text,
   ; NOTE: canonical target text such as /svc/web. 规范目标文本，例如 /svc/web。

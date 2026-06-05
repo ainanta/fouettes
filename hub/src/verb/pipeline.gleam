@@ -250,6 +250,7 @@ fn to_intent(
     goal_id: context.goal_id,
     fencing_token:,
     idempotency_key: context.idempotency_key,
+    idempotent: registered.idempotent == 1,
     verb: registered.name,
     target:,
     args: arguments,

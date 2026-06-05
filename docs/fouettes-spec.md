@@ -60,6 +60,7 @@ intent = {
   goal_id: text,
   fencing_token: uint,         ; hub 身份层单调序号
   idempotency_key: text,       ; 全局唯一
+  ? idempotent: bool,          ; 旧记录缺省 false，新 Intent 显式携带
   verb: text,
   target: text,                ; /svc/web
   args: bytes,                ; CBOR
@@ -125,11 +126,11 @@ M0 的 Twrite 必须满足 `offset = 0`，body 直接是 args 的一个完整确
 
 前置条件采用白名单递归下降语法：`true`、`false`、括号、`!`、`&&`、`||`，以及 `service_exists("name")`、`state_equals("target", "state")`、`node_online("name")`；不支持任意代码求值。服务事实来自实时投影，节点在线与服务状态在所属身份层落地前没有虚构数据。
 
-独立 ctl 写入的 Intent 元数据由 Hub 注入：16 字节二进制 ULID、基于同一标识的幂等键、注入时钟计算的 Unix 毫秒 deadline、注册 inverse 构成的单步补偿；goal 在 P29 接线前为空字符串，fencing 在调度时从目标节点当前有效租约对应的身份记录读取。Hub journal 的 before-image 只记录写入前 path/target/QID 的确定性 CBOR 快照，不代表远端服务状态或数据快照；后者仍由 agent journal 与快照钩子负责。before-image、Intent 字节与 ctl QID 递增在同一 SQLite 事务中提交，提交失败不得调用 agent 通道。`Rwrite(count)` 仅确认已受理，绝不等待 agent 执行结果。
+独立 ctl 写入的 Intent 元数据由 Hub 注入：16 字节二进制 ULID、基于同一标识的幂等键、注册表 `idempotent` 标志、注入时钟计算的 Unix 毫秒 deadline、注册 inverse 构成的单步补偿；goal 在 P29 接线前为空字符串，fencing 在调度时从目标节点当前有效租约对应的身份记录读取。Hub journal 的 before-image 只记录写入前 path/target/QID 的确定性 CBOR 快照，不代表远端服务状态或数据快照；后者仍由 agent journal 与快照钩子负责。before-image、Intent 字节与 ctl QID 递增在同一 SQLite 事务中提交，提交失败不得调用 agent 通道。`Rwrite(count)` 仅确认已受理，绝不等待 agent 执行结果。
 
 ### 3.4 存储
 
-Hub 侧 SQLite（WAL）：registry、journal/audit、goal 状态、租约。append-only 语义由表设计 + 应用层纪律保证，不自研裸文件 replay 工具。
+Hub 侧 SQLite（WAL）：registry、journal/audit、goal 状态、租约。append-only 语义由表设计 + 应用层纪律保证，不自研裸文件 replay 工具。Intent 的 ACK 仅作传输确认，result/uncertain 终态响应单独持久保存且不可更新、不可删除；相同终态重报幂等成功，不同终态复用同一 `intent_id` 一律拒绝。result 保存 Agent 上报的原始 CBOR 字节，不在 Hub 重新编码。
 
 ---
 
@@ -188,6 +189,7 @@ rollback: { scope: failed-stage, approval: human-if-data-written }  # 默认人�
 
 - 目录成员：`spec`（manifest 只读副本）、`status`、`result`、`events`、`audit-trail`、`ctl/`（含 `approve-rollback`）。
   - `events` 是可读 offset 的流，Tread 带 offset 天然分页。
+  - `status` 使用确定性 CBOR；存在不确定结果时顶层必须包含 `uncertain: true` 与 `details` 数组，每项包含 `intent_id` 和供人工审查的 `reason`，不得以一般完成状态掩盖。
   - `audit-trail` 是 audit 表在本 goal 范围的**投影视图**（只读），不是第二份存储：审计的唯一事实源在 SQLite，命名空间只放投影，两边不存在同步问题。
 - **目标锁**：goal 期间锁定目标服务/节点集合，同目标 ctl 串行。
 - **完成 7 天后转冷**：移出命名空间（热视图 = `finished_at > now()-7d`），audit 永久保留，`fouettes goal show <id>` 从 audit 渲染。
@@ -208,11 +210,11 @@ received → before-image → executed → result
 ```
 
 - `received` 落盘成功才 ACK hub。Agent journal 使用 WAL 与 `synchronous=FULL`；插入提交失败时不返回 ACK，也不执行 Intent。
-- `before-image`：config 类读取当前状态；碰数据类先调快照钩子（见 §6）。
-- 崩溃恢复 = 扫描 journal 寻找断头行。`received` 补 ACK 后继续，`before-image` 从执行前阶段继续；`executed` 交幂等/uncertain 判定接口，未接入动词幂等元数据前保守上报 `uncertain`，不直接重放；`result` 直接重报持久化的原始 CBOR 字节，不再次调用 executor。
+- `before-image`：config 类读取当前状态；碰数据类先调快照钩子（见 §6）。进入 `executed` 的提交必须先于 executor 调用，使执行期间崩溃也能被恢复扫描识别。
+- 崩溃恢复 = 扫描 journal 寻找断头行。`received` 补 ACK 后继续，`before-image` 从执行前阶段继续；`executed` 无 result 时按 Intent 中持久化的注册表幂等元数据判定：幂等动词安全重放并保存结果，非幂等动词原子迁移到 `uncertain` 终态，之后只能重报、只能由人工动作解除，代码不存在自动清除路径。`result` 与 `uncertain` 均直接重报持久化内容，不再次调用 executor。
 - 恢复扫描写 Agent 本地结构化日志；待 Hub 租约建立后，通过现有 Intent 响应通道上报 ACK/result/uncertain，不增加第四类消息。
-- **有效恰好一次**：idempotency_key 唯一约束；result 行已存在 → 直接返回缓存结果，executor 不再被调用。
-- **非幂等动词在执行（executed）前崩溃** → 标记为 `uncertain`，该节点 saga 停止自动补偿，升级人工处理（在 `/goal/<id>/status` 中以醒目字段显示，标记为审计最高级别；不依赖额外通知通道，人员通过 goal 视图即可看到该状态）。在结果不确定时停止自动处理，不执行任何额外操作。
+- **有效恰好一次**：`idempotency_key` 唯一约束；相同键必须对应完全相同的规范化 Intent 语义，旧记录缺少可选字段与其显式默认值等价，冲突工作单直接拒绝。重复 Intent 在 `received`/`before-image` 时继续原流程；若 `executed` 的原调用仍在执行则只 ACK 并等待，当前串行 uplink 不会并发进入接收路径，因此实际收到 `executed` 重复即表示原流程已中断，ACK 后走幂等/uncertain 恢复决策而非无限等待。`result` 返回缓存的原始 CBOR 字节，`uncertain` 返回同一终态。除中断恢复明确允许的幂等重放外，这些路径均不额外调用 executor，也不新增拒绝消息。
+- **非幂等动词在 `executed` 后崩溃** → 标记为 `uncertain`，该 goal 停止自动补偿，升级人工处理。Hub 将终态响应与最高级 `emergency` 审计写入同一事务；`/goal/<id>/status` 包含 `uncertain: true` 及 `(intent_id, reason)` 详情。后续补偿触发器必须先查询 uncertain 守卫，结果不确定时停止一切自动处理。
 
 ### 5.2 Fencing
 
@@ -320,7 +322,7 @@ snapshot_id + 对账基线写 journal before-image 行
 - `reviewers` 是逗号分隔的证书身份集合，同一签名由至少一名 reviewer 验证通过即可；对应证书必须由 enrollment CA 签发、通过路径与有效期校验且不在静态吊销列表中。M0 不定义多签阈值。验签只读取服务端公开证书，不加载 reviewer 私钥。
 - `fouettes-ca` 提供 `init-ca / issue / revoke`；Rust 共享 PKI 库同时提供 PEM 加载和仅 TLS 1.3、强制客户端证书的 `rustls` 出向配置，供 Agent 连接模块复用。
 - **审计边界**：可复现的是**执行面**——意图、参数、结果、journal、补偿链。模型行为本身不可按比特复现（temp=0 亦然：浮点运算不满足结合律、batching、并列 logit）。审计记录的是“模型在当时的决策内容”，不承诺“模型的必然决策”。replay 仅对执行面承诺。
-- 审计格式：path 与 qid 并排存储、追加式、预留 `prev_hash`、外部锚定插件化。
+- 审计格式：path 与 qid 并排存储、追加式、预留 `prev_hash`、外部锚定插件化。`severity` 采用 BEAM logger 级别顺序，最高级为 `emergency`；uncertain 事件必须使用该级别，并与终态响应在同一事务落账。
 
 ---
 

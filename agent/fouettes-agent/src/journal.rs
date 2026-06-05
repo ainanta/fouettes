@@ -11,19 +11,25 @@ use fouettes_proto::{Intent, IntentError};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
+const SCHEMA_VERSION: u32 = 1;
 
-/// Summary: one decoded journal row with its original payload bytes.
-/// 一条解码后的 journal 行，保留原始载荷字节。
+/// Summary: one decoded journal row with all original payload bytes.
+/// 一条解码后的 journal 行，保留全部原始载荷字节。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JournalEntry {
     /// Last durable execution state. 最后持久化的执行状态。
     pub state: JournalState,
     /// Intent decoded from the persisted deterministic CBOR. 从持久化的确定性 CBOR 解码的 Intent。
     pub intent: Intent,
+    /// Original Intent bytes used to detect conflicting duplicate keys.
+    /// 用于检测重复键冲突的原始 Intent 字节。
+    pub intent_bytes: Vec<u8>,
     /// Captured bytes once before-image is reached. 到达 before-image 后捕获的字节。
     pub before_image: Option<Vec<u8>>,
     /// Original result bytes once result is reached. 到达 result 后的原始结果字节。
     pub result: Option<Vec<u8>>,
+    /// Human-review detail once uncertainty is reached. 到达 uncertain 后的人工审查详情。
+    pub uncertain_reason: Option<String>,
 }
 
 /// Summary: owns the Agent-local SQLite journal, independent from Hub storage.
@@ -35,47 +41,24 @@ pub struct Journal {
 }
 
 impl Journal {
-    /// Summary: opens or creates a WAL journal with full synchronous commits.
-    /// 打开或创建 WAL journal，并启用完整同步提交。
+    /// Summary: opens or migrates a WAL journal with full synchronous commits.
+    /// 打开或迁移 WAL journal，并启用完整同步提交。
     /// Params: `path` identifies only the Agent database, never the Hub database.
     /// `path` 仅标识 Agent 数据库，绝不指向 Hub 数据库。
-    /// Errors: rejects SQLite setup, schema creation and invalid path failures.
-    /// 拒绝 SQLite 初始化、建表及非法路径失败。
+    /// Errors: rejects SQLite setup, unsupported newer schemas and migration failures.
+    /// 拒绝 SQLite 初始化、较新不兼容 schema 及迁移失败。
     /// Side effects: creates or upgrades the local database and its WAL sidecars.
     /// 副作用：创建或升级本地数据库及其 WAL 附属文件。
     pub fn open(path: &Path) -> Result<Self, JournalError> {
-        let connection = Connection::open(path)?;
+        let mut connection = Connection::open(path)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
-        connection.execute_batch(
-            "
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = FULL;
-            CREATE TABLE IF NOT EXISTS journal (
-                idempotency_key TEXT PRIMARY KEY,
-                state TEXT NOT NULL CHECK (state IN ('received', 'before-image', 'executed', 'result')),
-                intent BLOB NOT NULL,
-                before_image BLOB,
-                result BLOB,
-                updated_at_ms INTEGER NOT NULL,
-                CHECK (
-                    (state = 'received' AND before_image IS NULL AND result IS NULL)
-                    OR (state = 'before-image' AND before_image IS NOT NULL AND result IS NULL)
-                    OR (state = 'executed' AND before_image IS NOT NULL AND result IS NULL)
-                    OR (state = 'result' AND before_image IS NOT NULL AND result IS NOT NULL)
-                )
-            );
-            CREATE TRIGGER IF NOT EXISTS journal_forward_only
-            BEFORE UPDATE OF state ON journal
-            WHEN NOT (
-                (OLD.state = 'received' AND NEW.state = 'before-image')
-                OR (OLD.state = 'before-image' AND NEW.state = 'executed')
-                OR (OLD.state = 'executed' AND NEW.state = 'result')
-            )
-            BEGIN
-                SELECT RAISE(ABORT, 'journal state must move forward');
-            END;
-            ",
-        )?;
+        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
+        let version = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        match version {
+            0 => migrate_to_latest(&mut connection)?,
+            SCHEMA_VERSION => {}
+            _ => return Err(JournalError::UnsupportedSchema(version)),
+        }
         Ok(Self { connection })
     }
 
@@ -88,13 +71,10 @@ impl Journal {
     pub fn insert_received(&self, intent: &Intent, timestamp_ms: u64) -> Result<(), JournalError> {
         let encoded = intent.encode()?;
         self.connection.execute(
-            "INSERT INTO journal (idempotency_key, state, intent, before_image, result, updated_at_ms)
-             VALUES (?1, 'received', ?2, NULL, NULL, ?3)",
-            params![
-                intent.idempotency_key,
-                encoded,
-                timestamp(timestamp_ms)?,
-            ],
+            "INSERT INTO journal
+             (idempotency_key, state, intent, before_image, result, uncertain_reason, updated_at_ms)
+             VALUES (?1, 'received', ?2, NULL, NULL, NULL, ?3)",
+            params![intent.idempotency_key, encoded, timestamp(timestamp_ms)?],
         )?;
         Ok(())
     }
@@ -118,8 +98,8 @@ impl Journal {
         require_transition(changed)
     }
 
-    /// Summary: atomically advances `before-image` to `executed`.
-    /// 原子地从 `before-image` 推进到 `executed`。
+    /// Summary: atomically advances `before-image` to `executed` before executor invocation.
+    /// 在调用 executor 前原子地从 `before-image` 推进到 `executed`。
     /// Errors: returns `TransitionRejected` unless the row is exactly in `before-image`.
     /// 除非行恰好处于 `before-image`，否则返回 `TransitionRejected`。
     pub fn record_executed(
@@ -153,6 +133,28 @@ impl Journal {
         require_transition(changed)
     }
 
+    /// Summary: atomically advances `executed` to terminal `uncertain` with review detail.
+    /// 携带审查详情原子地从 `executed` 推进到 uncertain 终态。
+    /// Invariants: no method clears uncertainty or moves it to another state.
+    /// 不存在清除 uncertain 或将其迁往其他状态的方法。
+    pub fn record_uncertain(
+        &self,
+        idempotency_key: &str,
+        reason: &str,
+        timestamp_ms: u64,
+    ) -> Result<(), JournalError> {
+        if reason.is_empty() {
+            return Err(JournalError::InvalidUncertainReason);
+        }
+        let changed = self.connection.execute(
+            "UPDATE journal
+             SET state = 'uncertain', uncertain_reason = ?2, updated_at_ms = ?3
+             WHERE idempotency_key = ?1 AND state = 'executed'",
+            params![idempotency_key, reason, timestamp(timestamp_ms)?],
+        )?;
+        require_transition(changed)
+    }
+
     /// Summary: loads one row by its globally unique idempotency key.
     /// 按全局唯一幂等键加载一行。
     /// Errors: malformed persisted state or Intent bytes fail closed.
@@ -161,7 +163,7 @@ impl Journal {
         let row = self
             .connection
             .query_row(
-                "SELECT state, intent, before_image, result FROM journal
+                "SELECT state, intent, before_image, result, uncertain_reason FROM journal
                  WHERE idempotency_key = ?1",
                 params![idempotency_key],
                 read_row,
@@ -172,11 +174,11 @@ impl Journal {
 
     /// Summary: scans every durable state in stable recovery order.
     /// 按稳定恢复顺序扫描所有持久状态。
-    /// Invariants: result rows are included so an unsent cached result can be reported.
-    /// 包含 result 行，以便补报尚未发送的缓存结果。
+    /// Invariants: terminal rows are included so unsent responses can be reported.
+    /// 包含终态行，以便补报尚未发送的响应。
     pub fn scan(&self) -> Result<Vec<JournalEntry>, JournalError> {
         let mut statement = self.connection.prepare(
-            "SELECT state, intent, before_image, result FROM journal
+            "SELECT state, intent, before_image, result, uncertain_reason FROM journal
              ORDER BY updated_at_ms, idempotency_key",
         )?;
         let rows = statement.query_map([], read_row)?;
@@ -186,6 +188,69 @@ impl Journal {
         }
         Ok(entries)
     }
+}
+
+fn migrate_to_latest(connection: &mut Connection) -> Result<(), JournalError> {
+    let transaction = connection.transaction()?;
+    let has_journal = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'journal')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_journal {
+        transaction.execute_batch(
+            "DROP TRIGGER IF EXISTS journal_forward_only;
+             ALTER TABLE journal RENAME TO journal_v0;",
+        )?;
+        create_schema(&transaction)?;
+        transaction.execute(
+            "INSERT INTO journal
+             (idempotency_key, state, intent, before_image, result, uncertain_reason, updated_at_ms)
+             SELECT idempotency_key, state, intent, before_image, result, NULL, updated_at_ms
+             FROM journal_v0",
+            [],
+        )?;
+        transaction.execute("DROP TABLE journal_v0", [])?;
+    } else {
+        create_schema(&transaction)?;
+    }
+    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn create_schema(connection: &Connection) -> Result<(), JournalError> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS journal (
+             idempotency_key TEXT PRIMARY KEY,
+             state TEXT NOT NULL CHECK (state IN ('received', 'before-image', 'executed', 'result', 'uncertain')),
+             intent BLOB NOT NULL,
+             before_image BLOB,
+             result BLOB,
+             uncertain_reason TEXT,
+             updated_at_ms INTEGER NOT NULL,
+             CHECK (
+                 (state = 'received' AND before_image IS NULL AND result IS NULL AND uncertain_reason IS NULL)
+                 OR (state = 'before-image' AND before_image IS NOT NULL AND result IS NULL AND uncertain_reason IS NULL)
+                 OR (state = 'executed' AND before_image IS NOT NULL AND result IS NULL AND uncertain_reason IS NULL)
+                 OR (state = 'result' AND before_image IS NOT NULL AND result IS NOT NULL AND uncertain_reason IS NULL)
+                 OR (state = 'uncertain' AND before_image IS NOT NULL AND result IS NULL
+                     AND uncertain_reason IS NOT NULL AND length(uncertain_reason) > 0)
+             )
+         );
+         CREATE TRIGGER IF NOT EXISTS journal_forward_only
+         BEFORE UPDATE OF state ON journal
+         WHEN NOT (
+             (OLD.state = 'received' AND NEW.state = 'before-image')
+             OR (OLD.state = 'before-image' AND NEW.state = 'executed')
+             OR (OLD.state = 'executed' AND NEW.state = 'result')
+             OR (OLD.state = 'executed' AND NEW.state = 'uncertain')
+         )
+         BEGIN
+             SELECT RAISE(ABORT, 'journal state must move forward');
+         END;",
+    )?;
+    Ok(())
 }
 
 fn timestamp(value: u64) -> Result<i64, JournalError> {
@@ -205,6 +270,7 @@ struct StoredRow {
     intent: Vec<u8>,
     before_image: Option<Vec<u8>>,
     result: Option<Vec<u8>>,
+    uncertain_reason: Option<String>,
 }
 
 fn read_row(row: &Row<'_>) -> rusqlite::Result<StoredRow> {
@@ -213,16 +279,20 @@ fn read_row(row: &Row<'_>) -> rusqlite::Result<StoredRow> {
         intent: row.get(1)?,
         before_image: row.get(2)?,
         result: row.get(3)?,
+        uncertain_reason: row.get(4)?,
     })
 }
 
 fn decode_row(row: StoredRow) -> Result<JournalEntry, JournalError> {
     let state = JournalState::parse(&row.state).ok_or(JournalError::InvalidStoredState)?;
+    let intent = Intent::decode(&row.intent)?;
     Ok(JournalEntry {
         state,
-        intent: Intent::decode(&row.intent)?,
+        intent,
+        intent_bytes: row.intent,
         before_image: row.before_image,
         result: row.result,
+        uncertain_reason: row.uncertain_reason,
     })
 }
 
@@ -237,8 +307,12 @@ pub enum JournalError {
     /// A conditional forward transition did not match exactly one row.
     /// 条件前向迁移未精确匹配一行。
     TransitionRejected,
-    /// Stored state text is outside the four-state contract. 持久状态文本超出四状态契约。
+    /// Stored state text is outside the five-state contract. 持久状态文本超出五状态契约。
     InvalidStoredState,
+    /// Uncertainty detail must not be empty. uncertain 详情不得为空。
+    InvalidUncertainReason,
+    /// The database was created by a newer incompatible schema. 数据库由较新的不兼容 schema 创建。
+    UnsupportedSchema(u32),
     /// Injected time exceeds SQLite's signed integer range. 注入时间超出 SQLite 有符号整数范围。
     TimestampOutOfRange,
 }
@@ -252,6 +326,15 @@ impl fmt::Display for JournalError {
                 formatter.write_str("journal forward transition was rejected")
             }
             Self::InvalidStoredState => formatter.write_str("journal contains an invalid state"),
+            Self::InvalidUncertainReason => {
+                formatter.write_str("journal uncertain reason must not be empty")
+            }
+            Self::UnsupportedSchema(version) => {
+                write!(
+                    formatter,
+                    "journal schema version {version} is not supported"
+                )
+            }
             Self::TimestampOutOfRange => formatter.write_str("journal timestamp exceeds i64"),
         }
     }
@@ -282,7 +365,7 @@ impl From<IntentError> for JournalError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fouettes_proto::{Saga, Ulid};
+    use fouettes_proto::{decode, encode, Saga, Ulid, Value};
     use tempfile::TempDir;
 
     fn intent(key: &str) -> Intent {
@@ -291,6 +374,7 @@ mod tests {
             goal_id: String::new(),
             fencing_token: 1,
             idempotency_key: key.to_owned(),
+            idempotent: false,
             verb: "svc.stop".to_owned(),
             target: "/svc/web".to_owned(),
             args: vec![0xa0],
@@ -300,6 +384,18 @@ mod tests {
                 compensation: vec!["svc.start".to_owned()],
             },
         }
+    }
+
+    fn legacy_intent_bytes(intent: &Intent) -> Vec<u8> {
+        let encoded = intent.encode().expect("encode Intent");
+        let Value::Map(entries) = decode(&encoded).expect("decode Intent") else {
+            panic!("Intent must be a map");
+        };
+        let entries = entries
+            .into_iter()
+            .filter(|(key, _)| key != &Value::Text("idempotent".to_owned()))
+            .collect();
+        encode(&Value::Map(entries))
     }
 
     fn open_journal() -> (TempDir, Journal) {
@@ -320,8 +416,10 @@ mod tests {
         let entry = journal.load("key").expect("load").expect("entry");
         assert_eq!(entry.state, JournalState::Received);
         assert_eq!(entry.intent, intent("key"));
+        assert_eq!(entry.intent_bytes, intent("key").encode().expect("encode"));
         assert_eq!(entry.before_image, None);
         assert_eq!(entry.result, None);
+        assert_eq!(entry.uncertain_reason, None);
     }
 
     #[test]
@@ -375,6 +473,82 @@ mod tests {
         let entry = journal.load("key").expect("load").expect("entry");
         assert_eq!(entry.state, JournalState::Result);
         assert_eq!(entry.result, Some(result));
+    }
+
+    #[test]
+    fn journal_when_uncertain_is_persisted_reopens_without_a_clear_path() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("agent.db");
+        {
+            let journal = Journal::open(&path).expect("open");
+            journal.insert_received(&intent("key"), 10).expect("insert");
+            journal
+                .record_before_image("key", &[0xa0], 11)
+                .expect("before-image");
+            journal.record_executed("key", 12).expect("executed");
+            journal
+                .record_uncertain("key", "outcome unknown", 13)
+                .expect("uncertain");
+        }
+        let journal = Journal::open(&path).expect("reopen");
+        let entry = journal.load("key").expect("load").expect("entry");
+        assert_eq!(entry.state, JournalState::Uncertain);
+        assert_eq!(entry.uncertain_reason.as_deref(), Some("outcome unknown"));
+        assert!(journal
+            .connection
+            .execute(
+                "UPDATE journal SET state = 'result', result = x'a0' WHERE idempotency_key = 'key'",
+                [],
+            )
+            .is_err());
+        assert_eq!(
+            journal.load("key").expect("load").expect("entry").state,
+            JournalState::Uncertain
+        );
+    }
+
+    #[test]
+    fn journal_when_legacy_schema_is_opened_migrates_without_rewriting_intent() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("agent.db");
+        let legacy = legacy_intent_bytes(&intent("legacy"));
+        {
+            let connection = Connection::open(&path).expect("create legacy database");
+            connection
+                .execute_batch(
+                    "CREATE TABLE journal (
+                         idempotency_key TEXT PRIMARY KEY,
+                         state TEXT NOT NULL CHECK (state IN ('received', 'before-image', 'executed', 'result')),
+                         intent BLOB NOT NULL,
+                         before_image BLOB,
+                         result BLOB,
+                         updated_at_ms INTEGER NOT NULL,
+                         CHECK (
+                             (state = 'received' AND before_image IS NULL AND result IS NULL)
+                             OR (state = 'before-image' AND before_image IS NOT NULL AND result IS NULL)
+                             OR (state = 'executed' AND before_image IS NOT NULL AND result IS NULL)
+                             OR (state = 'result' AND before_image IS NOT NULL AND result IS NOT NULL)
+                         )
+                     );",
+                )
+                .expect("legacy schema");
+            connection
+                .execute(
+                    "INSERT INTO journal VALUES ('legacy', 'executed', ?1, x'a0', NULL, 10)",
+                    params![legacy],
+                )
+                .expect("legacy row");
+        }
+        let journal = Journal::open(&path).expect("migrate");
+        let entry = journal.load("legacy").expect("load").expect("entry");
+        assert_eq!(entry.state, JournalState::Executed);
+        assert!(!entry.intent.idempotent);
+        assert_eq!(entry.intent_bytes, legacy);
+        let version: u32 = journal
+            .connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("schema version");
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     #[test]

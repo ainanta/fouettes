@@ -70,6 +70,8 @@ def cbor_value(data, offset=0):
             value, offset = cbor_value(data, offset)
             values[key] = value
         return values, offset
+    if major == 7 and additional in (20, 21):
+        return additional == 21, offset
     raise ValueError(f"unsupported CBOR major type {major}")
 
 
@@ -258,7 +260,7 @@ class AgentIntentTest(unittest.TestCase):
             "SELECT fencing_epoch FROM nodes WHERE name = ?", (NODE_NAME,)
         ).fetchone()[0]
 
-    def seed_verb(self):
+    def seed_verb(self, idempotent=1):
         with sqlite3.connect(self.database_path, timeout=5) as connection:
             connection.execute(
                 "INSERT INTO verbs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -273,7 +275,7 @@ class AgentIntentTest(unittest.TestCase):
                     None,
                     5000,
                     "abort",
-                    1,
+                    idempotent,
                     b"",
                     "",
                     1,
@@ -316,6 +318,7 @@ class AgentIntentTest(unittest.TestCase):
         self.assertEqual(work_order["verb"], "svc.stop")
         self.assertEqual(work_order["target"], f"/svc/{NODE_NAME}")
         self.assertEqual(work_order["fencing_token"], 1)
+        self.assertTrue(work_order["idempotent"])
         self.wait_for(
             lambda: (
                 intent_id in self.agent_log()
@@ -339,10 +342,33 @@ class AgentIntentTest(unittest.TestCase):
                 if "agent.response.sent" in line
             )
         )
+        self.wait_for(
+            lambda: (
+                self.query(
+                    "SELECT result FROM intent_responses WHERE intent_id = ?",
+                    (work_order["intent_id"],),
+                ).fetchone()
+                is not None
+            ),
+            "Hub persisted terminal result",
+        )
+        hub_result = self.query(
+            "SELECT result FROM intent_responses WHERE intent_id = ?",
+            (work_order["intent_id"],),
+        ).fetchone()[0]
+        agent_result = self.agent_query("SELECT result FROM journal")[0][0]
+        self.assertEqual(hub_result, agent_result)
 
-    def assert_crash_recovery(self, state, expected_response, final_state):
+    def assert_crash_recovery(
+        self,
+        state,
+        expected_response,
+        final_state,
+        idempotent=1,
+        expected_executions=1,
+    ):
         self.start_agent(crash_after=state)
-        self.seed_verb()
+        self.seed_verb(idempotent=idempotent)
         self.trigger_twrite()
         self.wait_for(
             lambda: self.agent.poll() is not None,
@@ -351,7 +377,9 @@ class AgentIntentTest(unittest.TestCase):
         )
         self.assertEqual(self.agent.wait(timeout=1), -signal.SIGKILL)
         self.agent = None
-        rows = self.agent_query("SELECT state, before_image, result FROM journal")
+        rows = self.agent_query(
+            "SELECT state, before_image, result, uncertain_reason FROM journal"
+        )
         self.assertEqual(len(rows), 1)
         interrupted = rows[0]
         self.assertEqual(interrupted[0], state)
@@ -365,17 +393,31 @@ class AgentIntentTest(unittest.TestCase):
             lambda: f"Agent response received: {expected_response}" in self.hub_log(),
             f"Hub received recovered {expected_response} after {state}",
         )
-        final = self.agent_query("SELECT state, before_image, result FROM journal")[0]
+        final = self.agent_query(
+            "SELECT state, before_image, result, uncertain_reason FROM journal"
+        )[0]
         self.assertEqual(final[0], final_state)
         self.assertEqual(final[1], b"\xa0")
-        self.assertEqual(self.agent_log().count("agent.executor.completed"), 1)
+        self.assertEqual(
+            self.agent_log().count("agent.executor.completed"), expected_executions
+        )
         self.assertIn("agent.journal.recovered", self.agent_log())
         if expected_response == "result":
             self.assertIsNotNone(final[2])
+            self.assertIsNone(final[3])
             if state == "result":
                 self.assertEqual(final[2], interrupted[2])
         else:
             self.assertIsNone(final[2])
+            self.assertIsNotNone(final[3])
+            severity = self.query(
+                "SELECT severity FROM audit WHERE action = 'intent.uncertain'"
+            ).fetchone()[0]
+            self.assertEqual(severity, "emergency")
+            persisted = self.query(
+                "SELECT status, uncertain_reason FROM intent_responses"
+            ).fetchone()
+            self.assertEqual(persisted, ("uncertain", final[3]))
 
     def test_journal_crash_after_received_when_restarted_resumes_and_returns_result(
         self,
@@ -387,10 +429,17 @@ class AgentIntentTest(unittest.TestCase):
     ):
         self.assert_crash_recovery("before-image", "result", "result")
 
-    def test_journal_crash_after_executed_when_restarted_reports_uncertain_without_replay(
+    def test_journal_crash_after_executed_when_idempotent_replays_and_returns_result(
         self,
     ):
-        self.assert_crash_recovery("executed", "uncertain", "executed")
+        self.assert_crash_recovery(
+            "executed", "result", "result", idempotent=1, expected_executions=2
+        )
+
+    def test_journal_crash_after_executed_when_non_idempotent_persists_uncertain(self):
+        self.assert_crash_recovery(
+            "executed", "uncertain", "uncertain", idempotent=0, expected_executions=1
+        )
 
     def test_journal_crash_after_result_when_restarted_reports_cached_result(self):
         self.assert_crash_recovery("result", "result", "result")
