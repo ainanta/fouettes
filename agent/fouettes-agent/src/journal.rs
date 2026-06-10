@@ -11,7 +11,7 @@ use fouettes_proto::{Intent, IntentError};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 
 /// Summary: one decoded journal row with all original payload bytes.
 /// 一条解码后的 journal 行，保留全部原始载荷字节。
@@ -55,28 +55,71 @@ impl Journal {
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
         let version = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
-            0 => migrate_to_latest(&mut connection)?,
+            0 | 1 => migrate_to_latest(&mut connection, version)?,
             SCHEMA_VERSION => {}
             _ => return Err(JournalError::UnsupportedSchema(version)),
         }
         Ok(Self { connection })
     }
 
-    /// Summary: commits a new globally unique Intent in `received` state.
-    /// 以 `received` 状态提交一份全局唯一的新 Intent。
-    /// Returns: success only after SQLite has committed the insert.
-    /// 仅在 SQLite 已提交插入后返回成功。
-    /// Errors: duplicate keys, encoding failures and durability failures return no acknowledgement.
-    /// 重复键、编码失败及持久化失败均不返回可确认结果。
+    /// Summary: atomically raises fencing and commits a new Intent in `received` state.
+    /// 原子提升 fencing，并以 `received` 状态提交新 Intent。
+    /// Returns: success only after both changes have committed in one SQLite transaction.
+    /// 仅两项变更在同一 SQLite 事务中提交后返回成功。
+    /// Errors: tokens not greater than the persisted epoch, duplicate keys, encoding failures
+    /// and durability failures return no acknowledgement. token 不大于持久 epoch、重复键、
+    /// 编码失败及持久化失败均不返回可确认结果。
     pub fn insert_received(&self, intent: &Intent, timestamp_ms: u64) -> Result<(), JournalError> {
         let encoded = intent.encode()?;
-        self.connection.execute(
+        let fencing_token = sqlite_epoch(intent.fencing_token)?;
+        let updated_at = timestamp(timestamp_ms)?;
+        let transaction = self.connection.unchecked_transaction()?;
+        let changed = transaction.execute(
+            "UPDATE fencing SET epoch = ?1 WHERE epoch < ?1",
+            params![fencing_token],
+        )?;
+        if changed != 1 {
+            let persisted = transaction
+                .query_row("SELECT epoch FROM fencing", [], |row| row.get::<_, i64>(0))?;
+            return Err(JournalError::FencingRejected {
+                received: intent.fencing_token,
+                persisted: stored_epoch(persisted)?,
+            });
+        }
+        transaction.execute(
             "INSERT INTO journal
              (idempotency_key, state, intent, before_image, result, uncertain_reason, updated_at_ms)
              VALUES (?1, 'received', ?2, NULL, NULL, NULL, ?3)",
-            params![intent.idempotency_key, encoded, timestamp(timestamp_ms)?],
+            params![intent.idempotency_key, encoded, updated_at],
         )?;
+        transaction.commit()?;
         Ok(())
+    }
+
+    /// Summary: calibrates the admission floor from the Hub's current lease epoch.
+    /// 根据 Hub 当前租约 epoch 校准准入下界。
+    /// Invariants: the stored last-admitted token never regresses; the Hub epoch itself is
+    /// the first admissible token, so its predecessor is the greatest safe persisted floor.
+    /// 持久化的最后准入 token 绝不回退；Hub epoch 本身是首个可准入 token，
+    /// 因此其前驱是不会误拒当前 epoch 的最大安全下界。
+    pub fn calibrate_fencing(&self, hub_epoch: u64) -> Result<u64, JournalError> {
+        let baseline = sqlite_epoch(hub_epoch.saturating_sub(1))?;
+        let persisted = self.connection.query_row(
+            "UPDATE fencing SET epoch = MAX(epoch, ?1) RETURNING epoch",
+            params![baseline],
+            |row| row.get::<_, i64>(0),
+        )?;
+        stored_epoch(persisted)
+    }
+
+    /// Summary: returns the persisted last-admitted fencing token.
+    /// 返回持久化的最后准入 fencing token。
+    #[cfg(test)]
+    pub fn fencing_epoch(&self) -> Result<u64, JournalError> {
+        let persisted = self
+            .connection
+            .query_row("SELECT epoch FROM fencing", [], |row| row.get::<_, i64>(0))?;
+        stored_epoch(persisted)
     }
 
     /// Summary: atomically advances `received` to `before-image` with captured bytes.
@@ -190,30 +233,34 @@ impl Journal {
     }
 }
 
-fn migrate_to_latest(connection: &mut Connection) -> Result<(), JournalError> {
+fn migrate_to_latest(connection: &mut Connection, from_version: u32) -> Result<(), JournalError> {
     let transaction = connection.transaction()?;
-    let has_journal = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'journal')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_journal {
-        transaction.execute_batch(
-            "DROP TRIGGER IF EXISTS journal_forward_only;
-             ALTER TABLE journal RENAME TO journal_v0;",
-        )?;
-        create_schema(&transaction)?;
-        transaction.execute(
-            "INSERT INTO journal
-             (idempotency_key, state, intent, before_image, result, uncertain_reason, updated_at_ms)
-             SELECT idempotency_key, state, intent, before_image, result, NULL, updated_at_ms
-             FROM journal_v0",
+    if from_version == 0 {
+        let has_journal = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'journal')",
             [],
+            |row| row.get(0),
         )?;
-        transaction.execute("DROP TABLE journal_v0", [])?;
-    } else {
-        create_schema(&transaction)?;
+        if has_journal {
+            transaction.execute_batch(
+                "DROP TRIGGER IF EXISTS journal_forward_only;
+                 ALTER TABLE journal RENAME TO journal_v0;",
+            )?;
+            create_schema(&transaction)?;
+            transaction.execute(
+                "INSERT INTO journal
+                 (idempotency_key, state, intent, before_image, result, uncertain_reason, updated_at_ms)
+                 SELECT idempotency_key, state, intent, before_image, result, NULL, updated_at_ms
+                 FROM journal_v0",
+                [],
+            )?;
+            transaction.execute("DROP TABLE journal_v0", [])?;
+        } else {
+            create_schema(&transaction)?;
+        }
     }
+    create_fencing_schema(&transaction)?;
+    initialize_fencing_from_journal(&transaction)?;
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     transaction.commit()?;
     Ok(())
@@ -253,8 +300,45 @@ fn create_schema(connection: &Connection) -> Result<(), JournalError> {
     Ok(())
 }
 
+fn create_fencing_schema(connection: &Connection) -> Result<(), JournalError> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS fencing (
+             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+             epoch INTEGER NOT NULL CHECK (epoch >= 0)
+         );
+         INSERT INTO fencing (singleton, epoch)
+         SELECT 1, 0 WHERE NOT EXISTS (SELECT 1 FROM fencing);",
+    )?;
+    Ok(())
+}
+
+fn initialize_fencing_from_journal(connection: &Connection) -> Result<(), JournalError> {
+    let mut epoch = 0_u64;
+    {
+        let mut statement = connection.prepare("SELECT intent FROM journal")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let encoded: Vec<u8> = row.get(0)?;
+            epoch = epoch.max(Intent::decode(&encoded)?.fencing_token);
+        }
+    }
+    connection.execute(
+        "UPDATE fencing SET epoch = ?1",
+        params![sqlite_epoch(epoch)?],
+    )?;
+    Ok(())
+}
+
 fn timestamp(value: u64) -> Result<i64, JournalError> {
     i64::try_from(value).map_err(|_| JournalError::TimestampOutOfRange)
+}
+
+fn sqlite_epoch(value: u64) -> Result<i64, JournalError> {
+    i64::try_from(value).map_err(|_| JournalError::FencingEpochOutOfRange)
+}
+
+fn stored_epoch(value: i64) -> Result<u64, JournalError> {
+    u64::try_from(value).map_err(|_| JournalError::InvalidStoredFencingEpoch)
 }
 
 fn require_transition(changed: usize) -> Result<(), JournalError> {
@@ -315,6 +399,20 @@ pub enum JournalError {
     UnsupportedSchema(u32),
     /// Injected time exceeds SQLite's signed integer range. 注入时间超出 SQLite 有符号整数范围。
     TimestampOutOfRange,
+    /// A new Intent did not exceed the persisted fencing token.
+    /// 新 Intent 未超过持久 fencing token。
+    FencingRejected {
+        /// Token supplied by the rejected Intent. 被拒 Intent 携带的 token。
+        received: u64,
+        /// Last admitted token stored at rejection time. 拒收时持久化的最后准入 token。
+        persisted: u64,
+    },
+    /// A fencing value exceeds SQLite's signed integer range.
+    /// fencing 值超出 SQLite 有符号整数范围。
+    FencingEpochOutOfRange,
+    /// The singleton fencing row is missing, negative, or otherwise invalid.
+    /// fencing 单行缺失、为负数或存在其他非法状态。
+    InvalidStoredFencingEpoch,
 }
 
 impl fmt::Display for JournalError {
@@ -336,6 +434,19 @@ impl fmt::Display for JournalError {
                 )
             }
             Self::TimestampOutOfRange => formatter.write_str("journal timestamp exceeds i64"),
+            Self::FencingRejected {
+                received,
+                persisted,
+            } => write!(
+                formatter,
+                "fencing token {received} is not newer than persisted epoch {persisted}"
+            ),
+            Self::FencingEpochOutOfRange => {
+                formatter.write_str("fencing epoch exceeds SQLite's signed integer range")
+            }
+            Self::InvalidStoredFencingEpoch => {
+                formatter.write_str("fencing singleton row is missing or invalid")
+            }
         }
     }
 }
@@ -423,14 +534,87 @@ mod tests {
     }
 
     #[test]
+    fn fencing_when_token_is_equal_or_out_of_order_rejects_without_a_journal_row() {
+        let (_directory, journal) = open_journal();
+        journal
+            .insert_received(&intent("current"), 10)
+            .expect("first");
+        for (key, token, persisted) in [("equal", 1, 1), ("delayed", 0, 1)] {
+            let stale = Intent {
+                idempotency_key: key.to_owned(),
+                fencing_token: token,
+                ..intent(key)
+            };
+            assert!(matches!(
+                journal.insert_received(&stale, 11),
+                Err(JournalError::FencingRejected {
+                    received,
+                    persisted: stored
+                }) if received == token && stored == persisted
+            ));
+            assert!(journal.load(key).expect("load stale").is_none());
+        }
+        assert_eq!(journal.scan().expect("scan").len(), 1);
+    }
+
+    #[test]
+    fn fencing_when_received_insert_fails_rolls_back_epoch_in_the_same_transaction() {
+        let (_directory, journal) = open_journal();
+        journal
+            .connection
+            .execute(
+                "CREATE TRIGGER reject_received BEFORE INSERT ON journal
+                 BEGIN SELECT RAISE(ABORT, 'injected durability failure'); END",
+                [],
+            )
+            .expect("failure trigger");
+        assert!(journal.insert_received(&intent("key"), 10).is_err());
+        assert_eq!(journal.fencing_epoch().expect("epoch"), 0);
+        assert!(journal.scan().expect("scan").is_empty());
+    }
+
+    #[test]
+    fn fencing_when_lease_is_calibrated_never_regresses_and_survives_reopen() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("agent.db");
+        {
+            let journal = Journal::open(&path).expect("open");
+            assert_eq!(journal.calibrate_fencing(1).expect("initial grant"), 0);
+            journal
+                .insert_received(&intent("first"), 10)
+                .expect("first");
+            assert_eq!(journal.calibrate_fencing(1).expect("same epoch"), 1);
+            assert_eq!(journal.calibrate_fencing(3).expect("new epoch"), 2);
+            assert!(journal.calibrate_fencing(2).is_ok());
+            assert_eq!(journal.fencing_epoch().expect("epoch"), 2);
+        }
+        let journal = Journal::open(&path).expect("reopen");
+        assert_eq!(journal.fencing_epoch().expect("persisted epoch"), 2);
+        let current = Intent {
+            idempotency_key: "current".to_owned(),
+            fencing_token: 3,
+            ..intent("current")
+        };
+        journal
+            .insert_received(&current, 11)
+            .expect("current epoch");
+        assert_eq!(journal.fencing_epoch().expect("advanced epoch"), 3);
+    }
+
+    #[test]
     fn journal_when_key_is_duplicated_rejects_second_received_row() {
         let (_directory, journal) = open_journal();
         journal.insert_received(&intent("key"), 10).expect("first");
+        let duplicate = Intent {
+            fencing_token: 2,
+            ..intent("key")
+        };
         assert!(matches!(
-            journal.insert_received(&intent("key"), 11),
+            journal.insert_received(&duplicate, 11),
             Err(JournalError::Sqlite(_))
         ));
         assert_eq!(journal.scan().expect("scan").len(), 1);
+        assert_eq!(journal.fencing_epoch().expect("rolled-back epoch"), 1);
     }
 
     #[test]
@@ -549,6 +733,46 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("schema version");
         assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(journal.fencing_epoch().expect("migrated fencing"), 1);
+    }
+
+    #[test]
+    fn journal_when_v1_is_opened_preserves_uncertainty_and_fences_old_tokens() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("agent.db");
+        {
+            let journal = Journal::open(&path).expect("create current schema");
+            journal
+                .insert_received(&intent("legacy"), 10)
+                .expect("insert");
+            journal
+                .record_before_image("legacy", &[0xa0], 11)
+                .expect("before-image");
+            journal.record_executed("legacy", 12).expect("executed");
+            journal
+                .record_uncertain("legacy", "outcome unknown", 13)
+                .expect("uncertain");
+            journal
+                .connection
+                .execute_batch(
+                    "PRAGMA user_version = 1;
+                     DROP TABLE fencing;",
+                )
+                .expect("simulate v1");
+        }
+        let journal = Journal::open(&path).expect("migrate v1");
+        let entry = journal.load("legacy").expect("load").expect("entry");
+        assert_eq!(entry.state, JournalState::Uncertain);
+        assert_eq!(entry.uncertain_reason.as_deref(), Some("outcome unknown"));
+        assert_eq!(journal.fencing_epoch().expect("migrated fencing"), 1);
+        let delayed = Intent {
+            idempotency_key: "delayed".to_owned(),
+            ..intent("delayed")
+        };
+        assert!(matches!(
+            journal.insert_received(&delayed, 14),
+            Err(JournalError::FencingRejected { .. })
+        ));
     }
 
     #[test]

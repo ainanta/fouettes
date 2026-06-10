@@ -95,6 +95,13 @@ fn response_from_json(document: &Json) -> IntentResponse {
                 .expect("uncertain reason")
                 .to_owned(),
         },
+        "rejected" => IntentResponse::Rejected {
+            intent_id,
+            reason: decoded["reason"]
+                .as_str()
+                .expect("rejection reason")
+                .to_owned(),
+        },
         status => panic!("unexpected response status {status}"),
     }
 }
@@ -144,7 +151,10 @@ fn response_shared_vectors_when_encoded_match_hex_and_round_trip() {
         );
         count += 1;
     }
-    assert_eq!(count, 3, "ACK, result, and uncertain each need a vector");
+    assert_eq!(
+        count, 4,
+        "ACK, result, uncertain, and rejected each need a vector"
+    );
 }
 
 #[test]

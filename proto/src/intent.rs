@@ -316,11 +316,19 @@ pub enum IntentResponse {
         /// Non-secret diagnostic text for human review. 供人工审查的非机密诊断文本。
         reason: String,
     },
+    /// Admission rejection before any journal write or execution.
+    /// 在任何 journal 写入或执行之前发生的准入拒收。
+    Rejected {
+        /// Intent rejected before execution. 执行前被拒收的 intent 标识。
+        intent_id: Ulid,
+        /// Non-secret admission rejection reason. 不含机密的准入拒收原因。
+        reason: String,
+    },
 }
 
 impl IntentResponse {
-    /// Summary: encodes the closed ACK/result/uncertain shape as deterministic CBOR.
-    /// 将封闭的 ACK/result/uncertain 结构编码为确定性 CBOR。
+    /// Summary: encodes the closed ACK/result/uncertain/rejected shape as deterministic CBOR.
+    /// 将封闭的 ACK/result/uncertain/rejected 结构编码为确定性 CBOR。
     /// Returns: exact response bytes; result payloads are copied without interpretation.
     /// 返回响应字节；结果载荷原样复制，不作解释。
     pub fn encode(&self) -> Result<Vec<u8>, IntentError> {
@@ -339,6 +347,11 @@ impl IntentResponse {
                 text_entry("status", Value::Text("uncertain".to_owned())),
                 text_entry("reason", Value::Text(reason.clone())),
             ],
+            Self::Rejected { intent_id, reason } => vec![
+                text_entry("intent_id", Value::Bytes(intent_id.0.to_vec())),
+                text_entry("status", Value::Text("rejected".to_owned())),
+                text_entry("reason", Value::Text(reason.clone())),
+            ],
         };
         Ok(encode(&Value::Map(entries)))
     }
@@ -346,7 +359,7 @@ impl IntentResponse {
     /// Summary: decodes one response and binds payload rules to its status discriminator.
     /// 解码一个响应，并按 status 判别值绑定载荷规则。
     /// Errors: rejects unknown statuses, missing or unknown fields, wrong types, invalid ULID
-    /// lengths, ACK payloads, and mixed result/uncertain payloads.
+    /// lengths, ACK payloads, and mixed result/uncertain/rejected payloads.
     /// 拒绝未知状态、缺失或未知字段、错误类型、非法 ULID 长度、ACK 载荷及混合响应载荷。
     pub fn decode(bytes: &[u8]) -> Result<Self, IntentError> {
         let value = decode(bytes).map_err(IntentError::Cbor)?;
@@ -385,6 +398,11 @@ impl IntentResponse {
                 (None, Some(reason)) => Ok(Self::Uncertain { intent_id, reason }),
                 (None, None) => Err(IntentError::MissingField("reason")),
                 _ => Err(IntentError::InvalidField("uncertain payload")),
+            },
+            "rejected" => match (result, reason) {
+                (None, Some(reason)) => Ok(Self::Rejected { intent_id, reason }),
+                (None, None) => Err(IntentError::MissingField("reason")),
+                _ => Err(IntentError::InvalidField("rejected payload")),
             },
             _ => Err(IntentError::InvalidField("status")),
         }

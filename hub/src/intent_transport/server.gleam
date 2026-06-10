@@ -199,6 +199,7 @@ fn handle_response(
         intent.ResponseAck(_) -> "ack"
         intent.ResponseResult(_, _) -> "result"
         intent.ResponseUncertain(_, _) -> "uncertain"
+        intent.ResponseRejected(_, _) -> "rejected"
       }
       case
         response_store.record(

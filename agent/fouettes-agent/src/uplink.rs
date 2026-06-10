@@ -56,7 +56,7 @@ pub async fn run(
     )
     .map_err(|error| error.to_string())?;
     loop {
-        if let Err(error) = run_connection(
+        let outcome = run_connection(
             &config,
             tls_config.clone(),
             server_name.clone(),
@@ -64,9 +64,20 @@ pub async fn run(
             state_machine,
             &mut pending_responses,
         )
-        .await
-        {
+        .await;
+        state_machine.on_connection_lost();
+        if let Err(error) = outcome {
             warn!(event = "agent.connection.closed", error);
+        }
+        let drained = state_machine.drain().map_err(|error| error.to_string())?;
+        for work in drained {
+            info!(
+                event = "agent.partition.drained",
+                intent_id = %work.intent_id,
+                state = work.state.as_str(),
+                responses = work.responses.len(),
+            );
+            pending_responses.extend(work.responses);
         }
         let delay_ms = backoff
             .next_delay_ms(rand::random::<f64>())
@@ -163,6 +174,9 @@ async fn receive_messages(
                 fencing_token,
                 expires_at,
             } => {
+                state_machine
+                    .on_lease_grant(fencing_token)
+                    .map_err(|error| error.to_string())?;
                 backoff.reset();
                 info!(event = "agent.lease.granted", fencing_token, expires_at,);
                 flush_responses(writer, pending_responses).await?;
@@ -211,12 +225,14 @@ where
     let intent_id = match &response {
         IntentResponse::Ack { intent_id }
         | IntentResponse::Result { intent_id, .. }
-        | IntentResponse::Uncertain { intent_id, .. } => *intent_id,
+        | IntentResponse::Uncertain { intent_id, .. }
+        | IntentResponse::Rejected { intent_id, .. } => *intent_id,
     };
     let status = match &response {
         IntentResponse::Ack { .. } => "ack",
         IntentResponse::Result { .. } => "result",
         IntentResponse::Uncertain { .. } => "uncertain",
+        IntentResponse::Rejected { .. } => "rejected",
     };
     send_message(writer, AgentUplink::IntentResponse(response)).await?;
     info!(event = "agent.response.sent", intent_id = %intent_id, status);

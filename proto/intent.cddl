@@ -29,8 +29,8 @@ saga = {
   compensation: [+ text],
 }
 
-; NOTE: agent-to-hub response; exactly one of the three closed shapes is valid. Agent 返回 hub 的响应；三种封闭结构必须且只能匹配一种。
-intent-response = intent-ack / intent-result / intent-uncertain
+; NOTE: agent-to-hub response; exactly one of the four closed shapes is valid. Agent 返回 hub 的响应；四种封闭结构必须且只能匹配一种。
+intent-response = intent-ack / intent-result / intent-uncertain / intent-rejected
 
 intent-ack = {
   ; NOTE: identifier of the acknowledged intent. 被确认 intent 的标识。
@@ -54,6 +54,15 @@ intent-uncertain = {
   ; NOTE: terminal uncertainty discriminator; automatic compensation must stop. 不确定终态判别值；必须停止自动补偿。
   status: "uncertain",
   ; NOTE: diagnostic text for human review, not a secret-bearing execution log. 供人工审查的诊断文本，不得携带机密执行日志。
+  reason: text,
+}
+
+intent-rejected = {
+  ; NOTE: identifier of the intent rejected before journal insertion or execution. 在 journal 插入或执行前被拒收的 intent 标识。
+  intent_id: bytes .size 16,
+  ; NOTE: admission rejection discriminator; this is not execution uncertainty. 准入拒收判别值；这不表示执行结果不确定。
+  status: "rejected",
+  ; NOTE: non-secret fencing or partition rejection reason. 不含机密的 fencing 或分区拒收原因。
   reason: text,
 }
 
@@ -87,6 +96,6 @@ intent-envelope = {
 intent-response-envelope = {
   ; NOTE: closed agent-to-hub response discriminator. 封闭的 agent→Hub 响应判别值。
   type: "intent_response",
-  ; NOTE: one complete deterministic-CBOR ACK, result, or uncertain response. 一个完整的确定性 CBOR ACK、result 或 uncertain 响应。
+  ; NOTE: one complete deterministic-CBOR ACK, result, uncertain, or rejected response. 一个完整的确定性 CBOR ACK、result、uncertain 或 rejected 响应。
   response: bytes,
 }

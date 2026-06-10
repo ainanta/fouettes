@@ -1,11 +1,13 @@
 //! Durable Intent execution and startup recovery orchestration.
 //! 持久 Intent 执行与启动恢复编排。
 
+use std::cell::Cell;
 use std::error::Error;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fouettes_agent_core::journal::{JournalState, RecoveryAction};
+use fouettes_agent_core::partition::LinkMode;
 use fouettes_proto::{Intent, IntentError, IntentResponse, Ulid};
 use tracing::info;
 
@@ -116,6 +118,7 @@ pub struct StateMachine<B, E, C> {
     before_images: B,
     executor: E,
     clock: C,
+    link_mode: Cell<LinkMode>,
 }
 
 /// Summary: concrete production state machine with the current execution stubs.
@@ -136,7 +139,31 @@ where
             before_images,
             executor,
             clock,
+            link_mode: Cell::new(LinkMode::Draining),
         }
+    }
+
+    /// Summary: calibrates fencing from a lease grant before admitting new work.
+    /// 根据租约授予校准 fencing，之后才准入新工作。
+    /// Side effects: durably raises the local admission floor without ever lowering it.
+    /// 副作用：持久提升本地准入下界，绝不降低该值。
+    pub fn on_lease_grant(&self, hub_epoch: u64) -> Result<(), StateMachineError> {
+        let persisted = self.journal.calibrate_fencing(hub_epoch)?;
+        self.link_mode.set(self.link_mode.get().on_lease_granted());
+        info!(
+            event = "agent.fencing.calibrated",
+            hub_epoch,
+            persisted_epoch = persisted,
+        );
+        Ok(())
+    }
+
+    /// Summary: enters draining and disables new Intent admission and saga retries.
+    /// 进入 draining，禁止新 Intent 准入与 saga 重试。
+    pub fn on_connection_lost(&self) {
+        self.link_mode
+            .set(self.link_mode.get().on_connection_lost());
+        info!(event = "agent.partition.draining");
     }
 
     /// Summary: durably records new work or deduplicates an identical existing Intent.
@@ -171,17 +198,32 @@ where
                 disposition,
             });
         }
-        self.journal.insert_received(
-            intent,
-            self.clock.now_ms().map_err(StateMachineError::Clock)?,
-        )?;
-        crash_injection::after_commit(JournalState::Received, intent.intent_id);
-        Ok(Receipt {
-            response: IntentResponse::Ack {
-                intent_id: intent.intent_id,
-            },
-            disposition: ReceiveDisposition::Advance,
-        })
+        if !self.link_mode.get().can_start_intent() {
+            return Ok(rejected(
+                intent,
+                "uplink is draining; new Intents are prohibited".to_owned(),
+            ));
+        }
+        let timestamp = self.clock.now_ms().map_err(StateMachineError::Clock)?;
+        match self.journal.insert_received(intent, timestamp) {
+            Ok(()) => {
+                crash_injection::after_commit(JournalState::Received, intent.intent_id);
+                Ok(Receipt {
+                    response: IntentResponse::Ack {
+                        intent_id: intent.intent_id,
+                    },
+                    disposition: ReceiveDisposition::Advance,
+                })
+            }
+            Err(JournalError::FencingRejected {
+                received,
+                persisted,
+            }) => Ok(rejected(
+                intent,
+                format!("fencing token {received} is not newer than persisted epoch {persisted}"),
+            )),
+            Err(error) => Err(StateMachineError::Journal(error)),
+        }
     }
 
     /// Summary: advances one acknowledged row or returns its terminal cached response.
@@ -201,14 +243,36 @@ where
         }
     }
 
+    /// Summary: completes only non-terminal accepted work while disconnected.
+    /// 断链期间仅完成已接收的非终态工作。
+    /// Invariants: terminal rows are not requeued, no new Intent is admitted, and saga retries
+    /// remain disabled by the draining policy. 终态行不重复排队，不准入新 Intent，
+    /// saga 重试仍由 draining 策略禁止。
+    pub fn drain(&self) -> Result<Vec<RecoveredWork>, StateMachineError> {
+        self.recover_entries(false)
+    }
+
     /// Summary: scans all rows and applies state- and idempotency-specific recovery.
     /// 扫描所有行并应用按状态与幂等性区分的恢复决策。
     /// Invariants: cached terminal rows never invoke the executor; uncertainty is never auto-cleared.
     /// 缓存终态行绝不调用 executor；uncertain 绝不自动清除。
     pub fn recover(&self) -> Result<Vec<RecoveredWork>, StateMachineError> {
+        self.recover_entries(true)
+    }
+
+    fn recover_entries(
+        &self,
+        include_terminal: bool,
+    ) -> Result<Vec<RecoveredWork>, StateMachineError> {
         let mut recovered = Vec::new();
         for entry in self.journal.scan()? {
             let state = entry.state;
+            if !self.link_mode.get().can_finish_received()
+                || (!include_terminal
+                    && matches!(state, JournalState::Result | JournalState::Uncertain))
+            {
+                continue;
+            }
             let intent_id = entry.intent.intent_id;
             let responses = match state.recovery_action(entry.intent.idempotent) {
                 RecoveryAction::Resume => {
@@ -313,6 +377,16 @@ where
     }
 }
 
+fn rejected(intent: &Intent, reason: String) -> Receipt {
+    Receipt {
+        response: IntentResponse::Rejected {
+            intent_id: intent.intent_id,
+            reason,
+        },
+        disposition: ReceiveDisposition::Complete,
+    }
+}
+
 fn cached_result(entry: &JournalEntry) -> Result<IntentResponse, StateMachineError> {
     if entry.state != JournalState::Result {
         return Err(StateMachineError::InvalidEntry);
@@ -404,8 +478,6 @@ impl From<IntentError> for StateMachineError {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-
     use fouettes_proto::{decode, encode, Saga, Value};
     use rusqlite::params;
     use tempfile::TempDir;
@@ -490,6 +562,7 @@ mod tests {
             },
             FixedClock,
         );
+        machine.on_lease_grant(1).expect("initial lease");
         (directory, machine)
     }
 
@@ -767,6 +840,106 @@ mod tests {
         assert!(matches!(
             machine.receive(&conflicting),
             Err(StateMachineError::DuplicateKeyConflict)
+        ));
+    }
+
+    #[test]
+    fn receive_when_tokens_are_equal_or_delayed_rejects_without_execution() {
+        let (_directory, machine) = machine();
+        receive(&machine, &intent());
+        for (key, token) in [("equal", 1), ("delayed", 0)] {
+            let stale = Intent {
+                intent_id: Ulid::from_bytes([8; 16]),
+                idempotency_key: key.to_owned(),
+                fencing_token: token,
+                ..intent()
+            };
+            let receipt = machine.receive(&stale).expect("rejection response");
+            assert_eq!(receipt.disposition, ReceiveDisposition::Complete);
+            assert!(matches!(
+                receipt.response,
+                IntentResponse::Rejected { reason, .. }
+                    if reason.contains("fencing token")
+            ));
+            assert!(machine.journal.load(key).expect("load rejected").is_none());
+        }
+        assert_eq!(machine.executor.calls.get(), 0);
+        machine.advance("key").expect("accepted result");
+        assert_eq!(machine.executor.calls.get(), 1);
+    }
+
+    #[test]
+    fn drain_when_connection_is_lost_rejects_new_work_and_finishes_received_work() {
+        let (_directory, machine) = machine();
+        receive(&machine, &intent());
+        machine.on_connection_lost();
+
+        let duplicate = machine.receive(&intent()).expect("existing work");
+        assert_eq!(duplicate.disposition, ReceiveDisposition::Advance);
+        let new_work = Intent {
+            intent_id: Ulid::from_bytes([9; 16]),
+            idempotency_key: "new".to_owned(),
+            fencing_token: 2,
+            ..intent()
+        };
+        let rejection = machine.receive(&new_work).expect("draining rejection");
+        assert_eq!(rejection.disposition, ReceiveDisposition::Complete);
+        assert!(matches!(
+            rejection.response,
+            IntentResponse::Rejected { reason, .. } if reason.contains("draining")
+        ));
+        assert!(machine.journal.load("new").expect("load new").is_none());
+        assert!(!machine.link_mode.get().can_retry_saga());
+
+        let drained = machine.drain().expect("drain accepted work");
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].responses.len(), 2);
+        assert!(matches!(
+            drained[0].responses[1],
+            IntentResponse::Result { .. }
+        ));
+        assert_eq!(machine.executor.calls.get(), 1);
+        assert!(machine.drain().expect("terminal drain").is_empty());
+        assert_eq!(machine.executor.calls.get(), 1);
+    }
+
+    #[test]
+    fn receive_when_reconnected_uses_hub_epoch_without_regressing_to_old_work() {
+        let (_directory, machine) = machine();
+        receive(&machine, &intent());
+        machine.on_connection_lost();
+        machine.on_lease_grant(2).expect("reconnect grant");
+
+        let delayed = Intent {
+            intent_id: Ulid::from_bytes([10; 16]),
+            idempotency_key: "delayed".to_owned(),
+            fencing_token: 1,
+            ..intent()
+        };
+        assert!(matches!(
+            machine
+                .receive(&delayed)
+                .expect("delayed rejection")
+                .response,
+            IntentResponse::Rejected { .. }
+        ));
+        let current = Intent {
+            intent_id: Ulid::from_bytes([11; 16]),
+            idempotency_key: "current".to_owned(),
+            fencing_token: 2,
+            ..intent()
+        };
+        receive(&machine, &current);
+        assert_eq!(machine.journal.fencing_epoch().expect("epoch"), 2);
+        let equal = Intent {
+            intent_id: Ulid::from_bytes([12; 16]),
+            idempotency_key: "equal".to_owned(),
+            fencing_token: 2,
+            ..intent()
+        };
+        assert!(matches!(
+            machine.receive(&equal).expect("equal rejection").response,
+            IntentResponse::Rejected { .. }
         ));
     }
 }

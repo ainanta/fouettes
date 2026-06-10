@@ -61,6 +61,9 @@ pub type IntentResponse {
   ResponseResult(intent_id: BitArray, result: BitArray)
   /// Terminal uncertainty requiring human review. 需要人工审查的不确定终态。
   ResponseUncertain(intent_id: BitArray, reason: String)
+  /// Admission rejection before journal insertion or execution.
+  /// 在 journal 插入或执行之前发生的准入拒收。
+  ResponseRejected(intent_id: BitArray, reason: String)
 }
 
 /// Summary: Intent and response construction or serialization rejection categories.
@@ -105,8 +108,8 @@ pub fn encode(message: Intent) -> Result(BitArray, IntentError) {
   )
 }
 
-/// Summary: encodes one closed ACK/result/uncertain response as deterministic CBOR.
-/// 将一个封闭的 ACK/result/uncertain 响应编码为确定性 CBOR。
+/// Summary: encodes one closed ACK/result/uncertain/rejected response as deterministic CBOR.
+/// 将一个封闭的 ACK/result/uncertain/rejected 响应编码为确定性 CBOR。
 /// Returns: exact response bytes; result payloads are copied without interpretation.
 /// 返回响应字节；结果载荷原样复制，不作解释。
 /// Errors: rejects identifiers not exactly 16 bytes long.
@@ -127,6 +130,11 @@ pub fn encode_response(
     ResponseUncertain(intent_id:, reason:) -> #(intent_id, [
       #(cbor.Text("intent_id"), cbor.Bytes(intent_id)),
       #(cbor.Text("status"), cbor.Text("uncertain")),
+      #(cbor.Text("reason"), cbor.Text(reason)),
+    ])
+    ResponseRejected(intent_id:, reason:) -> #(intent_id, [
+      #(cbor.Text("intent_id"), cbor.Bytes(intent_id)),
+      #(cbor.Text("status"), cbor.Text("rejected")),
       #(cbor.Text("reason"), cbor.Text(reason)),
     ])
   }
@@ -207,7 +215,7 @@ type ResponseFields {
 /// Summary: decodes one response and binds payload rules to its status discriminator.
 /// 解码一个响应，并按 status 判别值绑定载荷规则。
 /// Errors: rejects unknown statuses, missing or unknown fields, wrong types, invalid ULID
-/// lengths, ACK payloads, and mixed result/uncertain payloads.
+/// lengths, ACK payloads, and mixed result/uncertain/rejected payloads.
 /// 拒绝未知状态、缺失或未知字段、错误类型、非法 ULID 长度、ACK 载荷及混合响应载荷。
 pub fn decode_response(bytes: BitArray) -> Result(IntentResponse, IntentError) {
   use value <- result.try(cbor.decode(bytes) |> result.map_error(CborError))
@@ -237,6 +245,12 @@ pub fn decode_response(bytes: BitArray) -> Result(IntentResponse, IntentError) {
             None, Some(reason) -> Ok(ResponseUncertain(intent_id:, reason:))
             None, None -> Error(MissingField(name: "reason"))
             _, _ -> Error(InvalidField(name: "uncertain payload"))
+          }
+        "rejected" ->
+          case fields.result, fields.reason {
+            None, Some(reason) -> Ok(ResponseRejected(intent_id:, reason:))
+            None, None -> Error(MissingField(name: "reason"))
+            _, _ -> Error(InvalidField(name: "rejected payload"))
           }
         _ -> Error(InvalidField(name: "status"))
       }

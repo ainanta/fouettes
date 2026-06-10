@@ -24,8 +24,8 @@ pub const INTENT_VISIBLE_FIELDS: [&str; 10] = [
 /// Intent 内可见的嵌套 saga 字段。
 pub const SAGA_VISIBLE_FIELDS: [&str; 2] = ["step", "compensation"];
 
-/// Summary: union of fields visible in ACK, result, and uncertain responses.
-/// ACK、result 与 uncertain 响应中可见字段的并集。
+/// Summary: union of fields visible in ACK, result, uncertain, and rejected responses.
+/// ACK、result、uncertain 与 rejected 响应中可见字段的并集。
 pub const INTENT_RESPONSE_VISIBLE_FIELDS: [&str; 4] = ["intent_id", "status", "result", "reason"];
 
 /// Summary: union of fields visible in agent lease and response envelopes.

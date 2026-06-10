@@ -1,0 +1,10 @@
+{
+  "description": "rejected 包含执行前的 fencing 拒收原因。",
+  "message": "response",
+  "decoded": {
+    "intent_id": "4000000000BAJW6F0FY3GQX0CS",
+    "status": "rejected",
+    "reason": "stale fencing token"
+  },
+  "hex": "a366726561736f6e737374616c652066656e63696e6720746f6b656e667374617475736872656a656374656469696e74656e745f6964508000000000005aa5c33c0ff0e17e8199"
+}

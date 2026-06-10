@@ -43,13 +43,8 @@ type ResultVector {
   )
 }
 
-type UncertainVector {
-  UncertainVector(
-    intent_id: String,
-    status: String,
-    reason: String,
-    hex: String,
-  )
+type ReasonVector {
+  ReasonVector(intent_id: String, status: String, reason: String, hex: String)
 }
 
 const crockford_alphabet = [
@@ -184,7 +179,7 @@ fn result_vector_decoder() -> Decoder(ResultVector) {
   ))
 }
 
-fn uncertain_vector_decoder() -> Decoder(UncertainVector) {
+fn reason_vector_decoder() -> Decoder(ReasonVector) {
   use decoded <- decode.field("decoded", {
     use intent_id <- decode.field("intent_id", decode.string)
     use status <- decode.field("status", decode.string)
@@ -192,7 +187,7 @@ fn uncertain_vector_decoder() -> Decoder(UncertainVector) {
     decode.success(#(intent_id, status, reason))
   })
   use hex <- decode.field("hex", decode.string)
-  decode.success(UncertainVector(
+  decode.success(ReasonVector(
     intent_id: decoded.0,
     status: decoded.1,
     reason: decoded.2,
@@ -229,7 +224,7 @@ pub fn response_shared_vectors_when_encoded_match_hex_and_round_trip_test() {
   assert intent.decode_response(result_expected) == Ok(result_response)
 
   let uncertain =
-    load_vector("response-uncertain.json", uncertain_vector_decoder())
+    load_vector("response-uncertain.json", reason_vector_decoder())
   assert uncertain.status == "uncertain"
   let uncertain_id = ulid_bytes(uncertain.intent_id)
   let assert Ok(uncertain_expected) = cbor_vectors.hex_decode(uncertain.hex)
@@ -238,6 +233,16 @@ pub fn response_shared_vectors_when_encoded_match_hex_and_round_trip_test() {
   let assert Ok(uncertain_encoded) = intent.encode_response(uncertain_response)
   assert uncertain_encoded == uncertain_expected
   assert intent.decode_response(uncertain_expected) == Ok(uncertain_response)
+
+  let rejected = load_vector("response-rejected.json", reason_vector_decoder())
+  assert rejected.status == "rejected"
+  let rejected_id = ulid_bytes(rejected.intent_id)
+  let assert Ok(rejected_expected) = cbor_vectors.hex_decode(rejected.hex)
+  let rejected_response =
+    intent.ResponseRejected(intent_id: rejected_id, reason: rejected.reason)
+  let assert Ok(rejected_encoded) = intent.encode_response(rejected_response)
+  assert rejected_encoded == rejected_expected
+  assert intent.decode_response(rejected_expected) == Ok(rejected_response)
 }
 
 fn minimal_intent() -> intent.Intent {

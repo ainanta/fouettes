@@ -233,6 +233,41 @@ pub fn response_when_node_does_not_match_target_rejects_test() {
   })
 }
 
+pub fn rejected_response_when_recorded_skips_terminal_storage_and_uncertainty_test() {
+  with_store(fn(store) {
+    append_intent(store, "goal-rejected", "key-rejected", 13)
+    let assert Ok(Nil) =
+      response.record(
+        store:,
+        response: intent.ResponseRejected(<<13, 0:120>>, "stale fencing token"),
+        node_name: "web",
+        actor: "node-fingerprint",
+        received_at: 100,
+        occurred_at: "2026-11-15T00:00:00.000Z",
+      )
+    let assert Ok([0]) =
+      sqlight.query(
+        "SELECT COUNT(*) FROM intent_responses",
+        on: connection.connection(store),
+        with: [],
+        expecting: decode.at([0], decode.int),
+      )
+    let assert Ok([0]) =
+      sqlight.query(
+        "SELECT COUNT(*) FROM audit WHERE action = 'intent.uncertain'",
+        on: connection.connection(store),
+        with: [],
+        expecting: decode.at([0], decode.int),
+      )
+    let assert Ok(True) =
+      response.is_automatic_compensation_allowed(
+        store:,
+        goal_id: "goal-rejected",
+      )
+    Nil
+  })
+}
+
 fn audit_row_decoder() -> decode.Decoder(#(String, String, String)) {
   use action <- decode.subfield([0], decode.string)
   use severity <- decode.subfield([1], decode.string)

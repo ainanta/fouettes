@@ -42,9 +42,9 @@ type Terminal {
 /// Params: actor is the authenticated Agent fingerprint; node_name is its certificate identity;
 /// both timestamps are injected. actor 为已认证 Agent 指纹；node_name 为其证书身份；
 /// 两个时间值均由调用方注入。
-/// Invariants: ACK is validated but transient; identical terminal replays succeed without
-/// duplicate audit; a different terminal for the same Intent is rejected.
-/// 不变量：ACK 经校验但不持久化；相同终态重报成功且不重复审计；
+/// Invariants: ACK and admission rejection are validated but transient; identical terminal
+/// replays succeed without duplicate audit; a different terminal for the same Intent is rejected.
+/// 不变量：ACK 与准入拒收经校验但不持久化；相同终态重报成功且不重复审计；
 /// 同一 Intent 的不同终态一律拒绝。
 pub fn record(
   store store: Store,
@@ -98,6 +98,7 @@ fn record_in_transaction(
   use _ <- result.try(require_response_node(work_order, node_name))
   case response {
     intent.ResponseAck(_) -> Ok(Nil)
+    intent.ResponseRejected(_, _) -> Ok(Nil)
     intent.ResponseResult(_, result) ->
       record_terminal(
         store,
@@ -344,6 +345,7 @@ fn response_intent_id(response: intent.IntentResponse) -> BitArray {
     intent.ResponseAck(intent_id) -> intent_id
     intent.ResponseResult(intent_id, _) -> intent_id
     intent.ResponseUncertain(intent_id, _) -> intent_id
+    intent.ResponseRejected(intent_id, _) -> intent_id
   }
 }
 

@@ -4,6 +4,7 @@
 use std::fmt;
 
 pub mod journal;
+pub mod partition;
 
 // NOTE: layering: agent-core depends on proto; the reverse direction is forbidden. 分层：agent-core 依赖 proto，禁止反向依赖。
 pub use fouettes_proto as proto;

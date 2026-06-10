@@ -359,6 +359,42 @@ class AgentIntentTest(unittest.TestCase):
         agent_result = self.agent_query("SELECT result FROM journal")[0][0]
         self.assertEqual(hub_result, agent_result)
 
+    def test_intent_when_same_epoch_has_new_key_returns_rejected_without_execution(
+        self,
+    ):
+        self.start_agent()
+        self.seed_verb()
+        self.trigger_twrite()
+        self.wait_for(
+            lambda: '"status":"result"' in self.agent_log(),
+            "first Intent result",
+        )
+
+        self.trigger_twrite()
+        self.wait_for(
+            lambda: (
+                '"status":"rejected"' in self.agent_log()
+                and "Agent response received: rejected" in self.hub_log()
+            ),
+            "same-epoch rejection returned to Hub",
+        )
+        responses = [
+            json.loads(line)
+            for line in self.agent_log().splitlines()
+            if "agent.response.sent" in line
+        ]
+        rejected = [
+            response
+            for response in responses
+            if response["fields"]["status"] == "rejected"
+        ]
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(self.agent_query("SELECT COUNT(*) FROM journal")[0][0], 1)
+        self.assertEqual(self.agent_query("SELECT epoch FROM fencing")[0][0], 1)
+        self.assertEqual(
+            self.query("SELECT COUNT(*) FROM intent_responses").fetchone()[0], 1
+        )
+
     def assert_crash_recovery(
         self,
         state,
