@@ -29,8 +29,8 @@ saga = {
   compensation: [+ text],
 }
 
-; NOTE: agent-to-hub response; exactly one of the four closed shapes is valid. Agent 返回 hub 的响应；四种封闭结构必须且只能匹配一种。
-intent-response = intent-ack / intent-result / intent-uncertain / intent-rejected
+; NOTE: agent-to-hub response; exactly one of the five closed shapes is valid. Agent 返回 hub 的响应；五种封闭结构必须且只能匹配一种。
+intent-response = intent-ack / intent-result / intent-failure / intent-uncertain / intent-rejected
 
 intent-ack = {
   ; NOTE: identifier of the acknowledged intent. 被确认 intent 的标识。
@@ -46,6 +46,22 @@ intent-result = {
   status: "result",
   ; NOTE: original result CBOR bytes, including cached results; never decoded or re-encoded here. 原始结果 CBOR 字节，包括缓存结果；此处不解码或重编码。
   result: bytes,
+}
+
+intent-failure = {
+  ; NOTE: identifier of the failed intent. 失败 intent 的标识。
+  intent_id: bytes .size 16,
+  ; NOTE: definitive execution failure discriminator, distinct from uncertainty. 确定的执行失败判别值，与不确定态严格区分。
+  status: "failure",
+  ; NOTE: structured non-secret diagnostics cached for identical terminal replay. 缓存并用于相同终态重报的结构化非机密诊断。
+  error: execution-error,
+}
+
+execution-error = {
+  ; NOTE: stable non-empty failure code. 稳定非空失败代码。
+  code: text,
+  ; NOTE: non-secret diagnostic text, possibly empty. 非机密诊断文本，可为空。
+  message: text,
 }
 
 intent-uncertain = {
@@ -67,7 +83,7 @@ intent-rejected = {
 }
 
 ; NOTE: every transport frame has a four-byte big-endian body length and at most 1 MiB of CBOR. 每个传输帧使用四字节大端 body 长度，CBOR 最多 1 MiB。
-agent-uplink = lease-request / intent-response-envelope
+agent-uplink = lease-request / intent-response-envelope / executor-event-envelope
 hub-downlink = lease-grant / intent-envelope
 
 lease-request = {
@@ -96,6 +112,17 @@ intent-envelope = {
 intent-response-envelope = {
   ; NOTE: closed agent-to-hub response discriminator. 封闭的 agent→Hub 响应判别值。
   type: "intent_response",
-  ; NOTE: one complete deterministic-CBOR ACK, result, uncertain, or rejected response. 一个完整的确定性 CBOR ACK、result、uncertain 或 rejected 响应。
+  ; NOTE: one complete deterministic-CBOR ACK, result, failure, uncertain, or rejected response. 一个完整的确定性 CBOR ACK、result、failure、uncertain 或 rejected 响应。
   response: bytes,
+}
+
+executor-event-envelope = {
+  ; NOTE: closed executor lifecycle event discriminator. 封闭的 executor 生命周期事件判别值。
+  type: "executor_event",
+  ; NOTE: stable configured executor kind, never a command line. 配置的稳定 executor 种类，不是命令行。
+  executor: text,
+  ; NOTE: only critical lifecycle categories are reportable. 仅允许上报关键生命周期类别。
+  event: "registration_rejected" / "restart_exhausted",
+  ; NOTE: non-secret diagnostic without arguments or execution payload. 不含参数或执行载荷的非机密诊断。
+  reason: text,
 }

@@ -6,13 +6,15 @@ use std::error::Error;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use fouettes_agent_core::journal::{JournalState, RecoveryAction};
 use fouettes_agent_core::partition::LinkMode;
-use fouettes_proto::{Intent, IntentError, IntentResponse, Ulid};
+use fouettes_proto::{Intent, IntentError, IntentResponse, ResultOutcome, Ulid};
 use tracing::info;
 
 use crate::crash_injection;
 use crate::journal::{Journal, JournalEntry, JournalError};
+use crate::supervisor::ExecutorSupervisor;
 
 const UNCERTAIN_REASON: &str = "non-idempotent execution outcome is unknown after interruption";
 
@@ -28,15 +30,18 @@ pub trait BeforeImageCapture {
 
 /// Summary: executes an Intent only after its executed state is durable.
 /// 仅在 executed 状态持久化后执行 Intent。
+/// Returns: a definitive success or failure suitable for durable terminal caching.
+/// 返回适合持久化终态缓存的确定成功或失败。
+#[async_trait(?Send)]
 pub trait IntentExecutor {
-    /// Summary: returns original result CBOR bytes for one execution attempt.
-    /// 返回一次执行尝试的原始结果 CBOR 字节。
-    fn execute(&self, intent: &Intent, before_image: &[u8]) -> Result<Vec<u8>, String>;
+    /// Summary: returns the outcome of one execution attempt without blocking the runtime.
+    /// 返回一次执行尝试的结果，不阻塞异步运行时。
+    async fn execute(&self, intent: &Intent, before_image: &[u8]) -> ResultOutcome;
 }
 
 /// Summary: injects Unix milliseconds into journal transitions.
 /// 向 journal 状态迁移注入 Unix 毫秒时间。
-pub trait Clock {
+pub trait Clock: Send + Sync {
     /// Summary: returns the current Unix time in milliseconds.
     /// 返回当前 Unix 毫秒时间。
     fn now_ms(&self) -> Result<u64, String>;
@@ -62,16 +67,6 @@ pub struct EmptyMapBeforeImage;
 
 impl BeforeImageCapture for EmptyMapBeforeImage {
     fn capture(&self, _intent: &Intent) -> Result<Vec<u8>, String> {
-        Ok(vec![0xa0])
-    }
-}
-
-/// Summary: executor stub returning an empty CBOR map without external effects.
-/// executor 桩，返回空 CBOR map，不产生外部副作用。
-pub struct EmptyMapExecutor;
-
-impl IntentExecutor for EmptyMapExecutor {
-    fn execute(&self, _intent: &Intent, _before_image: &[u8]) -> Result<Vec<u8>, String> {
         Ok(vec![0xa0])
     }
 }
@@ -121,9 +116,9 @@ pub struct StateMachine<B, E, C> {
     link_mode: Cell<LinkMode>,
 }
 
-/// Summary: concrete production state machine with the current execution stubs.
-/// 使用当前执行桩的具体生产状态机。
-pub type AgentStateMachine = StateMachine<EmptyMapBeforeImage, EmptyMapExecutor, SystemClock>;
+/// Summary: concrete production state machine with supervised child execution.
+/// 使用受监管子进程执行的具体生产状态机。
+pub type AgentStateMachine = StateMachine<EmptyMapBeforeImage, ExecutorSupervisor, SystemClock>;
 
 impl<B, E, C> StateMachine<B, E, C>
 where
@@ -230,14 +225,17 @@ where
     /// 推进一条已确认行，或返回其缓存的终态响应。
     /// Returns: original result bytes or persistent uncertainty over the existing response channel.
     /// 通过现有响应通道返回原始结果字节或持久化 uncertain。
-    pub fn advance(&self, idempotency_key: &str) -> Result<IntentResponse, StateMachineError> {
+    pub async fn advance(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<IntentResponse, StateMachineError> {
         let entry = self
             .journal
             .load(idempotency_key)?
             .ok_or(StateMachineError::MissingEntry)?;
         match entry.state {
-            JournalState::Received | JournalState::BeforeImage => self.resume_entry(entry),
-            JournalState::Executed => self.resolve_executed(entry),
+            JournalState::Received | JournalState::BeforeImage => self.resume_entry(entry).await,
+            JournalState::Executed => self.resolve_executed(entry).await,
             JournalState::Result => cached_result(&entry),
             JournalState::Uncertain => cached_uncertain(&entry),
         }
@@ -248,19 +246,19 @@ where
     /// Invariants: terminal rows are not requeued, no new Intent is admitted, and saga retries
     /// remain disabled by the draining policy. 终态行不重复排队，不准入新 Intent，
     /// saga 重试仍由 draining 策略禁止。
-    pub fn drain(&self) -> Result<Vec<RecoveredWork>, StateMachineError> {
-        self.recover_entries(false)
+    pub async fn drain(&self) -> Result<Vec<RecoveredWork>, StateMachineError> {
+        self.recover_entries(false).await
     }
 
     /// Summary: scans all rows and applies state- and idempotency-specific recovery.
     /// 扫描所有行并应用按状态与幂等性区分的恢复决策。
     /// Invariants: cached terminal rows never invoke the executor; uncertainty is never auto-cleared.
     /// 缓存终态行绝不调用 executor；uncertain 绝不自动清除。
-    pub fn recover(&self) -> Result<Vec<RecoveredWork>, StateMachineError> {
-        self.recover_entries(true)
+    pub async fn recover(&self) -> Result<Vec<RecoveredWork>, StateMachineError> {
+        self.recover_entries(true).await
     }
 
-    fn recover_entries(
+    async fn recover_entries(
         &self,
         include_terminal: bool,
     ) -> Result<Vec<RecoveredWork>, StateMachineError> {
@@ -280,11 +278,11 @@ where
                     if state == JournalState::Received {
                         responses.push(IntentResponse::Ack { intent_id });
                     }
-                    responses.push(self.resume_entry(entry)?);
+                    responses.push(self.resume_entry(entry).await?);
                     responses
                 }
                 RecoveryAction::ReplayExecuted | RecoveryAction::MarkUncertain => {
-                    vec![self.resolve_executed(entry)?]
+                    vec![self.resolve_executed(entry).await?]
                 }
                 RecoveryAction::ReportCachedResult => vec![cached_result(&entry)?],
                 RecoveryAction::ReportUncertain => vec![cached_uncertain(&entry)?],
@@ -298,15 +296,21 @@ where
         Ok(recovered)
     }
 
-    fn resolve_executed(&self, entry: JournalEntry) -> Result<IntentResponse, StateMachineError> {
+    async fn resolve_executed(
+        &self,
+        entry: JournalEntry,
+    ) -> Result<IntentResponse, StateMachineError> {
         if entry.intent.idempotent {
-            self.execute_and_record_result(entry)
+            self.execute_and_record_result(entry).await
         } else {
             self.mark_uncertain(entry)
         }
     }
 
-    fn resume_entry(&self, mut entry: JournalEntry) -> Result<IntentResponse, StateMachineError> {
+    async fn resume_entry(
+        &self,
+        mut entry: JournalEntry,
+    ) -> Result<IntentResponse, StateMachineError> {
         let intent_id = entry.intent.intent_id;
         if entry.state == JournalState::Received {
             let before_image = self
@@ -330,10 +334,10 @@ where
             self.clock.now_ms().map_err(StateMachineError::Clock)?,
         )?;
         entry.state = JournalState::Executed;
-        self.execute_and_record_result(entry)
+        self.execute_and_record_result(entry).await
     }
 
-    fn execute_and_record_result(
+    async fn execute_and_record_result(
         &self,
         entry: JournalEntry,
     ) -> Result<IntentResponse, StateMachineError> {
@@ -345,19 +349,27 @@ where
             .before_image
             .as_deref()
             .ok_or(StateMachineError::InvalidEntry)?;
-        let result = self
-            .executor
-            .execute(&entry.intent, before_image)
-            .map_err(StateMachineError::Execution)?;
+        let outcome = self.executor.execute(&entry.intent, before_image).await;
         info!(event = "agent.executor.completed", %intent_id);
         crash_injection::after_commit(JournalState::Executed, intent_id);
-        self.journal.record_result(
-            &entry.intent.idempotency_key,
-            &result,
-            self.clock.now_ms().map_err(StateMachineError::Clock)?,
-        )?;
+        let timestamp = self.clock.now_ms().map_err(StateMachineError::Clock)?;
+        let response = match outcome {
+            ResultOutcome::Success { output } => {
+                self.journal
+                    .record_result(&entry.intent.idempotency_key, &output, timestamp)?;
+                IntentResponse::Result {
+                    intent_id,
+                    result: output,
+                }
+            }
+            ResultOutcome::Failure { error } => {
+                self.journal
+                    .record_failure(&entry.intent.idempotency_key, &error, timestamp)?;
+                IntentResponse::Failure { intent_id, error }
+            }
+        };
         crash_injection::after_commit(JournalState::Result, intent_id);
-        Ok(IntentResponse::Result { intent_id, result })
+        Ok(response)
     }
 
     fn mark_uncertain(&self, entry: JournalEntry) -> Result<IntentResponse, StateMachineError> {
@@ -390,6 +402,12 @@ fn rejected(intent: &Intent, reason: String) -> Receipt {
 fn cached_result(entry: &JournalEntry) -> Result<IntentResponse, StateMachineError> {
     if entry.state != JournalState::Result {
         return Err(StateMachineError::InvalidEntry);
+    }
+    if let Some(error) = &entry.execution_error {
+        return Ok(IntentResponse::Failure {
+            intent_id: entry.intent.intent_id,
+            error: error.clone(),
+        });
     }
     Ok(IntentResponse::Result {
         intent_id: entry.intent.intent_id,
@@ -430,9 +448,6 @@ pub enum StateMachineError {
     InvalidEntry,
     /// Before-image capture failed before execution. 执行前 before-image 捕获失败。
     BeforeImage(String),
-    /// Executor failed after the executed transition; recovery policy owns the next action.
-    /// executor 在 executed 迁移后失败；下一动作由恢复策略决定。
-    Execution(String),
     /// Injected clock failed. 注入时钟失败。
     Clock(String),
 }
@@ -448,7 +463,6 @@ impl fmt::Display for StateMachineError {
             }
             Self::InvalidEntry => formatter.write_str("journal entry violates its state invariant"),
             Self::BeforeImage(error) => write!(formatter, "before-image capture failed: {error}"),
-            Self::Execution(error) => write!(formatter, "Intent execution failed: {error}"),
             Self::Clock(error) => write!(formatter, "journal clock failed: {error}"),
         }
     }
@@ -478,7 +492,7 @@ impl From<IntentError> for StateMachineError {
 
 #[cfg(test)]
 mod tests {
-    use fouettes_proto::{decode, encode, Saga, Value};
+    use fouettes_proto::{decode, encode, ExecutionError, Saga, Value};
     use rusqlite::params;
     use tempfile::TempDir;
 
@@ -498,14 +512,22 @@ mod tests {
         should_fail: bool,
     }
 
+    #[async_trait(?Send)]
     impl IntentExecutor for CountingExecutor {
-        fn execute(&self, _intent: &Intent, before_image: &[u8]) -> Result<Vec<u8>, String> {
+        async fn execute(&self, _intent: &Intent, before_image: &[u8]) -> ResultOutcome {
             assert_eq!(before_image, &[0xa0]);
             self.calls.set(self.calls.get() + 1);
             if self.should_fail {
-                return Err("injected executor failure".to_owned());
+                return ResultOutcome::Failure {
+                    error: ExecutionError {
+                        code: "injected_failure".to_owned(),
+                        message: "injected executor failure".to_owned(),
+                    },
+                };
             }
-            Ok(self.result.clone())
+            ResultOutcome::Success {
+                output: self.result.clone(),
+            }
         }
     }
 
@@ -575,8 +597,8 @@ mod tests {
         assert!(matches!(receipt.response, IntentResponse::Ack { .. }));
     }
 
-    #[test]
-    fn receive_when_received_commit_fails_returns_no_ack() {
+    #[tokio::test]
+    async fn receive_when_received_commit_fails_returns_no_ack() {
         let (_directory, machine) = machine();
         machine
             .journal
@@ -591,11 +613,11 @@ mod tests {
         assert!(machine.journal.scan().expect("scan").is_empty());
     }
 
-    #[test]
-    fn receive_and_advance_when_commits_succeed_return_ack_then_original_result() {
+    #[tokio::test]
+    async fn receive_and_advance_when_commits_succeed_return_ack_then_original_result() {
         let (_directory, machine) = machine();
         receive(&machine, &intent());
-        let response = machine.advance("key").expect("result");
+        let response = machine.advance("key").await.expect("result");
         assert!(matches!(
             response,
             IntentResponse::Result { result, .. } if result == machine.executor.result
@@ -612,30 +634,40 @@ mod tests {
         );
     }
 
-    #[test]
-    fn advance_when_executor_fails_leaves_executed_for_recovery_policy() {
+    #[tokio::test]
+    async fn advance_when_executor_fails_persists_and_replays_cached_failure() {
         let (_directory, mut machine) = machine();
         machine.executor.should_fail = true;
         receive(&machine, &intent());
-        assert!(machine.advance("key").is_err());
+        let response = machine.advance("key").await.expect("failure response");
+        assert!(matches!(
+            response,
+            IntentResponse::Failure { error: ExecutionError { ref code, .. }, .. }
+                if code == "injected_failure"
+        ));
+        let entry = machine.journal.load("key").expect("load").expect("entry");
+        assert_eq!(entry.state, JournalState::Result);
+        assert_eq!(entry.result, None);
         assert_eq!(
-            machine
-                .journal
-                .load("key")
-                .expect("load")
-                .expect("entry")
-                .state,
-            JournalState::Executed
+            entry.execution_error,
+            Some(ExecutionError {
+                code: "injected_failure".to_owned(),
+                message: "injected executor failure".to_owned(),
+            })
         );
+        let duplicate = machine.receive(&intent()).expect("cached failure");
+        assert_eq!(duplicate.disposition, ReceiveDisposition::Complete);
+        assert_eq!(duplicate.response, response);
+        assert_eq!(machine.executor.calls.get(), 1);
     }
 
-    #[test]
-    fn recover_when_result_was_interrupted_reports_cached_bytes_without_reexecution() {
+    #[tokio::test]
+    async fn recover_when_result_was_interrupted_reports_cached_bytes_without_reexecution() {
         let (_directory, machine) = machine();
         receive(&machine, &intent());
-        machine.advance("key").expect("result");
+        machine.advance("key").await.expect("result");
         assert_eq!(machine.executor.calls.get(), 1);
-        let recovered = machine.recover().expect("recovery");
+        let recovered = machine.recover().await.expect("recovery");
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].state, JournalState::Result);
         assert!(matches!(
@@ -645,8 +677,8 @@ mod tests {
         assert_eq!(machine.executor.calls.get(), 1);
     }
 
-    #[test]
-    fn recover_when_idempotent_executed_was_interrupted_replays_and_caches_result() {
+    #[tokio::test]
+    async fn recover_when_idempotent_executed_was_interrupted_replays_and_caches_result() {
         let (_directory, machine) = machine();
         receive(&machine, &idempotent_intent());
         machine
@@ -657,7 +689,7 @@ mod tests {
             .journal
             .record_executed("key", 102)
             .expect("executed");
-        let recovered = machine.recover().expect("recovery");
+        let recovered = machine.recover().await.expect("recovery");
         assert_eq!(machine.executor.calls.get(), 1);
         assert!(matches!(
             &recovered[0].responses[0],
@@ -672,12 +704,12 @@ mod tests {
                 .state,
             JournalState::Result
         );
-        machine.recover().expect("cached recovery");
+        machine.recover().await.expect("cached recovery");
         assert_eq!(machine.executor.calls.get(), 1);
     }
 
-    #[test]
-    fn recover_when_non_idempotent_executed_was_interrupted_persists_uncertain() {
+    #[tokio::test]
+    async fn recover_when_non_idempotent_executed_was_interrupted_persists_uncertain() {
         let (_directory, machine) = machine();
         receive(&machine, &intent());
         machine
@@ -688,7 +720,7 @@ mod tests {
             .journal
             .record_executed("key", 102)
             .expect("executed");
-        let recovered = machine.recover().expect("recovery");
+        let recovered = machine.recover().await.expect("recovery");
         assert!(matches!(
             recovered[0].responses[0],
             IntentResponse::Uncertain { .. }
@@ -703,7 +735,7 @@ mod tests {
                 .state,
             JournalState::Uncertain
         );
-        let repeated = machine.recover().expect("repeated recovery");
+        let repeated = machine.recover().await.expect("repeated recovery");
         assert_eq!(repeated[0].state, JournalState::Uncertain);
         assert!(matches!(
             repeated[0].responses[0],
@@ -712,11 +744,11 @@ mod tests {
         assert_eq!(machine.executor.calls.get(), 0);
     }
 
-    #[test]
-    fn recover_when_received_was_interrupted_returns_ack_and_completes_once() {
+    #[tokio::test]
+    async fn recover_when_received_was_interrupted_returns_ack_and_completes_once() {
         let (_directory, machine) = machine();
         receive(&machine, &intent());
-        let recovered = machine.recover().expect("recovery");
+        let recovered = machine.recover().await.expect("recovery");
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].responses.len(), 2);
         assert!(matches!(
@@ -730,19 +762,19 @@ mod tests {
         assert_eq!(machine.executor.calls.get(), 1);
     }
 
-    #[test]
-    fn receive_when_duplicate_preexecution_arrives_continues_one_execution() {
+    #[tokio::test]
+    async fn receive_when_duplicate_preexecution_arrives_continues_one_execution() {
         let (_directory, machine) = machine();
         receive(&machine, &intent());
         let duplicate = machine.receive(&intent()).expect("duplicate ACK");
         assert_eq!(duplicate.disposition, ReceiveDisposition::Advance);
         assert!(matches!(duplicate.response, IntentResponse::Ack { .. }));
-        machine.advance("key").expect("result");
+        machine.advance("key").await.expect("result");
         assert_eq!(machine.executor.calls.get(), 1);
     }
 
-    #[test]
-    fn receive_when_duplicate_before_image_arrives_continues_one_execution() {
+    #[tokio::test]
+    async fn receive_when_duplicate_before_image_arrives_continues_one_execution() {
         let (_directory, machine) = machine();
         receive(&machine, &intent());
         machine
@@ -752,12 +784,12 @@ mod tests {
         let duplicate = machine.receive(&intent()).expect("duplicate ACK");
         assert_eq!(duplicate.disposition, ReceiveDisposition::Advance);
         assert!(matches!(duplicate.response, IntentResponse::Ack { .. }));
-        machine.advance("key").expect("result");
+        machine.advance("key").await.expect("result");
         assert_eq!(machine.executor.calls.get(), 1);
     }
 
-    #[test]
-    fn receive_when_duplicate_interrupted_executed_arrives_resumes_recovery_once() {
+    #[tokio::test]
+    async fn receive_when_duplicate_interrupted_executed_arrives_resumes_recovery_once() {
         let (_directory, machine) = machine();
         receive(&machine, &idempotent_intent());
         machine
@@ -774,23 +806,23 @@ mod tests {
         assert_eq!(duplicate.disposition, ReceiveDisposition::Advance);
         assert!(matches!(duplicate.response, IntentResponse::Ack { .. }));
         assert_eq!(machine.executor.calls.get(), 0);
-        machine.advance("key").expect("recovered result");
+        machine.advance("key").await.expect("recovered result");
         assert_eq!(machine.executor.calls.get(), 1);
     }
 
-    #[test]
-    fn receive_when_duplicate_result_arrives_returns_identical_bytes_without_reexecution() {
+    #[tokio::test]
+    async fn receive_when_duplicate_result_arrives_returns_identical_bytes_without_reexecution() {
         let (_directory, machine) = machine();
         receive(&machine, &intent());
-        let first = machine.advance("key").expect("first result");
+        let first = machine.advance("key").await.expect("first result");
         let duplicate = machine.receive(&intent()).expect("cached result");
         assert_eq!(duplicate.disposition, ReceiveDisposition::Complete);
         assert_eq!(duplicate.response, first);
         assert_eq!(machine.executor.calls.get(), 1);
     }
 
-    #[test]
-    fn receive_when_duplicate_uncertain_arrives_returns_same_terminal_response() {
+    #[tokio::test]
+    async fn receive_when_duplicate_uncertain_arrives_returns_same_terminal_response() {
         let (_directory, machine) = machine();
         receive(&machine, &intent());
         machine
@@ -801,7 +833,7 @@ mod tests {
             .journal
             .record_executed("key", 102)
             .expect("executed");
-        machine.recover().expect("uncertain");
+        machine.recover().await.expect("uncertain");
         let duplicate = machine.receive(&intent()).expect("cached uncertain");
         assert_eq!(duplicate.disposition, ReceiveDisposition::Complete);
         assert!(matches!(
@@ -811,8 +843,8 @@ mod tests {
         assert_eq!(machine.executor.calls.get(), 0);
     }
 
-    #[test]
-    fn receive_when_legacy_duplicate_lacks_optional_field_accepts_same_work() {
+    #[tokio::test]
+    async fn receive_when_legacy_duplicate_lacks_optional_field_accepts_same_work() {
         let (_directory, machine) = machine();
         receive(&machine, &intent());
         let legacy = legacy_intent_bytes(&intent());
@@ -829,8 +861,8 @@ mod tests {
         assert!(matches!(duplicate.response, IntentResponse::Ack { .. }));
     }
 
-    #[test]
-    fn receive_when_duplicate_key_has_different_intent_rejects_conflict() {
+    #[tokio::test]
+    async fn receive_when_duplicate_key_has_different_intent_rejects_conflict() {
         let (_directory, machine) = machine();
         receive(&machine, &intent());
         let conflicting = Intent {
@@ -843,8 +875,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn receive_when_tokens_are_equal_or_delayed_rejects_without_execution() {
+    #[tokio::test]
+    async fn receive_when_tokens_are_equal_or_delayed_rejects_without_execution() {
         let (_directory, machine) = machine();
         receive(&machine, &intent());
         for (key, token) in [("equal", 1), ("delayed", 0)] {
@@ -864,12 +896,12 @@ mod tests {
             assert!(machine.journal.load(key).expect("load rejected").is_none());
         }
         assert_eq!(machine.executor.calls.get(), 0);
-        machine.advance("key").expect("accepted result");
+        machine.advance("key").await.expect("accepted result");
         assert_eq!(machine.executor.calls.get(), 1);
     }
 
-    #[test]
-    fn drain_when_connection_is_lost_rejects_new_work_and_finishes_received_work() {
+    #[tokio::test]
+    async fn drain_when_connection_is_lost_rejects_new_work_and_finishes_received_work() {
         let (_directory, machine) = machine();
         receive(&machine, &intent());
         machine.on_connection_lost();
@@ -891,7 +923,7 @@ mod tests {
         assert!(machine.journal.load("new").expect("load new").is_none());
         assert!(!machine.link_mode.get().can_retry_saga());
 
-        let drained = machine.drain().expect("drain accepted work");
+        let drained = machine.drain().await.expect("drain accepted work");
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].responses.len(), 2);
         assert!(matches!(
@@ -899,12 +931,12 @@ mod tests {
             IntentResponse::Result { .. }
         ));
         assert_eq!(machine.executor.calls.get(), 1);
-        assert!(machine.drain().expect("terminal drain").is_empty());
+        assert!(machine.drain().await.expect("terminal drain").is_empty());
         assert_eq!(machine.executor.calls.get(), 1);
     }
 
-    #[test]
-    fn receive_when_reconnected_uses_hub_epoch_without_regressing_to_old_work() {
+    #[tokio::test]
+    async fn receive_when_reconnected_uses_hub_epoch_without_regressing_to_old_work() {
         let (_directory, machine) = machine();
         receive(&machine, &intent());
         machine.on_connection_lost();

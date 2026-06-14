@@ -1,10 +1,13 @@
 //! Central environment loading and defaults for deployed components.
 //! 部署组件的集中环境变量加载与默认值。
 
+use std::collections::HashSet;
 use std::env;
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
+
+use serde::Deserialize;
 
 const DEFAULT_HUB_ADDR: &str = "localhost:5641";
 const DEFAULT_LEASE_TTL_MS: u64 = 5_000;
@@ -12,6 +15,52 @@ const DEFAULT_LEASE_RENEW_MS: u64 = 1_000;
 const DEFAULT_RECONNECT_INITIAL_MS: u64 = 200;
 const DEFAULT_RECONNECT_MAX_MS: u64 = 5_000;
 const DEFAULT_AGENT_JOURNAL_PATH: &str = "fouettes-agent.db";
+const DEFAULT_EXECUTORS_JSON: &str = "[]";
+const DEFAULT_EXECUTOR_HANDSHAKE_TIMEOUT_MS: u64 = 2_000;
+const DEFAULT_EXECUTOR_HEALTH_TIMEOUT_MS: u64 = 3_000;
+const DEFAULT_EXECUTOR_TERMINATION_GRACE_MS: u64 = 500;
+const DEFAULT_EXECUTOR_RESTART_INITIAL_MS: u64 = 100;
+const DEFAULT_EXECUTOR_RESTART_MAX_MS: u64 = 2_000;
+const DEFAULT_EXECUTOR_MAX_RESTARTS: u32 = 5;
+
+/// Summary: one executable and argument vector launched without shell interpretation.
+/// 一个不经过 shell 解释的可执行文件及参数数组。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutorLaunch {
+    /// Stable executor kind name used for logs, routing and events.
+    /// 用于日志、路由和事件的稳定 executor 种类名称。
+    pub name: String,
+    /// Executable path or platform-resolved program name. 可执行文件路径或平台解析的程序名。
+    pub program: PathBuf,
+    /// Literal arguments passed directly to the child. 直接传给子进程的字面参数。
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Exact non-empty verb allowlist required in the register handshake.
+    /// register 握手必须原样声明的非空 verb 白名单。
+    pub verbs: Vec<String>,
+}
+
+/// Summary: validated child-process supervision settings shared by every executor kind.
+/// 所有 executor 种类共享且经校验的子进程监管设置。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutorConfig {
+    /// Configured kinds; an empty list accepts no executor-backed verbs.
+    /// 配置的种类；空列表不接受任何 executor 支撑的动词。
+    pub launches: Vec<ExecutorLaunch>,
+    /// Maximum wait for the first valid register frame. 等待首个合法 register 帧的最长时间。
+    pub handshake_timeout: Duration,
+    /// Maximum interval between valid health frames. 合法 health 帧之间的最大间隔。
+    pub health_timeout: Duration,
+    /// Grace between SIGTERM and SIGKILL. SIGTERM 与 SIGKILL 之间的宽限期。
+    pub termination_grace: Duration,
+    /// First restart backoff ceiling. 首次重启退避上限。
+    pub restart_initial: Duration,
+    /// Maximum restart backoff ceiling. 最大重启退避上限。
+    pub restart_max: Duration,
+    /// Total lifetime restart budget per supervisor. 每个 supervisor 生命周期内的总重启预算。
+    pub max_restarts: u32,
+}
 
 /// Summary: validated Agent socket, certificate and timing configuration.
 /// 经校验的 Agent socket、证书与定时配置。
@@ -39,6 +88,8 @@ pub struct AgentConfig {
     /// Agent-local SQLite journal path, independent from Hub storage.
     /// Agent 本地 SQLite journal 路径，独立于 Hub 存储。
     pub journal_path: PathBuf,
+    /// Executor launch and supervision configuration. executor 启动与监管配置。
+    pub executor: ExecutorConfig,
 }
 
 /// Summary: configuration loading failure without environment or key-material contents.
@@ -108,6 +159,7 @@ fn load_agent(read: impl Fn(&str) -> Option<String>) -> Result<AgentConfig, Conf
         "FOUETTES_AGENT_JOURNAL_PATH",
         DEFAULT_AGENT_JOURNAL_PATH,
     )?);
+    let executor = load_executor(&read)?;
     Ok(AgentConfig {
         hub_addr,
         ca_certificate: required(&read, "FOUETTES_AGENT_TLS_CA_CERT")?,
@@ -118,6 +170,85 @@ fn load_agent(read: impl Fn(&str) -> Option<String>) -> Result<AgentConfig, Conf
         reconnect_initial,
         reconnect_max,
         journal_path,
+        executor,
+    })
+}
+
+fn load_executor(read: &impl Fn(&str) -> Option<String>) -> Result<ExecutorConfig, ConfigError> {
+    let launches_json = optional(read, "FOUETTES_AGENT_EXECUTORS", DEFAULT_EXECUTORS_JSON)?;
+    let launches: Vec<ExecutorLaunch> = serde_json::from_str(&launches_json)
+        .map_err(|_| ConfigError::new("FOUETTES_AGENT_EXECUTORS must be a valid launch array"))?;
+    let mut names = HashSet::with_capacity(launches.len());
+    let mut verbs = HashSet::new();
+    for launch in &launches {
+        if launch.name.trim().is_empty()
+            || launch.program.as_os_str().is_empty()
+            || launch.verbs.is_empty()
+        {
+            return Err(ConfigError::new(
+                "executor name, program and verbs must not be empty",
+            ));
+        }
+        if !names.insert(launch.name.as_str()) {
+            return Err(ConfigError::new("executor names must be unique"));
+        }
+        let mut local_verbs = HashSet::with_capacity(launch.verbs.len());
+        for verb in &launch.verbs {
+            if verb.trim().is_empty() || !local_verbs.insert(verb.as_str()) {
+                return Err(ConfigError::new(
+                    "executor verbs must be non-empty and unique per executor",
+                ));
+            }
+            if !verbs.insert(verb.as_str()) {
+                return Err(ConfigError::new(
+                    "executor verbs must be unique across executors",
+                ));
+            }
+        }
+    }
+    let handshake_timeout = duration(
+        read,
+        "FOUETTES_AGENT_EXECUTOR_HANDSHAKE_TIMEOUT_MS",
+        DEFAULT_EXECUTOR_HANDSHAKE_TIMEOUT_MS,
+    )?;
+    let health_timeout = duration(
+        read,
+        "FOUETTES_AGENT_EXECUTOR_HEALTH_TIMEOUT_MS",
+        DEFAULT_EXECUTOR_HEALTH_TIMEOUT_MS,
+    )?;
+    let termination_grace = duration(
+        read,
+        "FOUETTES_AGENT_EXECUTOR_TERMINATION_GRACE_MS",
+        DEFAULT_EXECUTOR_TERMINATION_GRACE_MS,
+    )?;
+    let restart_initial = duration(
+        read,
+        "FOUETTES_AGENT_EXECUTOR_RESTART_INITIAL_MS",
+        DEFAULT_EXECUTOR_RESTART_INITIAL_MS,
+    )?;
+    let restart_max = duration(
+        read,
+        "FOUETTES_AGENT_EXECUTOR_RESTART_MAX_MS",
+        DEFAULT_EXECUTOR_RESTART_MAX_MS,
+    )?;
+    if restart_max < restart_initial {
+        return Err(ConfigError::new(
+            "FOUETTES_AGENT_EXECUTOR_RESTART_MAX_MS must not be less than FOUETTES_AGENT_EXECUTOR_RESTART_INITIAL_MS",
+        ));
+    }
+    let max_restarts = unsigned(
+        read,
+        "FOUETTES_AGENT_EXECUTOR_MAX_RESTARTS",
+        DEFAULT_EXECUTOR_MAX_RESTARTS,
+    )?;
+    Ok(ExecutorConfig {
+        launches,
+        handshake_timeout,
+        health_timeout,
+        termination_grace,
+        restart_initial,
+        restart_max,
+        max_restarts,
     })
 }
 
@@ -176,6 +307,22 @@ fn optional(
     }
 }
 
+fn unsigned(
+    read: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: u32,
+) -> Result<u32, ConfigError> {
+    match read(name) {
+        None => Ok(default),
+        Some(value) if value.trim().is_empty() => {
+            Err(ConfigError::new(format!("{name} must not be empty")))
+        }
+        Some(value) => value
+            .parse::<u32>()
+            .map_err(|_| ConfigError::new(format!("{name} must be an unsigned 32-bit integer"))),
+    }
+}
+
 fn duration(
     read: &impl Fn(&str) -> Option<String>,
     name: &str,
@@ -225,6 +372,44 @@ mod tests {
             config.journal_path,
             PathBuf::from(DEFAULT_AGENT_JOURNAL_PATH)
         );
+        assert!(config.executor.launches.is_empty());
+        assert_eq!(config.executor.max_restarts, DEFAULT_EXECUTOR_MAX_RESTARTS);
+        assert!(config.executor.restart_initial <= config.executor.restart_max);
+    }
+
+    #[test]
+    fn agent_config_when_executor_launch_is_valid_preserves_literal_arguments_and_verbs() {
+        let mut values = values();
+        values.insert(
+            "FOUETTES_AGENT_EXECUTORS",
+            r#"[{"name":"fake","program":"python3","args":["script path.py","--mode","normal"],"verbs":["svc.stop"]}]"#,
+        );
+        let config = load(&values).expect("valid executor launch");
+        assert_eq!(config.executor.launches.len(), 1);
+        let launch = &config.executor.launches[0];
+        assert_eq!(launch.name, "fake");
+        assert_eq!(launch.args[0], "script path.py");
+        assert_eq!(launch.verbs, ["svc.stop"]);
+    }
+
+    #[test]
+    fn agent_config_when_executor_verbs_are_empty_or_duplicated_rejects() {
+        for launches in [
+            r#"[{"name":"fake","program":"python3","verbs":[]}]"#,
+            r#"[{"name":"one","program":"python3","verbs":["svc.stop"]},{"name":"two","program":"python3","verbs":["svc.stop"]}]"#,
+        ] {
+            let mut values = values();
+            values.insert("FOUETTES_AGENT_EXECUTORS", launches);
+            assert!(load(&values).is_err());
+        }
+    }
+
+    #[test]
+    fn agent_config_when_executor_json_is_invalid_rejects_without_echoing_contents() {
+        let mut values = values();
+        values.insert("FOUETTES_AGENT_EXECUTORS", "not-json-private-material");
+        let error = load(&values).expect_err("invalid executor JSON");
+        assert!(!error.to_string().contains("private-material"));
     }
 
     #[test]

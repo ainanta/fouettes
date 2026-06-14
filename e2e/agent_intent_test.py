@@ -32,6 +32,9 @@ from ninep_server_test import (
 
 NODE_NAME = "development-key"
 VERB_PATH = f"/svc/{NODE_NAME}/ctl/svc.stop"
+FAKE_EXECUTOR = (
+    ROOT / "agent" / "fouettes-agent" / "tests" / "fixtures" / "fake_executor.py"
+)
 CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 
@@ -159,8 +162,16 @@ class AgentIntentTest(unittest.TestCase):
                 check_processes=False,
             )
 
-    def start_agent(self, ttl_ms=1000, renew_ms=100, crash_after=None):
+    def start_agent(
+        self, ttl_ms=1000, renew_ms=100, crash_after=None, executor_mode="normal"
+    ):
         environment = self.environment.copy()
+        executor_launch = {
+            "name": "fake",
+            "program": "python3",
+            "args": [str(FAKE_EXECUTOR), executor_mode, "", "fake", "svc.stop"],
+            "verbs": ["svc.stop"],
+        }
         environment.update(
             {
                 "FOUETTES_AGENT_HUB_ADDR": f"localhost:{self.intent_port}",
@@ -171,6 +182,11 @@ class AgentIntentTest(unittest.TestCase):
                 "FOUETTES_AGENT_LEASE_RENEW_MS": str(renew_ms),
                 "FOUETTES_AGENT_RECONNECT_INITIAL_MS": "50",
                 "FOUETTES_AGENT_RECONNECT_MAX_MS": "200",
+                "FOUETTES_AGENT_EXECUTORS": json.dumps([executor_launch]),
+                "FOUETTES_AGENT_EXECUTOR_HANDSHAKE_TIMEOUT_MS": "1000",
+                "FOUETTES_AGENT_EXECUTOR_HEALTH_TIMEOUT_MS": "1000",
+                "FOUETTES_AGENT_EXECUTOR_TERMINATION_GRACE_MS": "100",
+                "FOUETTES_AGENT_EXECUTOR_MAX_RESTARTS": "0",
             }
         )
         if crash_after is not None:
@@ -358,6 +374,53 @@ class AgentIntentTest(unittest.TestCase):
         ).fetchone()[0]
         agent_result = self.agent_query("SELECT result FROM journal")[0][0]
         self.assertEqual(hub_result, agent_result)
+
+    def test_executor_failure_when_reported_persists_distinct_terminal_in_agent_and_hub(
+        self,
+    ):
+        self.start_agent(executor_mode="failure")
+        self.seed_verb()
+        self.trigger_twrite()
+        work_order = decode_cbor(
+            self.query("SELECT intent FROM twrite_journal").fetchone()[0]
+        )
+        self.wait_for(
+            lambda: (
+                '"status":"failure"' in self.agent_log()
+                and "Agent response received: failure" in self.hub_log()
+            ),
+            "executor failure reported to Hub",
+        )
+        self.wait_for(
+            lambda: (
+                self.query(
+                    "SELECT status FROM intent_responses WHERE intent_id = ?",
+                    (work_order["intent_id"],),
+                ).fetchone()
+                == ("failure",)
+            ),
+            "Hub persisted failure terminal",
+        )
+        self.assertEqual(
+            self.agent_query("SELECT state, execution_error_code FROM journal")[0],
+            ("result", "executor_failure"),
+        )
+
+    def test_executor_registration_when_protocol_version_differs_reports_rejection_to_hub(
+        self,
+    ):
+        self.start_agent(executor_mode="version_mismatch")
+        self.wait_for(
+            lambda: (
+                "Agent executor event: executor=fake category=registration_rejected"
+                in self.hub_log()
+                and "Agent executor event: executor=fake category=restart_exhausted"
+                in self.hub_log()
+            ),
+            "Hub received registration rejection and restart exhaustion",
+        )
+        self.assertIn("agent.executor.restart.exhausted", self.agent_log())
+        self.assertIsNone(self.agent.poll())
 
     def test_intent_when_same_epoch_has_new_key_returns_rejected_without_execution(
         self,

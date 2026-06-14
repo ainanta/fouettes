@@ -24,13 +24,15 @@ pub const INTENT_VISIBLE_FIELDS: [&str; 10] = [
 /// Intent 内可见的嵌套 saga 字段。
 pub const SAGA_VISIBLE_FIELDS: [&str; 2] = ["step", "compensation"];
 
-/// Summary: union of fields visible in ACK, result, uncertain, and rejected responses.
-/// ACK、result、uncertain 与 rejected 响应中可见字段的并集。
-pub const INTENT_RESPONSE_VISIBLE_FIELDS: [&str; 4] = ["intent_id", "status", "result", "reason"];
+/// Summary: union of fields visible in ACK, result, failure, uncertain, and rejected responses.
+/// ACK、result、failure、uncertain 与 rejected 响应中可见字段的并集。
+pub const INTENT_RESPONSE_VISIBLE_FIELDS: [&str; 5] =
+    ["intent_id", "status", "result", "reason", "error"];
 
-/// Summary: union of fields visible in agent lease and response envelopes.
-/// Agent 租约与响应 envelope 中可见字段的并集。
-pub const AGENT_UPLINK_VISIBLE_FIELDS: [&str; 3] = ["type", "ttl_ms", "response"];
+/// Summary: union of fields visible in agent lease, response, and executor-event envelopes.
+/// Agent 租约、响应与 executor 事件 envelope 中可见字段的并集。
+pub const AGENT_UPLINK_VISIBLE_FIELDS: [&str; 6] =
+    ["type", "ttl_ms", "response", "executor", "event", "reason"];
 
 /// Summary: union of fields visible in hub lease and Intent envelopes.
 /// Hub 租约与 Intent envelope 中可见字段的并集。
@@ -84,6 +86,10 @@ pub const EXECUTOR_RESULT_VISIBLE_FIELDS: [&str; 6] = [
 /// 失败 executor 结果内可见的结构化错误字段。
 pub const EXECUTOR_ERROR_VISIBLE_FIELDS: [&str; 2] = ["code", "message"];
 
+/// Summary: structured failure fields visible inside an Intent failure response.
+/// Intent 失败响应内可见的结构化错误字段。
+pub const EXECUTION_ERROR_VISIBLE_FIELDS: [&str; 2] = ["code", "message"];
+
 /// Summary: health report fields visible on the child-to-agent boundary.
 /// 子进程到 agent 边界可见的健康报告字段。
 pub const EXECUTOR_HEALTH_VISIBLE_FIELDS: [&str; 4] =
@@ -106,6 +112,7 @@ pub fn is_field_visible(object: &str, field: &str) -> bool {
         "executor_progress" => EXECUTOR_PROGRESS_VISIBLE_FIELDS.contains(&field),
         "executor_result" => EXECUTOR_RESULT_VISIBLE_FIELDS.contains(&field),
         "executor_error" => EXECUTOR_ERROR_VISIBLE_FIELDS.contains(&field),
+        "execution_error" => EXECUTION_ERROR_VISIBLE_FIELDS.contains(&field),
         "executor_health" => EXECUTOR_HEALTH_VISIBLE_FIELDS.contains(&field),
         _ => false,
     }
@@ -132,6 +139,7 @@ mod tests {
             ("executor_progress", &EXECUTOR_PROGRESS_VISIBLE_FIELDS[..]),
             ("executor_result", &EXECUTOR_RESULT_VISIBLE_FIELDS[..]),
             ("executor_error", &EXECUTOR_ERROR_VISIBLE_FIELDS[..]),
+            ("execution_error", &EXECUTION_ERROR_VISIBLE_FIELDS[..]),
             ("executor_health", &EXECUTOR_HEALTH_VISIBLE_FIELDS[..]),
         ] {
             for field in fields {

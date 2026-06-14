@@ -47,6 +47,16 @@ type ReasonVector {
   ReasonVector(intent_id: String, status: String, reason: String, hex: String)
 }
 
+type FailureVector {
+  FailureVector(
+    intent_id: String,
+    status: String,
+    code: String,
+    message: String,
+    hex: String,
+  )
+}
+
 const crockford_alphabet = [
   "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F",
   "G", "H", "J", "K", "M", "N", "P", "Q", "R", "S", "T", "V", "W", "X", "Y", "Z",
@@ -195,6 +205,30 @@ fn reason_vector_decoder() -> Decoder(ReasonVector) {
   ))
 }
 
+fn failure_vector_decoder() -> Decoder(FailureVector) {
+  use decoded <- decode.field("decoded", {
+    use intent_id <- decode.field("intent_id", decode.string)
+    use status <- decode.field("status", decode.string)
+    use code <- decode.field(
+      "error",
+      decode.field("code", decode.string, decode.success),
+    )
+    use message <- decode.field(
+      "error",
+      decode.field("message", decode.string, decode.success),
+    )
+    decode.success(#(intent_id, status, code, message))
+  })
+  use hex <- decode.field("hex", decode.string)
+  decode.success(FailureVector(
+    intent_id: decoded.0,
+    status: decoded.1,
+    code: decoded.2,
+    message: decoded.3,
+    hex:,
+  ))
+}
+
 fn load_vector(path: String, decoder: Decoder(a)) -> a {
   let assert Ok(text) =
     simplifile.read(cbor_vectors.intent_vector_dir <> "/" <> path)
@@ -222,6 +256,19 @@ pub fn response_shared_vectors_when_encoded_match_hex_and_round_trip_test() {
   let assert Ok(result_encoded) = intent.encode_response(result_response)
   assert result_encoded == result_expected
   assert intent.decode_response(result_expected) == Ok(result_response)
+
+  let failure = load_vector("response-failure.json", failure_vector_decoder())
+  assert failure.status == "failure"
+  let failure_id = ulid_bytes(failure.intent_id)
+  let assert Ok(failure_expected) = cbor_vectors.hex_decode(failure.hex)
+  let failure_response =
+    intent.ResponseFailure(
+      intent_id: failure_id,
+      error: intent.ExecutionError(code: failure.code, message: failure.message),
+    )
+  let assert Ok(failure_encoded) = intent.encode_response(failure_response)
+  assert failure_encoded == failure_expected
+  assert intent.decode_response(failure_expected) == Ok(failure_response)
 
   let uncertain =
     load_vector("response-uncertain.json", reason_vector_decoder())

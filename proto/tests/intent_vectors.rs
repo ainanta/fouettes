@@ -5,7 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use fouettes_proto::{
-    decode, encode, Intent, IntentError, IntentResponse, Saga, Ulid, UlidError, Value,
+    decode, encode, ExecutionError, Intent, IntentError, IntentResponse, Saga, Ulid, UlidError,
+    Value,
 };
 use serde_json::Value as Json;
 
@@ -88,6 +89,19 @@ fn response_from_json(document: &Json) -> IntentResponse {
             intent_id,
             result: bytes_from_json(&decoded["result"]),
         },
+        "failure" => IntentResponse::Failure {
+            intent_id,
+            error: ExecutionError {
+                code: decoded["error"]["code"]
+                    .as_str()
+                    .expect("failure code")
+                    .to_owned(),
+                message: decoded["error"]["message"]
+                    .as_str()
+                    .expect("failure message")
+                    .to_owned(),
+            },
+        },
         "uncertain" => IntentResponse::Uncertain {
             intent_id,
             reason: decoded["reason"]
@@ -152,8 +166,8 @@ fn response_shared_vectors_when_encoded_match_hex_and_round_trip() {
         count += 1;
     }
     assert_eq!(
-        count, 4,
-        "ACK, result, uncertain, and rejected each need a vector"
+        count, 5,
+        "ACK, result, failure, uncertain, and rejected each need a vector"
     );
 }
 

@@ -10,6 +10,19 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import intent
 
+/// Summary: closed executor lifecycle categories visible to the Hub.
+/// Hub 可见的封闭 executor 生命周期类别。
+pub type ExecutorEventKind {
+  RegistrationRejected
+  RestartExhausted
+}
+
+/// Summary: non-secret executor lifecycle diagnostic.
+/// 非机密 executor 生命周期诊断。
+pub type ExecutorEvent {
+  ExecutorEvent(executor: String, event: ExecutorEventKind, reason: String)
+}
+
 /// Summary: one message accepted from an authenticated agent connection.
 /// 从已认证 agent 连接接收的一种消息。
 pub type AgentUplink {
@@ -18,6 +31,8 @@ pub type AgentUplink {
   LeaseRequest(ttl_ms: Int)
   /// Carries one complete P05 response. 承载一个完整 P05 响应。
   AgentResponse(intent.IntentResponse)
+  /// Reports a critical executor lifecycle event. 上报关键 executor 生命周期事件。
+  AgentExecutorEvent(ExecutorEvent)
 }
 
 /// Summary: one message sent from the hub to an authenticated agent connection.
@@ -54,6 +69,7 @@ pub fn encode_agent(message: AgentUplink) -> Result(BitArray, UplinkError) {
   case message {
     LeaseRequest(ttl_ms:) -> encode_wire(WireLeaseRequest(ttl_ms))
     AgentResponse(response) -> encode_wire(WireResponse(response))
+    AgentExecutorEvent(event) -> encode_wire(WireExecutorEvent(event))
   }
 }
 
@@ -66,6 +82,7 @@ pub fn decode_agent(bytes: BitArray) -> Result(AgentUplink, UplinkError) {
   case message {
     WireLeaseRequest(ttl_ms) -> Ok(LeaseRequest(ttl_ms:))
     WireResponse(response) -> Ok(AgentResponse(response))
+    WireExecutorEvent(event) -> Ok(AgentExecutorEvent(event))
     _ -> Error(InvalidField("agent message direction"))
   }
 }
@@ -101,6 +118,7 @@ type WireMessage {
   WireLeaseGrant(fencing_token: Int, expires_at: Int)
   WireIntent(intent.Intent)
   WireResponse(intent.IntentResponse)
+  WireExecutorEvent(ExecutorEvent)
 }
 
 type WireKind {
@@ -108,6 +126,7 @@ type WireKind {
   KindLeaseGrant
   KindIntent
   KindResponse
+  KindExecutorEvent
 }
 
 type WireFields {
@@ -117,6 +136,9 @@ type WireFields {
     expires_at: Option(Int),
     intent: Option(BitArray),
     response: Option(BitArray),
+    executor: Option(String),
+    event: Option(ExecutorEventKind),
+    reason: Option(String),
   )
 }
 
@@ -172,6 +194,22 @@ fn encode_wire(message: WireMessage) -> Result(BitArray, UplinkError) {
         ),
       )
     }
+    WireExecutorEvent(event) -> {
+      use Nil <- result.try(case event.executor, event.reason {
+        "", _ | _, "" -> Error(InvalidField("executor event"))
+        _, _ -> Ok(Nil)
+      })
+      Ok(
+        cbor.encode(
+          cbor.Map([
+            #(cbor.Text("type"), cbor.Text("executor_event")),
+            #(cbor.Text("executor"), cbor.Text(event.executor)),
+            #(cbor.Text("event"), cbor.Text(event_kind_name(event.event))),
+            #(cbor.Text("reason"), cbor.Text(event.reason)),
+          ]),
+        ),
+      )
+    }
   }
 }
 
@@ -183,7 +221,7 @@ fn decode_wire(bytes: BitArray) -> Result(WireMessage, UplinkError) {
       use fields <- result.try(
         list.try_fold(
           entries,
-          WireFields(None, None, None, None, None),
+          WireFields(None, None, None, None, None, None, None, None),
           fn(fields, entry) { decode_field(fields, entry, kind) },
         ),
       )
@@ -204,12 +242,28 @@ fn find_kind(
   }
 }
 
+fn event_kind_name(kind: ExecutorEventKind) -> String {
+  case kind {
+    RegistrationRejected -> "registration_rejected"
+    RestartExhausted -> "restart_exhausted"
+  }
+}
+
+fn parse_event_kind(kind: String) -> Result(ExecutorEventKind, UplinkError) {
+  case kind {
+    "registration_rejected" -> Ok(RegistrationRejected)
+    "restart_exhausted" -> Ok(RestartExhausted)
+    _ -> Error(InvalidField("event"))
+  }
+}
+
 fn parse_kind(kind: String) -> Result(WireKind, UplinkError) {
   case kind {
     "lease_request" -> Ok(KindLeaseRequest)
     "lease_grant" -> Ok(KindLeaseGrant)
     "intent" -> Ok(KindIntent)
     "intent_response" -> Ok(KindResponse)
+    "executor_event" -> Ok(KindExecutorEvent)
     _ -> Error(InvalidField("type"))
   }
 }
@@ -221,6 +275,11 @@ fn allows(kind: WireKind, field: String) -> Bool {
       field == "type" || field == "fencing_token" || field == "expires_at"
     KindIntent -> field == "type" || field == "intent"
     KindResponse -> field == "type" || field == "response"
+    KindExecutorEvent ->
+      field == "type"
+      || field == "executor"
+      || field == "event"
+      || field == "reason"
   }
 }
 
@@ -255,6 +314,19 @@ fn decode_field(
             "response" -> {
               use parsed <- result.try(parse_bytes(value, "response"))
               Ok(WireFields(..fields, response: Some(parsed)))
+            }
+            "executor" -> {
+              use parsed <- result.try(parse_text(value, "executor"))
+              Ok(WireFields(..fields, executor: Some(parsed)))
+            }
+            "event" -> {
+              use parsed <- result.try(parse_text(value, "event"))
+              use kind <- result.try(parse_event_kind(parsed))
+              Ok(WireFields(..fields, event: Some(kind)))
+            }
+            "reason" -> {
+              use parsed <- result.try(parse_text(value, "reason"))
+              Ok(WireFields(..fields, reason: Some(parsed)))
             }
             _ -> Error(InvalidField("unknown field"))
           }
@@ -294,6 +366,15 @@ fn build_message(
       )
       Ok(WireResponse(response))
     }
+    KindExecutorEvent -> {
+      use executor <- result.try(required(fields.executor, "executor"))
+      use event <- result.try(required(fields.event, "event"))
+      use reason <- result.try(required(fields.reason, "reason"))
+      case executor, reason {
+        "", _ | _, "" -> Error(InvalidField("executor event"))
+        _, _ -> Ok(WireExecutorEvent(ExecutorEvent(executor:, event:, reason:)))
+      }
+    }
   }
 }
 
@@ -307,6 +388,13 @@ fn required(value: Option(a), name: String) -> Result(a, UplinkError) {
 fn parse_uint(value: cbor.Value, name: String) -> Result(Int, UplinkError) {
   case value {
     cbor.Uint(number) -> Ok(number)
+    _ -> Error(InvalidField(name))
+  }
+}
+
+fn parse_text(value: cbor.Value, name: String) -> Result(String, UplinkError) {
+  case value {
+    cbor.Text(text) -> Ok(text)
     _ -> Error(InvalidField(name))
   }
 }

@@ -5,7 +5,8 @@ use std::fs;
 use std::path::Path;
 
 use fouettes_proto::{
-    decode, encode, AgentUplink, HubDownlink, Intent, IntentResponse, UplinkError, Value,
+    decode, encode, AgentUplink, ExecutorEvent, ExecutorEventKind, HubDownlink, Intent,
+    IntentResponse, UplinkError, Value,
 };
 use serde_json::Value as Json;
 
@@ -91,6 +92,28 @@ fn uplink_shared_vectors_when_encoded_match_hex_and_round_trip() {
     assert_eq!(
         AgentUplink::decode(&decode_hex(response_hex)),
         Ok(response_message)
+    );
+
+    let event = load_vector("executor-event.json");
+    let event_message = AgentUplink::ExecutorEvent(ExecutorEvent {
+        executor: event["decoded"]["executor"]
+            .as_str()
+            .expect("executor")
+            .to_owned(),
+        event: ExecutorEventKind::RegistrationRejected,
+        reason: event["decoded"]["reason"]
+            .as_str()
+            .expect("event reason")
+            .to_owned(),
+    });
+    let event_hex = event["hex"].as_str().expect("event hex");
+    assert_eq!(
+        event_message.encode().expect("encode executor event"),
+        decode_hex(event_hex)
+    );
+    assert_eq!(
+        AgentUplink::decode(&decode_hex(event_hex)),
+        Ok(event_message)
     );
 }
 

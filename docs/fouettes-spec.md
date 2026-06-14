@@ -51,7 +51,8 @@
 - Intent 监听与 9P 监听分离，仅绑定 loopback；端口由 `FOUETTES_HUB_INTENT_PORT` 配置，默认 `5641`。Agent 通过 `FOUETTES_AGENT_HUB_ADDR` 连接，默认 `localhost:5641`，主机名同时用于 TLS 服务端身份验证。
 - Agent 必须提供 `FOUETTES_AGENT_TLS_CA_CERT`、`FOUETTES_AGENT_TLS_CERT`、`FOUETTES_AGENT_TLS_KEY`，不存在跳过证书校验的开关。续租间隔与 TTL 分别由 `FOUETTES_AGENT_LEASE_RENEW_MS`、`FOUETTES_AGENT_LEASE_TTL_MS` 配置，默认 1000/5000 毫秒且续租间隔必须小于 TTL；重连初始/最大退避由 `FOUETTES_AGENT_RECONNECT_INITIAL_MS`、`FOUETTES_AGENT_RECONNECT_MAX_MS` 配置，默认 200/5000 毫秒。
 - Agent 本地 journal 路径由 `FOUETTES_AGENT_JOURNAL_PATH` 配置，默认 `fouettes-agent.db`，必须使用独立于 Hub 数据库的 SQLite 文件；空路径拒绝启动。
-- 传输帧为四字节大端长度前缀加封闭确定性 CBOR envelope，body 上限 1 MiB。控制消息仅承载租约请求/授予；Intent 与 ACK/result/uncertain/rejected 以嵌套原始 CBOR 字节承载，字段与拒绝规则见 `proto/intent.cddl`，未知类型、错误方向、缺字段及变体外字段一律拒绝。`rejected` 仅表示执行前的 fencing 或断链准入拒收，不表示执行结果不确定，也不触发 uncertain 审计与人工处理。
+- Executor 启动清单由 `FOUETTES_AGENT_EXECUTORS` 配置，是 `[{"name":"...","program":"...","args":["..."],"verbs":["..."]}]` 形式的 JSON 数组，默认空数组；`program/args` 不经过 shell，name 必须唯一，verb 必须非空且全局唯一。握手、health、TERM/KILL 宽限、重启初始/最大退避分别由 `FOUETTES_AGENT_EXECUTOR_HANDSHAKE_TIMEOUT_MS`、`FOUETTES_AGENT_EXECUTOR_HEALTH_TIMEOUT_MS`、`FOUETTES_AGENT_EXECUTOR_TERMINATION_GRACE_MS`、`FOUETTES_AGENT_EXECUTOR_RESTART_INITIAL_MS`、`FOUETTES_AGENT_EXECUTOR_RESTART_MAX_MS` 配置，默认 2000/3000/500/100/2000 毫秒；`FOUETTES_AGENT_EXECUTOR_MAX_RESTARTS` 是每种 executor 在 agent 生命周期内的总重启预算，默认 5，允许配置为 0。
+- 传输帧为四字节大端长度前缀加封闭确定性 CBOR envelope，body 上限 1 MiB。控制消息承载租约请求/授予及关键 executor 事件；Intent 与 ACK/result/failure/uncertain/rejected 以嵌套原始 CBOR 字节承载，字段与拒绝规则见 `proto/intent.cddl`，未知类型、错误方向、缺字段及变体外字段一律拒绝。`failure` 是带 `error { code, message }` 的确定执行失败，与成功和不确定终态严格区分；`rejected` 仅表示执行前的 fencing 或断链准入拒收，不表示执行结果不确定，也不触发 uncertain 审计与人工处理。握手拒绝与重启耗尽事件仅包含 executor 种类、封闭事件类别及非机密诊断，不携带命令参数或执行载荷，取得租约后发送，断链期间待报。
 - Hub 从已验证证书取得节点名与 node_class，以 DER 证书的小写 SHA-256 指纹核验持久身份；同名异证书或 node_class 变化拒绝续租。连接建立与周期消息均通过 P15 事务续租。断连只停止续租，不立即删除租约或提升 epoch；后台仅按 `expires_at <= now` 过期租约并单调 fencing，重连不引入其他死亡信号。
 
 ```cddl
@@ -72,6 +73,8 @@ intent = {
 ### 2.3 Executor 面（agent→executor）
 
 长度前缀 CBOR 帧，五种消息：`register / invoke / progress / result / health`。tokio 监管子进程：超时终止、异常退出拉起、握手失败拒绝注册。
+
+每种 executor 只有一个子进程并串行处理 invoke，不同种类各自独立。首帧必须是有界的合法 `register`，其 executor 名称和 verb 列表必须与启动清单完全一致，否则终止实例且绝不发送 invoke。stdout 由独立异步读取任务解码，监管循环不取消半帧读取；stdin/stdout 全部使用非阻塞异步 IO。注册成功后按 verb 白名单路由；健康窗口内未收到合法 `health`、收到 `unhealthy`、非法帧、子进程退出均使当前实例不可用。invoke 使用 Intent 绝对 deadline，超时或实例不可用先发送 TERM，宽限后 KILL，迟到结果不得改判。进行中的调用形成确定失败终态；实例按注册配置退避拉起，预算耗尽后停止该种类并上报 Hub，agent 本身保持运行。
 
 ---
 
@@ -212,8 +215,9 @@ received → before-image → executed → result
 - `received` 落盘成功才 ACK hub。Agent journal 使用 WAL 与 `synchronous=FULL`；插入提交失败时不返回 ACK，也不执行 Intent。
 - `before-image`：config 类读取当前状态；碰数据类先调快照钩子（见 §6）。进入 `executed` 的提交必须先于 executor 调用，使执行期间崩溃也能被恢复扫描识别。
 - 崩溃恢复 = 扫描 journal 寻找断头行。`received` 补 ACK 后继续，`before-image` 从执行前阶段继续；`executed` 无 result 时按 Intent 中持久化的注册表幂等元数据判定：幂等动词安全重放并保存结果，非幂等动词原子迁移到 `uncertain` 终态，之后只能重报、只能由人工动作解除，代码不存在自动清除路径。`result` 与 `uncertain` 均直接重报持久化内容，不再次调用 executor。
-- 恢复扫描写 Agent 本地结构化日志；待 Hub 租约建立后，通过现有 Intent 响应通道上报 ACK/result/uncertain。恢复扫描本身不产生 `rejected`；后者只用于实时准入拒收，不参与崩溃恢复。
+- 恢复扫描写 Agent 本地结构化日志；待 Hub 租约建立后，通过现有 Intent 响应通道上报 ACK/result/failure/uncertain。恢复扫描本身不产生 `rejected`；后者只用于实时准入拒收，不参与崩溃恢复。
 - **有效恰好一次**：`idempotency_key` 唯一约束；相同键必须对应完全相同的规范化 Intent 语义，旧记录缺少可选字段与其显式默认值等价，冲突工作单直接拒绝。重复 Intent 在 `received`/`before-image` 时继续原流程；若 `executed` 的原调用仍在执行则只 ACK 并等待，当前串行 uplink 不会并发进入接收路径，因此实际收到 `executed` 重复即表示原流程已中断，ACK 后走幂等/uncertain 恢复决策而非无限等待。`result` 返回缓存的原始 CBOR 字节，`uncertain` 返回同一终态。除中断恢复明确允许的幂等重放外，这些路径均不额外调用 executor。完全相同的重复投递优先按本节去重；fencing 与 draining 的 `rejected` 仅用于此前未落盘的新工作，不覆盖已持久工作的恢复响应。
+- **执行失败终态**：executor 返回的 `result.status = "failure"`、invoke 超时、子进程异常退出、health 失败及不可用实例都形成带稳定 `error.code` 和非机密 `error.message` 的确定失败。Agent journal 仍以 `result` 表示调用已形成终态，但通过独立错误字段区分成功与失败；成功保留原始输出字节，失败不伪造输出。失败缓存按原响应重报且不自动重试，Hub 以 `status = "failure"` 持久化，既不当作成功，也不触发 `uncertain` 的 emergency 审计。Agent 自身在 `executed` 后崩溃的恢复规则不变：幂等工作安全重放，非幂等工作进入 `uncertain`。
 - **非幂等动词在 `executed` 后崩溃** → 标记为 `uncertain`，该 goal 停止自动补偿，升级人工处理。Hub 将终态响应与最高级 `emergency` 审计写入同一事务；`/goal/<id>/status` 包含 `uncertain: true` 及 `(intent_id, reason)` 详情。后续补偿触发器必须先查询 uncertain 守卫，结果不确定时停止一切自动处理。
 
 ### 5.2 Fencing
@@ -222,7 +226,7 @@ agent 持久化单行表 `fencing(epoch)`，记录最近准入的新 Intent toke
 
 重连收到 lease grant 后，以 `max(local, hub_epoch - 1)` 校准本地下界且绝不回退：Hub epoch 是当前首个可准入 token，其前驱是兼容严格 `<=` 的最大安全持久值。校准持久化成功后才离开 draining 并接收新工作。
 
-**断链期间的本地执行约束（三条禁止）**：只准完成已收到的 intent，不准开启新的 intent，不准自行重试 saga。连接丢失立即进入 draining，已接收的非终态 journal 行继续完成，ACK/result/uncertain 仅进入待上报队列，重连校准后再发送；终态行不因 draining 重复排队。允许继续执行的理由：断链不等于节点死亡，完成已接收的工作是对可用性的最低承诺；设置禁止的理由：断链期间 hub 已失去对执行过程的观测，agent 的任何主动行为均无法审计。
+**断链期间的本地执行约束（三条禁止）**：只准完成已收到的 intent，不准开启新的 intent，不准自行重试 saga。连接丢失立即进入 draining，已接收的非终态 journal 行继续完成，ACK/result/failure/uncertain 仅进入待上报队列，重连校准后再发送；终态行不因 draining 重复排队。允许继续执行的理由：断链不等于节点死亡，完成已接收的工作是对可用性的最低承诺；设置禁止的理由：断链期间 hub 已失去对执行过程的观测，agent 的任何主动行为均无法审计。
 
 ### 5.3 内置回滚能力（executor 可替换设计）
 

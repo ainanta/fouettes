@@ -9,6 +9,7 @@ use tracing::{error, info};
 mod crash_injection;
 mod journal;
 mod state_machine;
+mod supervisor;
 mod uplink;
 
 #[tokio::main]
@@ -32,10 +33,18 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let (executor_events, event_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let executor = match supervisor::ExecutorSupervisor::start(&config.executor, executor_events) {
+        Ok(executor) => executor,
+        Err(error) => {
+            error!(event = "agent.executor.config.invalid", error);
+            return ExitCode::FAILURE;
+        }
+    };
     let state_machine = state_machine::StateMachine::new(
         journal,
         state_machine::EmptyMapBeforeImage,
-        state_machine::EmptyMapExecutor,
+        executor,
         state_machine::SystemClock,
     );
     let tls_paths = ClientTlsPaths {
@@ -63,7 +72,15 @@ async fn main() -> ExitCode {
         }
     };
     info!(event = "agent.started", version = env!("CARGO_PKG_VERSION"));
-    match uplink::run(config, tls_config, server_name, &state_machine).await {
+    match uplink::run(
+        config,
+        tls_config,
+        server_name,
+        &state_machine,
+        event_receiver,
+    )
+    .await
+    {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             error!(event = "agent.runtime.failed", error);

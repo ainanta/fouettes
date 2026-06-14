@@ -8,6 +8,48 @@ use std::fmt;
 
 use crate::{decode, encode, CborError, Intent, IntentError, IntentResponse, Value};
 
+/// Summary: closed set of executor lifecycle events reported to the Hub.
+/// 上报给 Hub 的封闭 executor 生命周期事件集合。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutorEventKind {
+    /// Registration handshake was rejected and the child was terminated.
+    /// 注册握手被拒绝，子进程已终止。
+    RegistrationRejected,
+    /// Restart budget was exhausted and the executor remains stopped.
+    /// 重启预算已耗尽，executor 保持停止。
+    RestartExhausted,
+}
+
+impl ExecutorEventKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::RegistrationRejected => "registration_rejected",
+            Self::RestartExhausted => "restart_exhausted",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, UplinkError> {
+        match value {
+            "registration_rejected" => Ok(Self::RegistrationRejected),
+            "restart_exhausted" => Ok(Self::RestartExhausted),
+            _ => Err(UplinkError::InvalidField("event")),
+        }
+    }
+}
+
+/// Summary: non-secret executor lifecycle diagnostic sent over the existing uplink.
+/// 通过现有 uplink 发送的非机密 executor 生命周期诊断。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutorEvent {
+    /// Stable configured executor kind name. 配置的稳定 executor 种类名称。
+    pub executor: String,
+    /// Closed lifecycle event category. 封闭的生命周期事件类别。
+    pub event: ExecutorEventKind,
+    /// Non-secret diagnostic without command arguments or payload data.
+    /// 不含命令参数或载荷数据的非机密诊断。
+    pub reason: String,
+}
+
 /// Summary: one message accepted from an authenticated agent connection.
 /// 从已认证 agent 连接接收的一种消息。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +63,9 @@ pub enum AgentUplink {
     /// Carries one complete P05 response as opaque nested CBOR.
     /// 以不透明嵌套 CBOR 承载一个完整 P05 响应。
     IntentResponse(IntentResponse),
+    /// Reports a critical executor lifecycle event after lease establishment.
+    /// 在租约建立后上报关键 executor 生命周期事件。
+    ExecutorEvent(ExecutorEvent),
 }
 
 /// Summary: one message sent from the hub to an authenticated agent connection.
@@ -49,6 +94,7 @@ impl AgentUplink {
         encode_wire(&match self {
             Self::LeaseRequest { ttl_ms } => WireMessage::LeaseRequest { ttl_ms: *ttl_ms },
             Self::IntentResponse(response) => WireMessage::IntentResponse(response.clone()),
+            Self::ExecutorEvent(event) => WireMessage::ExecutorEvent(event.clone()),
         })
     }
 
@@ -60,6 +106,7 @@ impl AgentUplink {
         match decode_wire(bytes)? {
             WireMessage::LeaseRequest { ttl_ms } => Ok(Self::LeaseRequest { ttl_ms }),
             WireMessage::IntentResponse(response) => Ok(Self::IntentResponse(response)),
+            WireMessage::ExecutorEvent(event) => Ok(Self::ExecutorEvent(event)),
             _ => Err(UplinkError::InvalidField("agent message direction")),
         }
     }
@@ -147,6 +194,7 @@ enum WireMessage {
     LeaseGrant { fencing_token: u64, expires_at: u64 },
     Intent(Intent),
     IntentResponse(IntentResponse),
+    ExecutorEvent(ExecutorEvent),
 }
 
 #[derive(Clone, Copy)]
@@ -155,6 +203,7 @@ enum WireKind {
     LeaseGrant,
     Intent,
     IntentResponse,
+    ExecutorEvent,
 }
 
 impl WireKind {
@@ -164,6 +213,7 @@ impl WireKind {
             "lease_grant" => Ok(Self::LeaseGrant),
             "intent" => Ok(Self::Intent),
             "intent_response" => Ok(Self::IntentResponse),
+            "executor_event" => Ok(Self::ExecutorEvent),
             _ => Err(UplinkError::InvalidField("type")),
         }
     }
@@ -174,6 +224,7 @@ impl WireKind {
             Self::LeaseGrant => "lease_grant",
             Self::Intent => "intent",
             Self::IntentResponse => "intent_response",
+            Self::ExecutorEvent => "executor_event",
         }
     }
 
@@ -183,6 +234,7 @@ impl WireKind {
             Self::LeaseGrant => matches!(field, "type" | "fencing_token" | "expires_at"),
             Self::Intent => matches!(field, "type" | "intent"),
             Self::IntentResponse => matches!(field, "type" | "response"),
+            Self::ExecutorEvent => matches!(field, "type" | "executor" | "event" | "reason"),
         }
     }
 }
@@ -194,6 +246,9 @@ struct WireFields {
     expires_at: Option<u64>,
     intent: Option<Vec<u8>>,
     response: Option<Vec<u8>>,
+    executor: Option<String>,
+    event: Option<ExecutorEventKind>,
+    reason: Option<String>,
 }
 
 fn encode_wire(message: &WireMessage) -> Result<Vec<u8>, UplinkError> {
@@ -226,6 +281,19 @@ fn encode_wire(message: &WireMessage) -> Result<Vec<u8>, UplinkError> {
                 Value::Bytes(response.encode().map_err(UplinkError::Intent)?),
             )],
         ),
+        WireMessage::ExecutorEvent(event) => {
+            if event.executor.is_empty() || event.reason.is_empty() {
+                return Err(UplinkError::InvalidField("executor event"));
+            }
+            (
+                WireKind::ExecutorEvent,
+                vec![
+                    entry("executor", Value::Text(event.executor.clone())),
+                    entry("event", Value::Text(event.event.as_str().to_owned())),
+                    entry("reason", Value::Text(event.reason.clone())),
+                ],
+            )
+        }
     };
     let mut entries = payload;
     entries.push(entry("type", Value::Text(kind.name().to_owned())));
@@ -265,6 +333,9 @@ fn decode_wire(bytes: &[u8]) -> Result<WireMessage, UplinkError> {
             "expires_at" => fields.expires_at = Some(parse_uint(value, "expires_at")?),
             "intent" => fields.intent = Some(parse_bytes(value, "intent")?),
             "response" => fields.response = Some(parse_bytes(value, "response")?),
+            "executor" => fields.executor = Some(parse_text(value, "executor")?),
+            "event" => fields.event = Some(ExecutorEventKind::parse(&parse_text(value, "event")?)?),
+            "reason" => fields.reason = Some(parse_text(value, "reason")?),
             _ => return Err(UplinkError::InvalidField("unknown field")),
         }
     }
@@ -288,6 +359,20 @@ fn decode_wire(bytes: &[u8]) -> Result<WireMessage, UplinkError> {
                 .response
                 .ok_or(UplinkError::MissingField("response"))?,
         )?)),
+        WireKind::ExecutorEvent => {
+            let executor = fields
+                .executor
+                .ok_or(UplinkError::MissingField("executor"))?;
+            let reason = fields.reason.ok_or(UplinkError::MissingField("reason"))?;
+            if executor.is_empty() || reason.is_empty() {
+                return Err(UplinkError::InvalidField("executor event"));
+            }
+            Ok(WireMessage::ExecutorEvent(ExecutorEvent {
+                executor,
+                event: fields.event.ok_or(UplinkError::MissingField("event"))?,
+                reason,
+            }))
+        }
     }
 }
 
@@ -300,6 +385,13 @@ fn parse_uint(value: Value, name: &'static str) -> Result<u64, UplinkError> {
         return Err(UplinkError::InvalidField(name));
     };
     Ok(number)
+}
+
+fn parse_text(value: Value, name: &'static str) -> Result<String, UplinkError> {
+    let Value::Text(text) = value else {
+        return Err(UplinkError::InvalidField(name));
+    };
+    Ok(text)
 }
 
 fn parse_bytes(value: Value, name: &'static str) -> Result<Vec<u8>, UplinkError> {

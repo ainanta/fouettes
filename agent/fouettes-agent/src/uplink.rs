@@ -4,12 +4,14 @@ use std::time::Duration;
 
 use fouettes_agent_core::ReconnectBackoff;
 use fouettes_config::AgentConfig;
-use fouettes_proto::{read_frame, write_frame, AgentUplink, Frame, HubDownlink, IntentResponse};
+use fouettes_proto::{
+    read_frame, write_frame, AgentUplink, ExecutorEvent, Frame, HubDownlink, IntentResponse,
+};
 use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
 use tokio::io::{AsyncWrite, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 use tokio_rustls::TlsConnector;
@@ -20,6 +22,11 @@ use crate::state_machine::{AgentStateMachine, ReceiveDisposition};
 type AgentStream = tokio_rustls::client::TlsStream<TcpStream>;
 type AgentWriter = WriteHalf<AgentStream>;
 type SharedWriter = Arc<Mutex<AgentWriter>>;
+
+struct ExecutorEventChannel<'a> {
+    receiver: &'a mut mpsc::UnboundedReceiver<ExecutorEvent>,
+    pending: &'a mut VecDeque<ExecutorEvent>,
+}
 
 /// Summary: recovers the journal, then runs the reconnecting uplink until cancelled.
 /// 恢复 journal，随后持续运行可重连 uplink 直至取消。
@@ -34,9 +41,14 @@ pub async fn run(
     tls_config: Arc<ClientConfig>,
     server_name: ServerName<'static>,
     state_machine: &AgentStateMachine,
+    mut executor_events: mpsc::UnboundedReceiver<ExecutorEvent>,
 ) -> Result<(), String> {
     let mut pending_responses = VecDeque::new();
-    let recovered = state_machine.recover().map_err(|error| error.to_string())?;
+    let mut pending_executor_events = VecDeque::new();
+    let recovered = state_machine
+        .recover()
+        .await
+        .map_err(|error| error.to_string())?;
     info!(
         event = "agent.journal.recovery.scanned",
         rows = recovered.len()
@@ -56,6 +68,7 @@ pub async fn run(
     )
     .map_err(|error| error.to_string())?;
     loop {
+        drain_executor_events(&mut executor_events, &mut pending_executor_events);
         let outcome = run_connection(
             &config,
             tls_config.clone(),
@@ -63,13 +76,21 @@ pub async fn run(
             &mut backoff,
             state_machine,
             &mut pending_responses,
+            &mut ExecutorEventChannel {
+                receiver: &mut executor_events,
+                pending: &mut pending_executor_events,
+            },
         )
         .await;
         state_machine.on_connection_lost();
+        drain_executor_events(&mut executor_events, &mut pending_executor_events);
         if let Err(error) = outcome {
             warn!(event = "agent.connection.closed", error);
         }
-        let drained = state_machine.drain().map_err(|error| error.to_string())?;
+        let drained = state_machine
+            .drain()
+            .await
+            .map_err(|error| error.to_string())?;
         for work in drained {
             info!(
                 event = "agent.partition.drained",
@@ -94,6 +115,7 @@ async fn run_connection(
     backoff: &mut ReconnectBackoff,
     state_machine: &AgentStateMachine,
     pending_responses: &mut VecDeque<IntentResponse>,
+    executor_events: &mut ExecutorEventChannel<'_>,
 ) -> Result<(), String> {
     let tcp = timeout(
         config.lease_ttl,
@@ -131,6 +153,7 @@ async fn run_connection(
         backoff,
         state_machine,
         pending_responses,
+        executor_events,
     )
     .await;
     renewal.abort();
@@ -164,6 +187,7 @@ async fn receive_messages(
     backoff: &mut ReconnectBackoff,
     state_machine: &AgentStateMachine,
     pending_responses: &mut VecDeque<IntentResponse>,
+    executor_events: &mut ExecutorEventChannel<'_>,
 ) -> Result<(), String> {
     loop {
         let frame = read_frame(reader)
@@ -179,6 +203,8 @@ async fn receive_messages(
                     .map_err(|error| error.to_string())?;
                 backoff.reset();
                 info!(event = "agent.lease.granted", fencing_token, expires_at,);
+                drain_executor_events(executor_events.receiver, executor_events.pending);
+                flush_executor_events(writer, executor_events.pending).await?;
                 flush_responses(writer, pending_responses).await?;
             }
             HubDownlink::Intent(work_order) => {
@@ -197,6 +223,7 @@ async fn receive_messages(
                 if receipt.disposition == ReceiveDisposition::Advance {
                     let result = state_machine
                         .advance(&work_order.idempotency_key)
+                        .await
                         .map_err(|error| error.to_string())?;
                     pending_responses.push_back(result);
                     flush_responses(writer, pending_responses).await?;
@@ -204,6 +231,28 @@ async fn receive_messages(
             }
         }
     }
+}
+
+fn drain_executor_events(
+    receiver: &mut mpsc::UnboundedReceiver<ExecutorEvent>,
+    pending: &mut VecDeque<ExecutorEvent>,
+) {
+    while let Ok(event) = receiver.try_recv() {
+        pending.push_back(event);
+    }
+}
+
+async fn flush_executor_events(
+    writer: &SharedWriter,
+    pending: &mut VecDeque<ExecutorEvent>,
+) -> Result<(), String> {
+    while let Some(event) = pending.front() {
+        let mut locked = writer.lock().await;
+        send_message(&mut *locked, AgentUplink::ExecutorEvent(event.clone())).await?;
+        info!(event = "agent.executor.event.sent", executor = %event.executor, category = ?event.event);
+        pending.pop_front();
+    }
+    Ok(())
 }
 
 async fn flush_responses(
@@ -225,12 +274,14 @@ where
     let intent_id = match &response {
         IntentResponse::Ack { intent_id }
         | IntentResponse::Result { intent_id, .. }
+        | IntentResponse::Failure { intent_id, .. }
         | IntentResponse::Uncertain { intent_id, .. }
         | IntentResponse::Rejected { intent_id, .. } => *intent_id,
     };
     let status = match &response {
         IntentResponse::Ack { .. } => "ack",
         IntentResponse::Result { .. } => "result",
+        IntentResponse::Failure { .. } => "failure",
         IntentResponse::Uncertain { .. } => "uncertain",
         IntentResponse::Rejected { .. } => "rejected",
     };

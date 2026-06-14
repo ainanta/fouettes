@@ -111,6 +111,18 @@ fn record_in_transaction(
         received_at,
         occurred_at,
       )
+    intent.ResponseFailure(_, error) ->
+      record_terminal(
+        store,
+        conn,
+        Terminal("failure", None, Some(error.code <> ": " <> error.message)),
+        response,
+        work_order,
+        journal,
+        actor,
+        received_at,
+        occurred_at,
+      )
     intent.ResponseUncertain(_, reason) ->
       record_terminal(
         store,
@@ -344,6 +356,7 @@ fn response_intent_id(response: intent.IntentResponse) -> BitArray {
   case response {
     intent.ResponseAck(intent_id) -> intent_id
     intent.ResponseResult(intent_id, _) -> intent_id
+    intent.ResponseFailure(intent_id, _) -> intent_id
     intent.ResponseUncertain(intent_id, _) -> intent_id
     intent.ResponseRejected(intent_id, _) -> intent_id
   }

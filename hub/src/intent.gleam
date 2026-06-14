@@ -51,6 +51,12 @@ pub type Intent {
   )
 }
 
+/// Summary: structured non-secret execution failure diagnostics.
+/// 结构化的非机密执行失败诊断。
+pub type ExecutionError {
+  ExecutionError(code: String, message: String)
+}
+
 /// Summary: agent-to-hub terminal or acknowledgement response.
 /// Agent 返回 hub 的终态或确认响应。
 pub type IntentResponse {
@@ -59,6 +65,9 @@ pub type IntentResponse {
   ResponseAck(intent_id: BitArray)
   /// Successful result carrying original CBOR bytes. 成功结果，承载原始 CBOR 字节。
   ResponseResult(intent_id: BitArray, result: BitArray)
+  /// Definitive execution failure with structured diagnostics.
+  /// 确定的执行失败，携带结构化诊断。
+  ResponseFailure(intent_id: BitArray, error: ExecutionError)
   /// Terminal uncertainty requiring human review. 需要人工审查的不确定终态。
   ResponseUncertain(intent_id: BitArray, reason: String)
   /// Admission rejection before journal insertion or execution.
@@ -108,8 +117,8 @@ pub fn encode(message: Intent) -> Result(BitArray, IntentError) {
   )
 }
 
-/// Summary: encodes one closed ACK/result/uncertain/rejected response as deterministic CBOR.
-/// 将一个封闭的 ACK/result/uncertain/rejected 响应编码为确定性 CBOR。
+/// Summary: encodes one closed ACK/result/failure/uncertain/rejected response as deterministic CBOR.
+/// 将一个封闭的 ACK/result/failure/uncertain/rejected 响应编码为确定性 CBOR。
 /// Returns: exact response bytes; result payloads are copied without interpretation.
 /// 返回响应字节；结果载荷原样复制，不作解释。
 /// Errors: rejects identifiers not exactly 16 bytes long.
@@ -127,6 +136,11 @@ pub fn encode_response(
       #(cbor.Text("status"), cbor.Text("result")),
       #(cbor.Text("result"), cbor.Bytes(result)),
     ])
+    ResponseFailure(intent_id:, error:) -> #(intent_id, [
+      #(cbor.Text("intent_id"), cbor.Bytes(intent_id)),
+      #(cbor.Text("status"), cbor.Text("failure")),
+      #(cbor.Text("error"), encode_execution_error(error)),
+    ])
     ResponseUncertain(intent_id:, reason:) -> #(intent_id, [
       #(cbor.Text("intent_id"), cbor.Bytes(intent_id)),
       #(cbor.Text("status"), cbor.Text("uncertain")),
@@ -139,6 +153,11 @@ pub fn encode_response(
     ])
   }
   use Nil <- result.try(validate_identifier(intent_id))
+  use Nil <- result.try(case response {
+    ResponseFailure(error: ExecutionError(code: "", ..), ..) ->
+      Error(InvalidField(name: "error.code"))
+    _ -> Ok(Nil)
+  })
   Ok(cbor.encode(cbor.Map(entries)))
 }
 
@@ -209,13 +228,14 @@ type ResponseFields {
     status: Option(String),
     result: Option(BitArray),
     reason: Option(String),
+    error: Option(ExecutionError),
   )
 }
 
 /// Summary: decodes one response and binds payload rules to its status discriminator.
 /// 解码一个响应，并按 status 判别值绑定载荷规则。
 /// Errors: rejects unknown statuses, missing or unknown fields, wrong types, invalid ULID
-/// lengths, ACK payloads, and mixed result/uncertain/rejected payloads.
+/// lengths, ACK payloads, and mixed result/failure/uncertain/rejected payloads.
 /// 拒绝未知状态、缺失或未知字段、错误类型、非法 ULID 长度、ACK 载荷及混合响应载荷。
 pub fn decode_response(bytes: BitArray) -> Result(IntentResponse, IntentError) {
   use value <- result.try(cbor.decode(bytes) |> result.map_error(CborError))
@@ -223,34 +243,42 @@ pub fn decode_response(bytes: BitArray) -> Result(IntentResponse, IntentError) {
     cbor.Map(entries) -> {
       use fields <- result.try(list.try_fold(
         entries,
-        ResponseFields(None, None, None, None),
+        ResponseFields(None, None, None, None, None),
         response_field,
       ))
       use intent_id <- result.try(required(fields.intent_id, "intent_id"))
       use status <- result.try(required(fields.status, "status"))
       case status {
         "ack" ->
-          case fields.result, fields.reason {
-            None, None -> Ok(ResponseAck(intent_id:))
-            _, _ -> Error(InvalidField(name: "ack payload"))
+          case fields.result, fields.reason, fields.error {
+            None, None, None -> Ok(ResponseAck(intent_id:))
+            _, _, _ -> Error(InvalidField(name: "ack payload"))
           }
         "result" ->
-          case fields.result, fields.reason {
-            Some(result), None -> Ok(ResponseResult(intent_id:, result:))
-            None, None -> Error(MissingField(name: "result"))
-            _, _ -> Error(InvalidField(name: "result payload"))
+          case fields.result, fields.reason, fields.error {
+            Some(result), None, None -> Ok(ResponseResult(intent_id:, result:))
+            None, None, None -> Error(MissingField(name: "result"))
+            _, _, _ -> Error(InvalidField(name: "result payload"))
+          }
+        "failure" ->
+          case fields.result, fields.reason, fields.error {
+            None, None, Some(error) -> Ok(ResponseFailure(intent_id:, error:))
+            None, None, None -> Error(MissingField(name: "error"))
+            _, _, _ -> Error(InvalidField(name: "failure payload"))
           }
         "uncertain" ->
-          case fields.result, fields.reason {
-            None, Some(reason) -> Ok(ResponseUncertain(intent_id:, reason:))
-            None, None -> Error(MissingField(name: "reason"))
-            _, _ -> Error(InvalidField(name: "uncertain payload"))
+          case fields.result, fields.reason, fields.error {
+            None, Some(reason), None ->
+              Ok(ResponseUncertain(intent_id:, reason:))
+            None, None, None -> Error(MissingField(name: "reason"))
+            _, _, _ -> Error(InvalidField(name: "uncertain payload"))
           }
         "rejected" ->
-          case fields.result, fields.reason {
-            None, Some(reason) -> Ok(ResponseRejected(intent_id:, reason:))
-            None, None -> Error(MissingField(name: "reason"))
-            _, _ -> Error(InvalidField(name: "rejected payload"))
+          case fields.result, fields.reason, fields.error {
+            None, Some(reason), None ->
+              Ok(ResponseRejected(intent_id:, reason:))
+            None, None, None -> Error(MissingField(name: "reason"))
+            _, _, _ -> Error(InvalidField(name: "rejected payload"))
           }
         _ -> Error(InvalidField(name: "status"))
       }
@@ -330,6 +358,10 @@ fn response_field(
       use parsed <- result.try(parse_text(value, "reason"))
       Ok(ResponseFields(..fields, reason: Some(parsed)))
     }
+    #(cbor.Text("error"), value) -> {
+      use parsed <- result.try(decode_execution_error(value))
+      Ok(ResponseFields(..fields, error: Some(parsed)))
+    }
     #(cbor.Text(_), _) -> Error(InvalidField(name: "unknown field"))
     _ -> Error(InvalidField(name: "field name must be text"))
   }
@@ -381,6 +413,29 @@ fn parse_bytes(
   case value {
     cbor.Bytes(bytes) -> Ok(bytes)
     _ -> Error(InvalidField(name:))
+  }
+}
+
+fn encode_execution_error(error: ExecutionError) -> cbor.Value {
+  cbor.Map([
+    #(cbor.Text("code"), cbor.Text(error.code)),
+    #(cbor.Text("message"), cbor.Text(error.message)),
+  ])
+}
+
+fn decode_execution_error(
+  value: cbor.Value,
+) -> Result(ExecutionError, IntentError) {
+  case value {
+    cbor.Map([
+      #(cbor.Text("code"), cbor.Text(code)),
+      #(cbor.Text("message"), cbor.Text(message)),
+    ]) ->
+      case code {
+        "" -> Error(InvalidField(name: "error.code"))
+        _ -> Ok(ExecutionError(code:, message:))
+      }
+    _ -> Error(InvalidField(name: "error"))
   }
 }
 

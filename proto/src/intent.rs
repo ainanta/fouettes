@@ -8,6 +8,7 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::str::FromStr;
 
+use crate::executor::ExecutionError;
 use crate::{decode, encode, CborError, Value};
 
 const ULID_LENGTH: usize = 16;
@@ -308,6 +309,14 @@ pub enum IntentResponse {
         /// 原始或缓存结果字节，此处绝不重新编码。
         result: Vec<u8>,
     },
+    /// Definitive execution failure with structured non-secret diagnostics.
+    /// 确定的执行失败，携带结构化的非机密诊断。
+    Failure {
+        /// Failed intent identifier. 失败 intent 的标识。
+        intent_id: Ulid,
+        /// Stable failure code and diagnostic detail. 稳定失败代码及诊断详情。
+        error: ExecutionError,
+    },
     /// Terminal uncertainty requiring human review.
     /// 需要人工审查的不确定终态。
     Uncertain {
@@ -327,11 +336,16 @@ pub enum IntentResponse {
 }
 
 impl IntentResponse {
-    /// Summary: encodes the closed ACK/result/uncertain/rejected shape as deterministic CBOR.
-    /// 将封闭的 ACK/result/uncertain/rejected 结构编码为确定性 CBOR。
+    /// Summary: encodes the closed ACK/result/failure/uncertain/rejected shape as deterministic CBOR.
+    /// 将封闭的 ACK/result/failure/uncertain/rejected 结构编码为确定性 CBOR。
     /// Returns: exact response bytes; result payloads are copied without interpretation.
     /// 返回响应字节；结果载荷原样复制，不作解释。
     pub fn encode(&self) -> Result<Vec<u8>, IntentError> {
+        if let Self::Failure { error, .. } = self {
+            if error.code.is_empty() {
+                return Err(IntentError::InvalidField("error.code"));
+            }
+        }
         let entries = match self {
             Self::Ack { intent_id } => vec![
                 text_entry("intent_id", Value::Bytes(intent_id.0.to_vec())),
@@ -341,6 +355,11 @@ impl IntentResponse {
                 text_entry("intent_id", Value::Bytes(intent_id.0.to_vec())),
                 text_entry("status", Value::Text("result".to_owned())),
                 text_entry("result", Value::Bytes(result.clone())),
+            ],
+            Self::Failure { intent_id, error } => vec![
+                text_entry("intent_id", Value::Bytes(intent_id.0.to_vec())),
+                text_entry("status", Value::Text("failure".to_owned())),
+                text_entry("error", encode_execution_error(error)),
             ],
             Self::Uncertain { intent_id, reason } => vec![
                 text_entry("intent_id", Value::Bytes(intent_id.0.to_vec())),
@@ -359,7 +378,7 @@ impl IntentResponse {
     /// Summary: decodes one response and binds payload rules to its status discriminator.
     /// 解码一个响应，并按 status 判别值绑定载荷规则。
     /// Errors: rejects unknown statuses, missing or unknown fields, wrong types, invalid ULID
-    /// lengths, ACK payloads, and mixed result/uncertain/rejected payloads.
+    /// lengths, ACK payloads, and mixed result/failure/uncertain/rejected payloads.
     /// 拒绝未知状态、缺失或未知字段、错误类型、非法 ULID 长度、ACK 载荷及混合响应载荷。
     pub fn decode(bytes: &[u8]) -> Result<Self, IntentError> {
         let value = decode(bytes).map_err(IntentError::Cbor)?;
@@ -370,6 +389,7 @@ impl IntentResponse {
         let mut status = None;
         let mut result = None;
         let mut reason = None;
+        let mut error = None;
         for (key, value) in entries {
             let Value::Text(name) = key else {
                 return Err(IntentError::InvalidField("field name must be text"));
@@ -379,29 +399,35 @@ impl IntentResponse {
                 "status" => status = Some(parse_text(value, "status")?),
                 "result" => result = Some(parse_bytes(value, "result")?),
                 "reason" => reason = Some(parse_text(value, "reason")?),
+                "error" => error = Some(decode_execution_error(&value)?),
                 _ => return Err(IntentError::InvalidField("unknown field")),
             }
         }
         let intent_id = required(intent_id, "intent_id")?;
         let status = required(status, "status")?;
         match status.as_str() {
-            "ack" => match (result, reason) {
-                (None, None) => Ok(Self::Ack { intent_id }),
+            "ack" => match (result, reason, error) {
+                (None, None, None) => Ok(Self::Ack { intent_id }),
                 _ => Err(IntentError::InvalidField("ack payload")),
             },
-            "result" => match (result, reason) {
-                (Some(result), None) => Ok(Self::Result { intent_id, result }),
-                (None, None) => Err(IntentError::MissingField("result")),
+            "result" => match (result, reason, error) {
+                (Some(result), None, None) => Ok(Self::Result { intent_id, result }),
+                (None, None, None) => Err(IntentError::MissingField("result")),
                 _ => Err(IntentError::InvalidField("result payload")),
             },
-            "uncertain" => match (result, reason) {
-                (None, Some(reason)) => Ok(Self::Uncertain { intent_id, reason }),
-                (None, None) => Err(IntentError::MissingField("reason")),
+            "failure" => match (result, reason, error) {
+                (None, None, Some(error)) => Ok(Self::Failure { intent_id, error }),
+                (None, None, None) => Err(IntentError::MissingField("error")),
+                _ => Err(IntentError::InvalidField("failure payload")),
+            },
+            "uncertain" => match (result, reason, error) {
+                (None, Some(reason), None) => Ok(Self::Uncertain { intent_id, reason }),
+                (None, None, None) => Err(IntentError::MissingField("reason")),
                 _ => Err(IntentError::InvalidField("uncertain payload")),
             },
-            "rejected" => match (result, reason) {
-                (None, Some(reason)) => Ok(Self::Rejected { intent_id, reason }),
-                (None, None) => Err(IntentError::MissingField("reason")),
+            "rejected" => match (result, reason, error) {
+                (None, Some(reason), None) => Ok(Self::Rejected { intent_id, reason }),
+                (None, None, None) => Err(IntentError::MissingField("reason")),
                 _ => Err(IntentError::InvalidField("rejected payload")),
             },
             _ => Err(IntentError::InvalidField("status")),
@@ -451,6 +477,39 @@ impl std::error::Error for IntentError {
 
 fn text_entry(name: &str, value: Value) -> (Value, Value) {
     (Value::Text(name.to_owned()), value)
+}
+
+fn encode_execution_error(error: &ExecutionError) -> Value {
+    Value::Map(vec![
+        text_entry("code", Value::Text(error.code.clone())),
+        text_entry("message", Value::Text(error.message.clone())),
+    ])
+}
+
+fn decode_execution_error(value: &Value) -> Result<ExecutionError, IntentError> {
+    let Value::Map(entries) = value else {
+        return Err(IntentError::InvalidField("error"));
+    };
+    let mut code = None;
+    let mut message = None;
+    for (key, value) in entries {
+        let Value::Text(name) = key else {
+            return Err(IntentError::InvalidField("field name must be text"));
+        };
+        match name.as_str() {
+            "code" => code = Some(parse_text(value.clone(), "error.code")?),
+            "message" => message = Some(parse_text(value.clone(), "error.message")?),
+            _ => return Err(IntentError::InvalidField("unknown error field")),
+        }
+    }
+    let error = ExecutionError {
+        code: required(code, "error.code")?,
+        message: required(message, "error.message")?,
+    };
+    if error.code.is_empty() {
+        return Err(IntentError::InvalidField("error.code"));
+    }
+    Ok(error)
 }
 
 fn required<T>(value: Option<T>, name: &'static str) -> Result<T, IntentError> {

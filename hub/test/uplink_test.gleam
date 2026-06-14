@@ -21,6 +21,10 @@ type NestedVector {
   NestedVector(nested_hex: String, hex: String)
 }
 
+type EventVector {
+  EventVector(executor: String, event: String, reason: String, hex: String)
+}
+
 fn load(path: String, decoder: Decoder(a)) -> a {
   let assert Ok(text) =
     simplifile.read(cbor_vectors.uplink_vector_dir <> "/" <> path)
@@ -57,6 +61,22 @@ fn nested_vector() -> Decoder(NestedVector) {
   decode.success(NestedVector(nested_hex:, hex:))
 }
 
+fn event_vector() -> Decoder(EventVector) {
+  use decoded <- decode.field("decoded", {
+    use executor <- decode.field("executor", decode.string)
+    use event <- decode.field("event", decode.string)
+    use reason <- decode.field("reason", decode.string)
+    decode.success(#(executor, event, reason))
+  })
+  use hex <- decode.field("hex", decode.string)
+  decode.success(EventVector(
+    executor: decoded.0,
+    event: decoded.1,
+    reason: decoded.2,
+    hex:,
+  ))
+}
+
 pub fn uplink_shared_vectors_when_encoded_match_hex_and_round_trip_test() {
   let request = load("lease-request.json", scalar_vector("ttl_ms"))
   let request_message = uplink.LeaseRequest(ttl_ms: request.value)
@@ -89,6 +109,18 @@ pub fn uplink_shared_vectors_when_encoded_match_hex_and_round_trip_test() {
   let assert Ok(response_expected) = cbor_vectors.hex_decode(response.hex)
   assert uplink.encode_agent(response_message) == Ok(response_expected)
   assert uplink.decode_agent(response_expected) == Ok(response_message)
+
+  let event = load("executor-event.json", event_vector())
+  assert event.event == "registration_rejected"
+  let event_message =
+    uplink.AgentExecutorEvent(uplink.ExecutorEvent(
+      executor: event.executor,
+      event: uplink.RegistrationRejected,
+      reason: event.reason,
+    ))
+  let assert Ok(event_expected) = cbor_vectors.hex_decode(event.hex)
+  assert uplink.encode_agent(event_message) == Ok(event_expected)
+  assert uplink.decode_agent(event_expected) == Ok(event_message)
 }
 
 pub fn uplink_decode_when_direction_is_reversed_rejects_test() {

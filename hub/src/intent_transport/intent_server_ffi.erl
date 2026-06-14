@@ -15,6 +15,7 @@
     sleep/1,
     log_transport/1,
     log_response/1,
+    log_executor_event/3,
     print_listener/1,
     port_from_env/1
 ]).
@@ -192,6 +193,13 @@ log_transport(Message) ->
 
 log_response(Status) ->
     logger:notice("Agent response received: ~ts", [Status]),
+    nil.
+
+log_executor_event(Executor, Category, Reason) ->
+    logger:notice(
+        "Agent executor event: executor=~ts category=~ts reason=~ts",
+        [Executor, Category, Reason]
+    ),
     nil.
 
 print_listener(Port) ->

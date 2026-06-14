@@ -1,0 +1,10 @@
+{
+  "description": "Envelope 上报握手拒绝事件，不包含命令参数或执行载荷。",
+  "message": "executor_event",
+  "decoded": {
+    "executor": "fake",
+    "event": "registration_rejected",
+    "reason": "unsupported protocol version"
+  },
+  "hex": "a464747970656e6578656375746f725f6576656e74656576656e7475726567697374726174696f6e5f72656a656374656466726561736f6e781c756e737570706f727465642070726f746f636f6c2076657273696f6e686578656375746f726466616b65"
+}

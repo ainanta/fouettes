@@ -141,6 +141,8 @@ fn connection_loop(state: ConnectionState) -> Nil {
         Error(_) -> close_with_transport(state, "invalid Agent uplink message")
         Ok(uplink.LeaseRequest(ttl_ms:)) -> handle_lease(state, ttl_ms)
         Ok(uplink.AgentResponse(response)) -> handle_response(state, response)
+        Ok(uplink.AgentExecutorEvent(event)) ->
+          handle_executor_event(state, event)
       }
     Deliver(target, reference, encoded) ->
       handle_delivery(state, target, reference, encoded)
@@ -187,6 +189,24 @@ fn handle_lease(state: ConnectionState, ttl_ms: Int) -> Nil {
   }
 }
 
+fn handle_executor_event(
+  state: ConnectionState,
+  event: uplink.ExecutorEvent,
+) -> Nil {
+  case state.is_registered {
+    False ->
+      close_with_transport(state, "Executor event arrived before a lease")
+    True -> {
+      let category = case event.event {
+        uplink.RegistrationRejected -> "registration_rejected"
+        uplink.RestartExhausted -> "restart_exhausted"
+      }
+      log_executor_event(event.executor, category, event.reason)
+      connection_loop(state)
+    }
+  }
+}
+
 fn handle_response(
   state: ConnectionState,
   response: intent.IntentResponse,
@@ -198,6 +218,7 @@ fn handle_response(
       let status = case response {
         intent.ResponseAck(_) -> "ack"
         intent.ResponseResult(_, _) -> "result"
+        intent.ResponseFailure(_, _) -> "failure"
         intent.ResponseUncertain(_, _) -> "uncertain"
         intent.ResponseRejected(_, _) -> "rejected"
       }
@@ -324,6 +345,9 @@ fn log_transport(message: String) -> Nil
 
 @external(erlang, "intent_server_ffi", "log_response")
 fn log_response(status: String) -> Nil
+
+@external(erlang, "intent_server_ffi", "log_executor_event")
+fn log_executor_event(executor: String, category: String, reason: String) -> Nil
 
 @external(erlang, "intent_server_ffi", "print_listener")
 fn print_listener(port: Int) -> Nil

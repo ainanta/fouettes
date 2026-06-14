@@ -7,11 +7,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use fouettes_agent_core::journal::JournalState;
-use fouettes_proto::{Intent, IntentError};
+use fouettes_proto::{ExecutionError, Intent, IntentError};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
 
 /// Summary: one decoded journal row with all original payload bytes.
 /// 一条解码后的 journal 行，保留全部原始载荷字节。
@@ -28,6 +28,9 @@ pub struct JournalEntry {
     pub before_image: Option<Vec<u8>>,
     /// Original result bytes once result is reached. 到达 result 后的原始结果字节。
     pub result: Option<Vec<u8>>,
+    /// Definitive execution failure cached at the result state.
+    /// 在 result 状态缓存的确定执行失败。
+    pub execution_error: Option<ExecutionError>,
     /// Human-review detail once uncertainty is reached. 到达 uncertain 后的人工审查详情。
     pub uncertain_reason: Option<String>,
 }
@@ -55,7 +58,7 @@ impl Journal {
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
         let version = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
-            0 | 1 => migrate_to_latest(&mut connection, version)?,
+            0..=2 => migrate_to_latest(&mut connection, version)?,
             SCHEMA_VERSION => {}
             _ => return Err(JournalError::UnsupportedSchema(version)),
         }
@@ -176,6 +179,34 @@ impl Journal {
         require_transition(changed)
     }
 
+    /// Summary: atomically advances `executed` to terminal `result` with failure details.
+    /// 携带失败详情原子地从 `executed` 推进到 `result` 终态。
+    /// Invariants: success output and failure details are mutually exclusive; failure code is non-empty.
+    /// 成功输出与失败详情互斥；失败代码非空。
+    pub fn record_failure(
+        &self,
+        idempotency_key: &str,
+        error: &ExecutionError,
+        timestamp_ms: u64,
+    ) -> Result<(), JournalError> {
+        if error.code.is_empty() {
+            return Err(JournalError::InvalidExecutionError);
+        }
+        let changed = self.connection.execute(
+            "UPDATE journal
+             SET state = 'result', result = NULL, execution_error_code = ?2,
+                 execution_error_message = ?3, updated_at_ms = ?4
+             WHERE idempotency_key = ?1 AND state = 'executed'",
+            params![
+                idempotency_key,
+                error.code,
+                error.message,
+                timestamp(timestamp_ms)?
+            ],
+        )?;
+        require_transition(changed)
+    }
+
     /// Summary: atomically advances `executed` to terminal `uncertain` with review detail.
     /// 携带审查详情原子地从 `executed` 推进到 uncertain 终态。
     /// Invariants: no method clears uncertainty or moves it to another state.
@@ -206,7 +237,8 @@ impl Journal {
         let row = self
             .connection
             .query_row(
-                "SELECT state, intent, before_image, result, uncertain_reason FROM journal
+                "SELECT state, intent, before_image, result, uncertain_reason,
+                        execution_error_code, execution_error_message FROM journal
                  WHERE idempotency_key = ?1",
                 params![idempotency_key],
                 read_row,
@@ -221,7 +253,8 @@ impl Journal {
     /// 包含终态行，以便补报尚未发送的响应。
     pub fn scan(&self) -> Result<Vec<JournalEntry>, JournalError> {
         let mut statement = self.connection.prepare(
-            "SELECT state, intent, before_image, result, uncertain_reason FROM journal
+            "SELECT state, intent, before_image, result, uncertain_reason,
+                    execution_error_code, execution_error_message FROM journal
              ORDER BY updated_at_ms, idempotency_key",
         )?;
         let rows = statement.query_map([], read_row)?;
@@ -235,29 +268,33 @@ impl Journal {
 
 fn migrate_to_latest(connection: &mut Connection, from_version: u32) -> Result<(), JournalError> {
     let transaction = connection.transaction()?;
-    if from_version == 0 {
-        let has_journal = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'journal')",
-            [],
-            |row| row.get(0),
+    let has_journal = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'journal')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_journal {
+        transaction.execute_batch(
+            "DROP TRIGGER IF EXISTS journal_forward_only;
+             ALTER TABLE journal RENAME TO journal_legacy;",
         )?;
-        if has_journal {
-            transaction.execute_batch(
-                "DROP TRIGGER IF EXISTS journal_forward_only;
-                 ALTER TABLE journal RENAME TO journal_v0;",
-            )?;
-            create_schema(&transaction)?;
-            transaction.execute(
-                "INSERT INTO journal
-                 (idempotency_key, state, intent, before_image, result, uncertain_reason, updated_at_ms)
-                 SELECT idempotency_key, state, intent, before_image, result, NULL, updated_at_ms
-                 FROM journal_v0",
-                [],
-            )?;
-            transaction.execute("DROP TABLE journal_v0", [])?;
+        create_schema(&transaction)?;
+        let uncertain_reason = if from_version == 0 {
+            "NULL"
         } else {
-            create_schema(&transaction)?;
-        }
+            "uncertain_reason"
+        };
+        let insert = format!(
+            "INSERT INTO journal
+             (idempotency_key, state, intent, before_image, result, uncertain_reason,
+              execution_error_code, execution_error_message, updated_at_ms)
+             SELECT idempotency_key, state, intent, before_image, result, {uncertain_reason},
+                    NULL, NULL, updated_at_ms FROM journal_legacy"
+        );
+        transaction.execute(&insert, [])?;
+        transaction.execute("DROP TABLE journal_legacy", [])?;
+    } else {
+        create_schema(&transaction)?;
     }
     create_fencing_schema(&transaction)?;
     initialize_fencing_from_journal(&transaction)?;
@@ -275,12 +312,20 @@ fn create_schema(connection: &Connection) -> Result<(), JournalError> {
              before_image BLOB,
              result BLOB,
              uncertain_reason TEXT,
+             execution_error_code TEXT,
+             execution_error_message TEXT,
              updated_at_ms INTEGER NOT NULL,
+             CHECK (
+                 (execution_error_code IS NULL AND execution_error_message IS NULL)
+                 OR (state = 'result' AND result IS NULL AND execution_error_code IS NOT NULL
+                     AND length(execution_error_code) > 0 AND execution_error_message IS NOT NULL)
+             ),
              CHECK (
                  (state = 'received' AND before_image IS NULL AND result IS NULL AND uncertain_reason IS NULL)
                  OR (state = 'before-image' AND before_image IS NOT NULL AND result IS NULL AND uncertain_reason IS NULL)
                  OR (state = 'executed' AND before_image IS NOT NULL AND result IS NULL AND uncertain_reason IS NULL)
-                 OR (state = 'result' AND before_image IS NOT NULL AND result IS NOT NULL AND uncertain_reason IS NULL)
+                 OR (state = 'result' AND before_image IS NOT NULL AND uncertain_reason IS NULL
+                     AND (result IS NOT NULL OR execution_error_code IS NOT NULL))
                  OR (state = 'uncertain' AND before_image IS NOT NULL AND result IS NULL
                      AND uncertain_reason IS NOT NULL AND length(uncertain_reason) > 0)
              )
@@ -355,6 +400,8 @@ struct StoredRow {
     before_image: Option<Vec<u8>>,
     result: Option<Vec<u8>>,
     uncertain_reason: Option<String>,
+    execution_error_code: Option<String>,
+    execution_error_message: Option<String>,
 }
 
 fn read_row(row: &Row<'_>) -> rusqlite::Result<StoredRow> {
@@ -364,6 +411,8 @@ fn read_row(row: &Row<'_>) -> rusqlite::Result<StoredRow> {
         before_image: row.get(2)?,
         result: row.get(3)?,
         uncertain_reason: row.get(4)?,
+        execution_error_code: row.get(5)?,
+        execution_error_message: row.get(6)?,
     })
 }
 
@@ -376,6 +425,11 @@ fn decode_row(row: StoredRow) -> Result<JournalEntry, JournalError> {
         intent_bytes: row.intent,
         before_image: row.before_image,
         result: row.result,
+        execution_error: match (row.execution_error_code, row.execution_error_message) {
+            (Some(code), Some(message)) => Some(ExecutionError { code, message }),
+            (None, None) => None,
+            _ => return Err(JournalError::InvalidExecutionError),
+        },
         uncertain_reason: row.uncertain_reason,
     })
 }
@@ -395,6 +449,9 @@ pub enum JournalError {
     InvalidStoredState,
     /// Uncertainty detail must not be empty. uncertain 详情不得为空。
     InvalidUncertainReason,
+    /// Execution failure details are absent, incomplete, or have an empty code.
+    /// 执行失败详情缺失、不完整或代码为空。
+    InvalidExecutionError,
     /// The database was created by a newer incompatible schema. 数据库由较新的不兼容 schema 创建。
     UnsupportedSchema(u32),
     /// Injected time exceeds SQLite's signed integer range. 注入时间超出 SQLite 有符号整数范围。
@@ -426,6 +483,9 @@ impl fmt::Display for JournalError {
             Self::InvalidStoredState => formatter.write_str("journal contains an invalid state"),
             Self::InvalidUncertainReason => {
                 formatter.write_str("journal uncertain reason must not be empty")
+            }
+            Self::InvalidExecutionError => {
+                formatter.write_str("journal execution failure details are invalid")
             }
             Self::UnsupportedSchema(version) => {
                 write!(
@@ -660,6 +720,30 @@ mod tests {
     }
 
     #[test]
+    fn journal_when_failure_is_persisted_reopens_with_structured_details() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("agent.db");
+        let error = ExecutionError {
+            code: "invoke_timeout".to_owned(),
+            message: "deadline exceeded".to_owned(),
+        };
+        {
+            let journal = Journal::open(&path).expect("create journal");
+            journal.insert_received(&intent("key"), 10).expect("insert");
+            journal
+                .record_before_image("key", &[0xa0], 11)
+                .expect("before-image");
+            journal.record_executed("key", 12).expect("executed");
+            journal.record_failure("key", &error, 13).expect("failure");
+        }
+        let journal = Journal::open(&path).expect("reopen");
+        let entry = journal.load("key").expect("load").expect("entry");
+        assert_eq!(entry.state, JournalState::Result);
+        assert_eq!(entry.result, None);
+        assert_eq!(entry.execution_error, Some(error));
+    }
+
+    #[test]
     fn journal_when_uncertain_is_persisted_reopens_without_a_clear_path() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("agent.db");
@@ -773,6 +857,33 @@ mod tests {
             journal.insert_received(&delayed, 14),
             Err(JournalError::FencingRejected { .. })
         ));
+    }
+
+    #[test]
+    fn journal_when_v2_is_opened_migrates_success_bytes_and_fencing() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("agent.db");
+        {
+            let journal = Journal::open(&path).expect("create journal");
+            journal.insert_received(&intent("v2"), 10).expect("insert");
+            journal
+                .record_before_image("v2", &[0xa0], 11)
+                .expect("before-image");
+            journal.record_executed("v2", 12).expect("executed");
+            journal
+                .record_result("v2", &[0xa1, 0x61, 0x78, 0x01], 13)
+                .expect("result");
+            journal
+                .connection
+                .pragma_update(None, "user_version", 2)
+                .expect("simulate v2");
+        }
+        let journal = Journal::open(&path).expect("migrate v2");
+        let entry = journal.load("v2").expect("load").expect("entry");
+        assert_eq!(entry.result, Some(vec![0xa1, 0x61, 0x78, 0x01]));
+        assert_eq!(entry.execution_error, None);
+        assert_eq!(journal.fencing_epoch().expect("epoch"), 1);
+        assert_eq!(SCHEMA_VERSION, 3);
     }
 
     #[test]

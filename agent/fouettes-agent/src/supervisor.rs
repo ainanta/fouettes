@@ -1,0 +1,825 @@
+//! Asynchronous executor child supervision over the strict stdio frame protocol.
+//! 基于严格 stdio 帧协议的异步 executor 子进程监管。
+
+use std::collections::HashMap;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use fouettes_agent_core::supervisor::{RestartDecision, RestartPolicy};
+use fouettes_config::{ExecutorConfig, ExecutorLaunch};
+use fouettes_proto::{
+    read_frame, validate_registration, write_frame, ExecutionError, ExecutorEvent,
+    ExecutorEventKind, ExecutorMessage, Frame, HealthStatus, Intent, InvokeMessage,
+    RegisterMessage, ResultOutcome, EXECUTOR_PROTOCOL_VERSION,
+};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout, Instant};
+use tracing::{error, info, warn};
+
+use crate::state_machine::{Clock, IntentExecutor, SystemClock};
+
+/// Summary: owns one serial worker per executor kind and routes verbs between them.
+/// 每种 executor 持有一个串行 worker，并在它们之间路由 verb。
+/// Concurrency: invocations for one kind are queued serially; distinct kinds make progress independently.
+/// 并发：同一种类的调用串行排队，不同种类独立推进。
+pub struct ExecutorSupervisor {
+    routes: HashMap<String, mpsc::Sender<Invocation>>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl ExecutorSupervisor {
+    /// Summary: starts all configured workers with the production clock.
+    /// 使用生产时钟启动全部已配置 worker。
+    /// Side effects: spawns asynchronous tasks; each task launches and supervises its child.
+    /// 副作用：启动异步任务；每个任务拉起并监管对应子进程。
+    pub fn start(
+        config: &ExecutorConfig,
+        events: mpsc::UnboundedSender<ExecutorEvent>,
+    ) -> Result<Self, String> {
+        Self::start_with_clock(config, events, Arc::new(SystemClock))
+    }
+
+    /// Summary: starts workers with an injected clock for deterministic deadline ownership.
+    /// 使用注入时钟启动 worker，以便确定性控制 deadline。
+    /// Errors: rejects timing values that cannot be represented in protocol milliseconds.
+    /// 拒绝无法由协议毫秒表示的定时值。
+    pub fn start_with_clock(
+        config: &ExecutorConfig,
+        events: mpsc::UnboundedSender<ExecutorEvent>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, String> {
+        let initial_ms = duration_ms(config.restart_initial)?;
+        let max_ms = duration_ms(config.restart_max)?;
+        let mut routes = HashMap::new();
+        let mut workers = Vec::with_capacity(config.launches.len());
+        for launch in &config.launches {
+            let policy = RestartPolicy::new(initial_ms, max_ms, config.max_restarts)
+                .map_err(|error| error.to_string())?;
+            let (commands, receiver) = mpsc::channel(32);
+            for verb in &launch.verbs {
+                if routes.insert(verb.clone(), commands.clone()).is_some() {
+                    return Err("executor verbs must be unique across executors".to_owned());
+                }
+            }
+            workers.push(tokio::spawn(run_worker(
+                launch.clone(),
+                config.clone(),
+                receiver,
+                events.clone(),
+                clock.clone(),
+                policy,
+            )));
+        }
+        Ok(Self { routes, workers })
+    }
+
+    /// Summary: queues one invocation on its configured executor kind.
+    /// 将一次调用排入其配置的 executor 种类。
+    /// Returns: exactly one definitive outcome; transport and supervision failures become failure outcomes.
+    /// 返回恰好一个确定结果；传输与监管失败转换为失败结果。
+    pub async fn invoke(&self, intent: &Intent) -> ResultOutcome {
+        let Some(commands) = self.routes.get(&intent.verb) else {
+            return failure(
+                "verb_not_registered",
+                "no configured executor accepted this verb",
+            );
+        };
+        let (response, receiver) = oneshot::channel();
+        let invocation = Invocation {
+            intent: intent.clone(),
+            response,
+        };
+        if commands.send(invocation).await.is_err() {
+            return failure("executor_stopped", "executor worker is stopped");
+        }
+        receiver.await.unwrap_or_else(|_| {
+            failure("executor_unavailable", "executor response was interrupted")
+        })
+    }
+}
+
+#[async_trait(?Send)]
+impl IntentExecutor for ExecutorSupervisor {
+    async fn execute(&self, intent: &Intent, _before_image: &[u8]) -> ResultOutcome {
+        self.invoke(intent).await
+    }
+}
+
+impl Drop for ExecutorSupervisor {
+    fn drop(&mut self) {
+        for worker in &self.workers {
+            worker.abort();
+        }
+    }
+}
+
+struct Invocation {
+    intent: Intent,
+    response: oneshot::Sender<ResultOutcome>,
+}
+
+enum ChildMessage {
+    Message(ExecutorMessage),
+    ProtocolError(String),
+    Closed,
+}
+
+struct ChildProcess {
+    child: Child,
+    stdin: ChildStdin,
+    messages: mpsc::Receiver<ChildMessage>,
+    reader: JoinHandle<()>,
+}
+
+struct SessionFailure {
+    code: &'static str,
+    reason: String,
+    invocation: Option<Box<Invocation>>,
+    is_registration_rejected: bool,
+}
+
+enum SessionEnd {
+    Shutdown,
+    Failure(SessionFailure),
+}
+
+async fn run_worker(
+    launch: ExecutorLaunch,
+    config: ExecutorConfig,
+    mut commands: mpsc::Receiver<Invocation>,
+    events: mpsc::UnboundedSender<ExecutorEvent>,
+    clock: Arc<dyn Clock>,
+    mut restart_policy: RestartPolicy,
+) {
+    let executor = launch.name.clone();
+    loop {
+        let failure = match run_session(&launch, &config, &mut commands, clock.clone()).await {
+            SessionEnd::Shutdown => {
+                info!(event = "agent.executor.worker.stopped", executor = %executor);
+                return;
+            }
+            SessionEnd::Failure(failure) => failure,
+        };
+        if let Some(invocation) = failure.invocation {
+            send_failure(invocation, failure.code, &failure.reason);
+        }
+        warn!(
+            event = "agent.executor.session.failed",
+            executor = %executor,
+            code = failure.code,
+            reason = %failure.reason,
+        );
+        if failure.is_registration_rejected {
+            report_event(
+                &events,
+                &executor,
+                ExecutorEventKind::RegistrationRejected,
+                "executor registration was rejected",
+            );
+        }
+        match restart_policy.on_failure(rand::random::<f64>()) {
+            Ok(RestartDecision::Restart { delay_ms, attempt }) => {
+                info!(
+                    event = "agent.executor.restart.wait",
+                    executor = %executor,
+                    attempt,
+                    delay_ms,
+                );
+                sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Ok(RestartDecision::Stop) => {
+                error!(event = "agent.executor.restart.exhausted", executor = %executor);
+                report_event(
+                    &events,
+                    &executor,
+                    ExecutorEventKind::RestartExhausted,
+                    "executor restart budget exhausted",
+                );
+                fail_pending(commands).await;
+                return;
+            }
+            Err(error) => {
+                error!(event = "agent.executor.restart.policy_failed", executor = %executor, error = %error);
+                fail_pending(commands).await;
+                return;
+            }
+        }
+    }
+}
+
+async fn run_session(
+    launch: &ExecutorLaunch,
+    config: &ExecutorConfig,
+    commands: &mut mpsc::Receiver<Invocation>,
+    clock: Arc<dyn Clock>,
+) -> SessionEnd {
+    let executor = launch.name.clone();
+    let mut process = match spawn_child(launch).await {
+        Ok(process) => process,
+        Err(reason) => {
+            return SessionEnd::Failure(SessionFailure {
+                code: "spawn_failed",
+                reason,
+                invocation: None,
+                is_registration_rejected: false,
+            });
+        }
+    };
+    let registration = wait_for_registration(
+        &mut process.child,
+        &mut process.messages,
+        config.handshake_timeout,
+    )
+    .await;
+    let registration = match registration {
+        Ok(registration) => registration,
+        Err(reason) => {
+            terminate(&mut process.child, config.termination_grace).await;
+            process.reader.abort();
+            return SessionEnd::Failure(SessionFailure {
+                code: "registration_failed",
+                reason,
+                invocation: None,
+                is_registration_rejected: true,
+            });
+        }
+    };
+    if registration.executor != launch.name || registration.verbs != launch.verbs {
+        terminate(&mut process.child, config.termination_grace).await;
+        process.reader.abort();
+        return SessionEnd::Failure(SessionFailure {
+            code: "registration_failed",
+            reason: "registration does not match the configured executor identity and verbs"
+                .to_owned(),
+            invocation: None,
+            is_registration_rejected: true,
+        });
+    }
+    info!(
+        event = "agent.executor.registered",
+        executor = %executor,
+        executor_version = %registration.executor_version,
+        verbs = registration.verbs.len(),
+    );
+
+    let mut current: Option<Box<Invocation>> = None;
+    let mut health_deadline = Instant::now() + config.health_timeout;
+    let session_failure = loop {
+        let invoke_deadline = match &current {
+            Some(invocation) => {
+                match deadline_instant(clock.as_ref(), invocation.intent.deadline) {
+                    Ok(deadline) => Some(deadline),
+                    Err(reason) => {
+                        break SessionFailure {
+                            code: "clock_unavailable",
+                            reason,
+                            invocation: current.take(),
+                            is_registration_rejected: false,
+                        };
+                    }
+                }
+            }
+            None => None,
+        };
+        tokio::select! {
+            message = process.messages.recv() => {
+                match message {
+                    Some(ChildMessage::Message(ExecutorMessage::Health(health))) => {
+                        match health.status {
+                            HealthStatus::Ok => {
+                                health_deadline = Instant::now() + config.health_timeout;
+                            }
+                            HealthStatus::Unhealthy => {
+                                break SessionFailure {
+                                    code: "executor_unhealthy",
+                                    reason: "executor reported unhealthy".to_owned(),
+                                    invocation: current.take(),
+                                    is_registration_rejected: false,
+                                };
+                            }
+                        }
+                    }
+                    Some(ChildMessage::Message(ExecutorMessage::Progress(progress))) => {
+                        if current.as_ref().is_some_and(|invocation| invocation.intent.intent_id == progress.intent_id) {
+                            info!(event = "agent.executor.progress", executor = %executor, intent_id = %progress.intent_id, percent = progress.percent);
+                        } else {
+                            warn!(event = "agent.executor.progress.ignored", executor = %executor, intent_id = %progress.intent_id);
+                        }
+                    }
+                    Some(ChildMessage::Message(ExecutorMessage::Result(result))) => {
+                        if current.as_ref().is_some_and(|invocation| invocation.intent.intent_id == result.intent_id) {
+                            if let Some(invocation) = current.take() {
+                                let _ = invocation.response.send(result.outcome);
+                                info!(event = "agent.executor.result", executor = %executor, intent_id = %result.intent_id);
+                            }
+                        } else {
+                            warn!(event = "agent.executor.result.ignored", executor = %executor, intent_id = %result.intent_id);
+                        }
+                    }
+                    Some(ChildMessage::Message(_)) => {
+                        break SessionFailure {
+                            code: "protocol_error",
+                            reason: "executor sent a message outside the post-register contract".to_owned(),
+                            invocation: current.take(),
+                            is_registration_rejected: false,
+                        };
+                    }
+                    Some(ChildMessage::ProtocolError(reason)) => {
+                        break SessionFailure {
+                            code: "protocol_error",
+                            reason,
+                            invocation: current.take(),
+                            is_registration_rejected: false,
+                        };
+                    }
+                    Some(ChildMessage::Closed) | None => {
+                        break SessionFailure {
+                            code: "executor_crashed",
+                            reason: "executor output closed unexpectedly".to_owned(),
+                            invocation: current.take(),
+                            is_registration_rejected: false,
+                        };
+                    }
+                }
+            }
+            status = process.child.wait() => {
+                let reason = match status {
+                    Ok(status) => format!("executor exited with status {status}"),
+                    Err(error) => format!("executor wait failed: {error}"),
+                };
+                break SessionFailure {
+                    code: "executor_crashed",
+                    reason,
+                    invocation: current.take(),
+                    is_registration_rejected: false,
+                };
+            }
+            command = commands.recv(), if current.is_none() => {
+                match command {
+                    Some(invocation) => {
+                        let invoke = ExecutorMessage::Invoke(InvokeMessage {
+                            protocol_version: EXECUTOR_PROTOCOL_VERSION,
+                            intent_id: invocation.intent.intent_id,
+                            verb: invocation.intent.verb.clone(),
+                            target: invocation.intent.target.clone(),
+                            args: invocation.intent.args.clone(),
+                            deadline: invocation.intent.deadline,
+                        });
+                        let remaining = remaining(clock.as_ref(), invocation.intent.deadline);
+                        current = Some(Box::new(invocation));
+                        let write_result = match (invoke.encode(), remaining) {
+                            (Ok(encoded), Ok(remaining)) if !remaining.is_zero() => {
+                                match Frame::new(encoded) {
+                                    Ok(frame) => timeout(remaining, write_frame(&mut process.stdin, &frame)).await
+                                        .map_err(|_| "invoke write timed out".to_owned())
+                                        .and_then(|result| result.map_err(|error| error.to_string())),
+                                    Err(error) => Err(error.to_string()),
+                                }
+                            }
+                            (Ok(_), Ok(_)) => Err("invoke deadline exceeded".to_owned()),
+                            (Err(error), _) => Err(error.to_string()),
+                            (_, Err(error)) => Err(error),
+                        };
+                        if let Err(reason) = write_result {
+                            break SessionFailure {
+                                code: "invoke_timeout",
+                                reason,
+                                invocation: current.take(),
+                                is_registration_rejected: false,
+                            };
+                        }
+                    }
+                    None => {
+                        terminate(&mut process.child, config.termination_grace).await;
+                        process.reader.abort();
+                        return SessionEnd::Shutdown;
+                    }
+                }
+            }
+            _ = sleep_until(invoke_deadline.unwrap_or_else(Instant::now)), if current.is_some() => {
+                break SessionFailure {
+                    code: "invoke_timeout",
+                    reason: "invoke deadline exceeded".to_owned(),
+                    invocation: current.take(),
+                    is_registration_rejected: false,
+                };
+            }
+            _ = sleep_until(health_deadline) => {
+                break SessionFailure {
+                    code: "health_timeout",
+                    reason: "executor health window expired".to_owned(),
+                    invocation: current.take(),
+                    is_registration_rejected: false,
+                };
+            }
+        }
+    };
+    terminate(&mut process.child, config.termination_grace).await;
+    process.reader.abort();
+    SessionEnd::Failure(session_failure)
+}
+
+async fn spawn_child(launch: &ExecutorLaunch) -> Result<ChildProcess, String> {
+    let mut command = Command::new(&launch.program);
+    command
+        .args(&launch.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("executor spawn failed: {error}"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "executor stdin was not captured".to_owned())?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "executor stdout was not captured".to_owned())?;
+    let (sender, messages) = mpsc::channel(32);
+    let reader = tokio::spawn(async move {
+        loop {
+            match read_frame(&mut stdout).await {
+                Ok(frame) => match ExecutorMessage::decode(frame.body()) {
+                    Ok(message) => {
+                        if sender.send(ChildMessage::Message(message)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = sender
+                            .send(ChildMessage::ProtocolError(error.to_string()))
+                            .await;
+                        return;
+                    }
+                },
+                Err(_) => {
+                    let _ = sender.send(ChildMessage::Closed).await;
+                    return;
+                }
+            }
+        }
+    });
+    info!(event = "agent.executor.spawned", executor = %launch.name);
+    Ok(ChildProcess {
+        child,
+        stdin,
+        messages,
+        reader,
+    })
+}
+
+async fn wait_for_registration(
+    child: &mut Child,
+    messages: &mut mpsc::Receiver<ChildMessage>,
+    handshake_timeout: Duration,
+) -> Result<RegisterMessage, String> {
+    let wait = async {
+        tokio::select! {
+            message = messages.recv() => {
+                match message {
+                    Some(ChildMessage::Message(message)) => {
+                        validate_registration(&message).cloned().map_err(|error| error.to_string())
+                    }
+                    Some(ChildMessage::ProtocolError(reason)) => Err(reason),
+                    Some(ChildMessage::Closed) | None => {
+                        Err("executor closed output before registration".to_owned())
+                    }
+                }
+            }
+            status = child.wait() => {
+                match status {
+                    Ok(status) => Err(format!("executor exited before registration with status {status}")),
+                    Err(error) => Err(format!("executor wait failed during registration: {error}")),
+                }
+            }
+        }
+    };
+    timeout(handshake_timeout, wait)
+        .await
+        .map_err(|_| "executor registration timed out".to_owned())?
+}
+
+async fn terminate(child: &mut Child, grace: Duration) {
+    match child.try_wait() {
+        Ok(Some(_)) => return,
+        Ok(None) => {}
+        Err(error) => {
+            warn!(event = "agent.executor.wait_failed", error = %error);
+        }
+    }
+    #[cfg(unix)]
+    if let Some(id) = child.id() {
+        // NOTE: safety: the child identifier is valid for this async syscall and no pointers cross the FFI boundary. 安全性：子进程标识对该异步系统调用有效，FFI 边界不传递指针。
+        let _ = unsafe { libc::kill(id as i32, libc::SIGTERM) };
+    }
+    if timeout(grace, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+}
+
+async fn fail_pending(commands: mpsc::Receiver<Invocation>) {
+    let mut commands = commands;
+    commands.close();
+    while let Ok(invocation) = commands.try_recv() {
+        send_failure(
+            invocation,
+            "executor_stopped",
+            "executor restart budget exhausted",
+        );
+    }
+}
+
+fn send_failure(invocation: impl Into<Box<Invocation>>, code: &'static str, message: &str) {
+    let invocation = invocation.into();
+    let _ = invocation.response.send(failure(code, message));
+}
+
+fn failure(code: &str, message: &str) -> ResultOutcome {
+    ResultOutcome::Failure {
+        error: ExecutionError {
+            code: code.to_owned(),
+            message: message.to_owned(),
+        },
+    }
+}
+
+fn report_event(
+    events: &mpsc::UnboundedSender<ExecutorEvent>,
+    executor: &str,
+    event: ExecutorEventKind,
+    reason: &str,
+) {
+    let _ = events.send(ExecutorEvent {
+        executor: executor.to_owned(),
+        event,
+        reason: reason.to_owned(),
+    });
+}
+
+fn remaining(clock: &dyn Clock, deadline: u64) -> Result<Duration, String> {
+    let now = clock.now_ms()?;
+    Ok(Duration::from_millis(deadline.saturating_sub(now)))
+}
+
+fn deadline_instant(clock: &dyn Clock, deadline: u64) -> Result<Instant, String> {
+    Ok(Instant::now() + remaining(clock, deadline)?)
+}
+
+fn duration_ms(duration: Duration) -> Result<u64, String> {
+    u64::try_from(duration.as_millis()).map_err(|_| "duration exceeds u64 milliseconds".to_owned())
+}
+
+async fn sleep_until(deadline: Instant) {
+    tokio::time::sleep_until(deadline).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use fouettes_proto::{Saga, Ulid};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn fixture(mode: &str, record: &str, name: &str, verbs: &str) -> ExecutorLaunch {
+        let script =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_executor.py");
+        ExecutorLaunch {
+            name: name.to_owned(),
+            program: PathBuf::from("python3"),
+            args: vec![
+                script.to_string_lossy().into_owned(),
+                mode.to_owned(),
+                record.to_owned(),
+                name.to_owned(),
+                verbs.to_owned(),
+            ],
+            verbs: verbs.split(',').map(str::to_owned).collect(),
+        }
+    }
+
+    fn settings(launches: Vec<ExecutorLaunch>, max_restarts: u32) -> ExecutorConfig {
+        ExecutorConfig {
+            launches,
+            handshake_timeout: Duration::from_millis(250),
+            health_timeout: Duration::from_millis(180),
+            termination_grace: Duration::from_millis(60),
+            restart_initial: Duration::from_millis(10),
+            restart_max: Duration::from_millis(20),
+            max_restarts,
+        }
+    }
+
+    fn intent(id: u8, verb: &str, args: Vec<u8>, budget_ms: u64) -> Intent {
+        Intent {
+            intent_id: Ulid::from_bytes([id; 16]),
+            goal_id: String::new(),
+            fencing_token: 1,
+            idempotency_key: format!("key-{id}"),
+            idempotent: true,
+            verb: verb.to_owned(),
+            target: "/svc/web".to_owned(),
+            args,
+            deadline: SystemClock.now_ms().expect("clock") + budget_ms,
+            saga: Saga {
+                step: 0,
+                compensation: vec!["svc.start".to_owned()],
+            },
+        }
+    }
+
+    async fn invoke(supervisor: &ExecutorSupervisor, work: Intent) -> ResultOutcome {
+        timeout(Duration::from_secs(4), supervisor.invoke(&work))
+            .await
+            .expect("supervision scenario timed out")
+    }
+
+    fn error_code(outcome: ResultOutcome) -> String {
+        match outcome {
+            ResultOutcome::Failure { error } => error.code,
+            ResultOutcome::Success { .. } => panic!("expected failure outcome"),
+        }
+    }
+
+    #[tokio::test]
+    async fn supervisor_when_invoke_succeeds_returns_original_output() {
+        let directory = TempDir::new().expect("temporary directory");
+        let record = directory.path().join("calls.log");
+        let launch = fixture("normal", &record.to_string_lossy(), "fake", "svc.stop");
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let supervisor = ExecutorSupervisor::start(&settings(vec![launch], 0), events)
+            .expect("start supervisor");
+        let output = vec![0xa1, 0x61, 0x78, 0x01];
+        let outcome = invoke(&supervisor, intent(1, "svc.stop", output.clone(), 1_000)).await;
+        assert!(matches!(
+            outcome,
+            ResultOutcome::Success { output: actual } if actual == output
+        ));
+        assert_eq!(
+            std::fs::read_to_string(record)
+                .expect("invocation record")
+                .lines()
+                .count(),
+            1
+        );
+        drop(supervisor);
+    }
+
+    #[tokio::test]
+    async fn supervisor_when_deadline_expires_kills_child_and_stops_at_budget() {
+        let directory = TempDir::new().expect("temporary directory");
+        let record = directory.path().join("calls.log");
+        let launch = fixture(
+            "timeout_ignore_term",
+            &record.to_string_lossy(),
+            "fake",
+            "svc.stop",
+        );
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        let supervisor = ExecutorSupervisor::start(&settings(vec![launch], 0), events)
+            .expect("start supervisor");
+        let outcome = invoke(&supervisor, intent(2, "svc.stop", vec![0xa0], 100)).await;
+        assert_eq!(error_code(outcome), "invoke_timeout");
+        assert_eq!(
+            receiver.try_recv().expect("restart exhaustion event").event,
+            ExecutorEventKind::RestartExhausted
+        );
+        drop(supervisor);
+    }
+
+    #[tokio::test]
+    async fn supervisor_when_child_crashes_restarts_and_fails_only_active_invoke() {
+        let directory = TempDir::new().expect("temporary directory");
+        let record = directory.path().join("calls.log");
+        let launch = fixture("crash_once", &record.to_string_lossy(), "fake", "svc.stop");
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let supervisor = ExecutorSupervisor::start(&settings(vec![launch], 1), events)
+            .expect("start supervisor");
+        let crashed = invoke(&supervisor, intent(3, "svc.stop", vec![0xa0], 1_000)).await;
+        assert_eq!(error_code(crashed), "executor_crashed");
+        let output = vec![0xa1, 0x61, 0x79, 0x02];
+        let recovered = invoke(&supervisor, intent(4, "svc.stop", output.clone(), 1_000)).await;
+        assert!(matches!(
+            recovered,
+            ResultOutcome::Success { output: actual } if actual == output
+        ));
+        drop(supervisor);
+    }
+
+    #[tokio::test]
+    async fn supervisor_when_handshake_version_differs_rejects_without_invoke() {
+        let directory = TempDir::new().expect("temporary directory");
+        let record = directory.path().join("calls.log");
+        let launch = fixture(
+            "version_mismatch",
+            &record.to_string_lossy(),
+            "fake",
+            "svc.stop",
+        );
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        let supervisor = ExecutorSupervisor::start(&settings(vec![launch], 0), events)
+            .expect("start supervisor");
+        let outcome = invoke(&supervisor, intent(5, "svc.stop", vec![0xa0], 1_000)).await;
+        assert_eq!(error_code(outcome), "executor_stopped");
+        assert_eq!(
+            receiver
+                .try_recv()
+                .expect("registration rejection event")
+                .event,
+            ExecutorEventKind::RegistrationRejected
+        );
+        assert_eq!(
+            receiver.try_recv().expect("restart exhaustion event").event,
+            ExecutorEventKind::RestartExhausted
+        );
+        assert!(!record.exists());
+        drop(supervisor);
+    }
+
+    #[tokio::test]
+    async fn supervisor_when_health_frames_stop_fails_active_invoke() {
+        let directory = TempDir::new().expect("temporary directory");
+        let record = directory.path().join("calls.log");
+        let launch = fixture("no_health", &record.to_string_lossy(), "fake", "svc.stop");
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let supervisor = ExecutorSupervisor::start(&settings(vec![launch], 0), events)
+            .expect("start supervisor");
+        let outcome = invoke(&supervisor, intent(6, "svc.stop", vec![0xa0], 1_000)).await;
+        assert_eq!(error_code(outcome), "health_timeout");
+        drop(supervisor);
+    }
+
+    #[tokio::test]
+    async fn supervisor_when_invocations_share_one_kind_processes_them_serially() {
+        let directory = TempDir::new().expect("temporary directory");
+        let record = directory.path().join("calls.log");
+        let launch = fixture("serial", &record.to_string_lossy(), "fake", "svc.stop");
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let supervisor = ExecutorSupervisor::start(&settings(vec![launch], 0), events)
+            .expect("start supervisor");
+        let first_work = intent(7, "svc.stop", vec![0xa0], 2_000);
+        let second_work = intent(8, "svc.stop", vec![0xa1, 0x61, 0x78, 0x01], 2_000);
+        let first = supervisor.invoke(&first_work);
+        let second = supervisor.invoke(&second_work);
+        let (first, second) = timeout(Duration::from_secs(4), async {
+            tokio::join!(first, second)
+        })
+        .await
+        .expect("serial invocations timed out");
+        assert!(matches!(first, ResultOutcome::Success { .. }));
+        assert!(matches!(second, ResultOutcome::Success { .. }));
+        let record = std::fs::read_to_string(record).expect("serial record");
+        let phases: Vec<&str> = record
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .filter(|phase| matches!(*phase, "start" | "end"))
+            .collect();
+        assert_eq!(phases, ["start", "end", "start", "end"]);
+        drop(supervisor);
+    }
+
+    #[tokio::test]
+    async fn supervisor_when_kinds_differ_uses_independent_children() {
+        let directory = TempDir::new().expect("temporary directory");
+        let first_record = directory.path().join("first.log");
+        let second_record = directory.path().join("second.log");
+        let first = fixture(
+            "normal",
+            &first_record.to_string_lossy(),
+            "first",
+            "svc.stop",
+        );
+        let second = fixture(
+            "normal",
+            &second_record.to_string_lossy(),
+            "second",
+            "svc.start",
+        );
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let supervisor = ExecutorSupervisor::start(&settings(vec![first, second], 0), events)
+            .expect("start supervisor");
+        let stop_work = intent(9, "svc.stop", vec![0xa0], 1_000);
+        let start_work = intent(10, "svc.start", vec![0xa1, 0x61, 0x78, 0x02], 1_000);
+        let stopped = supervisor.invoke(&stop_work);
+        let started = supervisor.invoke(&start_work);
+        let (stopped, started) = timeout(Duration::from_secs(4), async {
+            tokio::join!(stopped, started)
+        })
+        .await
+        .expect("independent invocations timed out");
+        assert!(matches!(stopped, ResultOutcome::Success { .. }));
+        assert!(matches!(started, ResultOutcome::Success { .. }));
+        assert!(first_record.exists());
+        assert!(second_record.exists());
+        drop(supervisor);
+    }
+}

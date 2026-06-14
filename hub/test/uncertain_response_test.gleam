@@ -139,6 +139,72 @@ pub fn result_response_when_replayed_preserves_original_bytes_test() {
   })
 }
 
+pub fn failure_response_when_replayed_preserves_terminal_without_uncertainty_test() {
+  with_store(fn(store) {
+    append_intent(store, "goal-failure", "key-failure", 14)
+    let message =
+      intent.ResponseFailure(
+        <<14, 0:120>>,
+        intent.ExecutionError(
+          code: "invoke_timeout",
+          message: "deadline exceeded",
+        ),
+      )
+    let assert Ok(Nil) =
+      response.record(
+        store:,
+        response: message,
+        node_name: "web",
+        actor: "node-fingerprint",
+        received_at: 100,
+        occurred_at: "2026-11-15T00:00:00.000Z",
+      )
+    let assert Ok(Nil) =
+      response.record(
+        store:,
+        response: message,
+        node_name: "web",
+        actor: "node-fingerprint",
+        received_at: 101,
+        occurred_at: "2026-11-15T00:00:00.000Z",
+      )
+    let assert Ok([stored]) =
+      sqlight.query(
+        "SELECT status, uncertain_reason FROM intent_responses WHERE intent_id = ?",
+        on: connection.connection(store),
+        with: [sqlight.blob(<<14, 0:120>>)],
+        expecting: {
+          use status <- decode.subfield([0], decode.string)
+          use reason <- decode.subfield([1], decode.string)
+          decode.success(#(status, reason))
+        },
+      )
+    assert stored == #("failure", "invoke_timeout: deadline exceeded")
+    let assert Ok(True) =
+      response.is_automatic_compensation_allowed(
+        store:,
+        goal_id: "goal-failure",
+      )
+    let assert Ok([0]) =
+      sqlight.query(
+        "SELECT COUNT(*) FROM audit WHERE action = 'intent.uncertain'",
+        on: connection.connection(store),
+        with: [],
+        expecting: decode.at([0], decode.int),
+      )
+    let assert Error(response.ConflictingResponse) =
+      response.record(
+        store:,
+        response: intent.ResponseResult(<<14, 0:120>>, <<0xa0>>),
+        node_name: "web",
+        actor: "node-fingerprint",
+        received_at: 102,
+        occurred_at: "2026-11-15T00:00:00.000Z",
+      )
+    Nil
+  })
+}
+
 pub fn uncertain_response_when_audit_fails_rolls_back_terminal_row_test() {
   with_store(fn(store) {
     append_intent(store, "goal-audit", "key-audit", 9)
