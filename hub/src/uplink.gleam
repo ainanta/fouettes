@@ -15,6 +15,7 @@ import intent
 pub type ExecutorEventKind {
   RegistrationRejected
   RestartExhausted
+  OomKilled
 }
 
 /// Summary: non-secret executor lifecycle diagnostic.
@@ -246,6 +247,7 @@ fn event_kind_name(kind: ExecutorEventKind) -> String {
   case kind {
     RegistrationRejected -> "registration_rejected"
     RestartExhausted -> "restart_exhausted"
+    OomKilled -> "oom_killed"
   }
 }
 
@@ -253,6 +255,7 @@ fn parse_event_kind(kind: String) -> Result(ExecutorEventKind, UplinkError) {
   case kind {
     "registration_rejected" -> Ok(RegistrationRejected)
     "restart_exhausted" -> Ok(RestartExhausted)
+    "oom_killed" -> Ok(OomKilled)
     _ -> Error(InvalidField("event"))
   }
 }

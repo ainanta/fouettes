@@ -200,6 +200,7 @@ fn handle_executor_event(
       let category = case event.event {
         uplink.RegistrationRejected -> "registration_rejected"
         uplink.RestartExhausted -> "restart_exhausted"
+        uplink.OomKilled -> "oom_killed"
       }
       log_executor_event(event.executor, category, event.reason)
       connection_loop(state)

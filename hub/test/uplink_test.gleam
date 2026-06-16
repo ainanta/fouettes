@@ -121,6 +121,18 @@ pub fn uplink_shared_vectors_when_encoded_match_hex_and_round_trip_test() {
   let assert Ok(event_expected) = cbor_vectors.hex_decode(event.hex)
   assert uplink.encode_agent(event_message) == Ok(event_expected)
   assert uplink.decode_agent(event_expected) == Ok(event_message)
+
+  let oom = load("executor-event-oom.json", event_vector())
+  assert oom.event == "oom_killed"
+  let oom_message =
+    uplink.AgentExecutorEvent(uplink.ExecutorEvent(
+      executor: oom.executor,
+      event: uplink.OomKilled,
+      reason: oom.reason,
+    ))
+  let assert Ok(oom_expected) = cbor_vectors.hex_decode(oom.hex)
+  assert uplink.encode_agent(oom_message) == Ok(oom_expected)
+  assert uplink.decode_agent(oom_expected) == Ok(oom_message)
 }
 
 pub fn uplink_decode_when_direction_is_reversed_rejects_test() {

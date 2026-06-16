@@ -8,6 +8,7 @@ use tracing::{error, info};
 
 mod crash_injection;
 mod journal;
+mod sandbox;
 mod state_machine;
 mod supervisor;
 mod uplink;
@@ -19,6 +20,30 @@ async fn main() -> ExitCode {
         .with_current_span(false)
         .with_span_list(false)
         .try_init();
+    let mut arguments = std::env::args_os();
+    let _program = arguments.next();
+    let helper_result = match arguments.next().as_deref() {
+        Some(argument) if argument == "--sandbox-helper" => {
+            Some(sandbox::run_helper(arguments.collect()))
+        }
+        Some(argument) if argument == "--sandbox-cleanup" => {
+            Some(sandbox::run_cleanup(arguments.collect()))
+        }
+        _ => None,
+    };
+    if let Some(result) = helper_result {
+        match result {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(error) => {
+                error!(event = "agent.sandbox.helper_failed", error);
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if sandbox::is_effective_root() {
+        error!(event = "agent.sandbox.root_rejected");
+        return ExitCode::FAILURE;
+    }
     let config = match load_agent_from_env() {
         Ok(config) => config,
         Err(error) => {

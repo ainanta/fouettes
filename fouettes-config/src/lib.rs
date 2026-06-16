@@ -22,6 +22,14 @@ const DEFAULT_EXECUTOR_TERMINATION_GRACE_MS: u64 = 500;
 const DEFAULT_EXECUTOR_RESTART_INITIAL_MS: u64 = 100;
 const DEFAULT_EXECUTOR_RESTART_MAX_MS: u64 = 2_000;
 const DEFAULT_EXECUTOR_MAX_RESTARTS: u32 = 5;
+const DEFAULT_SANDBOX_CPU_QUOTA_PERCENT: u32 = 100;
+const DEFAULT_SANDBOX_MEMORY_MAX_BYTES: u64 = 268_435_456;
+const DEFAULT_SANDBOX_PIDS_MAX: u32 = 64;
+const DEFAULT_SANDBOX_CGROUP_ROOT: &str = "/sys/fs/cgroup/fouettes/executors";
+const DEFAULT_SANDBOX_WORK_ROOT: &str = "/var/lib/fouettes/executor";
+const DEFAULT_SANDBOX_QUARANTINE_ROOT: &str = "/var/lib/fouettes/quarantine";
+const DEFAULT_SANDBOX_HELPER_PATH: &str = "/usr/local/bin/fouettes-agent";
+const DEFAULT_SANDBOX_SUDO_PATH: &str = "/usr/bin/sudo";
 
 /// Summary: one executable and argument vector launched without shell interpretation.
 /// 一个不经过 shell 解释的可执行文件及参数数组。
@@ -39,6 +47,48 @@ pub struct ExecutorLaunch {
     /// Exact non-empty verb allowlist required in the register handshake.
     /// register 握手必须原样声明的非空 verb 白名单。
     pub verbs: Vec<String>,
+}
+
+/// Summary: mandatory executor isolation, filesystem and resource-limit settings.
+/// 强制启用的 executor 隔离、文件系统与资源限额设置。
+/// Invariants: no value disables sandboxing; all resource limits are positive.
+/// 不变量：任何取值都不能关闭沙箱；所有资源限额均为正数。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxConfig {
+    /// CPU ceiling as a percentage of one processor; values above 100 use multiple processors.
+    /// 以单处理器百分比表示的 CPU 上限；超过 100 表示可使用多个处理器。
+    pub cpu_quota_percent: u32,
+    /// Hard memory ceiling in bytes. 以字节为单位的内存硬上限。
+    pub memory_max_bytes: u64,
+    /// Maximum task count per executor. 每个 executor 的最大任务数。
+    pub pids_max: u32,
+    /// Parent under which one cgroup per executor is created. 每 executor cgroup 的父目录。
+    pub cgroup_root: PathBuf,
+    /// Parent of the only per-executor general work directories. 每 executor 通用工作目录的父目录。
+    pub work_root: PathBuf,
+    /// Parent of the per-executor writable quarantine areas. 每 executor 可写 quarantine 区域的父目录。
+    pub quarantine_root: PathBuf,
+    /// Root-owned Agent binary used for the constrained helper entry point.
+    /// 用于受限 helper 入口且由 root 所有的 Agent 二进制。
+    pub helper_path: PathBuf,
+    /// Privilege broker executable; the installed policy permits only the helper entry point.
+    /// 权限代理可执行文件；安装策略只允许 helper 入口。
+    pub sudo_path: PathBuf,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            cpu_quota_percent: DEFAULT_SANDBOX_CPU_QUOTA_PERCENT,
+            memory_max_bytes: DEFAULT_SANDBOX_MEMORY_MAX_BYTES,
+            pids_max: DEFAULT_SANDBOX_PIDS_MAX,
+            cgroup_root: PathBuf::from(DEFAULT_SANDBOX_CGROUP_ROOT),
+            work_root: PathBuf::from(DEFAULT_SANDBOX_WORK_ROOT),
+            quarantine_root: PathBuf::from(DEFAULT_SANDBOX_QUARANTINE_ROOT),
+            helper_path: PathBuf::from(DEFAULT_SANDBOX_HELPER_PATH),
+            sudo_path: PathBuf::from(DEFAULT_SANDBOX_SUDO_PATH),
+        }
+    }
 }
 
 /// Summary: validated child-process supervision settings shared by every executor kind.
@@ -60,6 +110,8 @@ pub struct ExecutorConfig {
     pub restart_max: Duration,
     /// Total lifetime restart budget per supervisor. 每个 supervisor 生命周期内的总重启预算。
     pub max_restarts: u32,
+    /// Mandatory sandbox applied to every production launch. 每次生产启动都强制应用的沙箱。
+    pub sandbox: SandboxConfig,
 }
 
 /// Summary: validated Agent socket, certificate and timing configuration.
@@ -249,7 +301,71 @@ fn load_executor(read: &impl Fn(&str) -> Option<String>) -> Result<ExecutorConfi
         restart_initial,
         restart_max,
         max_restarts,
+        sandbox: load_sandbox(read)?,
     })
+}
+
+fn load_sandbox(read: &impl Fn(&str) -> Option<String>) -> Result<SandboxConfig, ConfigError> {
+    let defaults = SandboxConfig::default();
+    let config = SandboxConfig {
+        cpu_quota_percent: positive_unsigned(
+            read,
+            "FOUETTES_AGENT_SANDBOX_CPU_QUOTA_PERCENT",
+            defaults.cpu_quota_percent,
+        )?,
+        memory_max_bytes: positive_unsigned64(
+            read,
+            "FOUETTES_AGENT_SANDBOX_MEMORY_MAX_BYTES",
+            defaults.memory_max_bytes,
+        )?,
+        pids_max: positive_unsigned(read, "FOUETTES_AGENT_SANDBOX_PIDS_MAX", defaults.pids_max)?,
+        cgroup_root: absolute_path(
+            optional(
+                read,
+                "FOUETTES_AGENT_SANDBOX_CGROUP_ROOT",
+                &defaults.cgroup_root.to_string_lossy(),
+            )?,
+            "FOUETTES_AGENT_SANDBOX_CGROUP_ROOT",
+        )?,
+        work_root: absolute_path(
+            optional(
+                read,
+                "FOUETTES_AGENT_SANDBOX_WORK_ROOT",
+                &defaults.work_root.to_string_lossy(),
+            )?,
+            "FOUETTES_AGENT_SANDBOX_WORK_ROOT",
+        )?,
+        quarantine_root: absolute_path(
+            optional(
+                read,
+                "FOUETTES_AGENT_SANDBOX_QUARANTINE_ROOT",
+                &defaults.quarantine_root.to_string_lossy(),
+            )?,
+            "FOUETTES_AGENT_SANDBOX_QUARANTINE_ROOT",
+        )?,
+        helper_path: absolute_path(
+            optional(
+                read,
+                "FOUETTES_AGENT_SANDBOX_HELPER_PATH",
+                &defaults.helper_path.to_string_lossy(),
+            )?,
+            "FOUETTES_AGENT_SANDBOX_HELPER_PATH",
+        )?,
+        sudo_path: absolute_path(
+            optional(
+                read,
+                "FOUETTES_AGENT_SANDBOX_SUDO_PATH",
+                &defaults.sudo_path.to_string_lossy(),
+            )?,
+            "FOUETTES_AGENT_SANDBOX_SUDO_PATH",
+        )?,
+    };
+    if config.cpu_quota_percent.checked_mul(1_000).is_none() {
+        return Err(ConfigError::new(
+            "FOUETTES_AGENT_SANDBOX_CPU_QUOTA_PERCENT is too large",
+        ));
+    }
+    Ok(config)
 }
 
 /// Summary: extracts the validated host portion for rustls server-name verification.
@@ -323,6 +439,46 @@ fn unsigned(
     }
 }
 
+fn positive_unsigned(
+    read: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: u32,
+) -> Result<u32, ConfigError> {
+    let value = unsigned(read, name, default)?;
+    if value == 0 {
+        return Err(ConfigError::new(format!("{name} must be positive")));
+    }
+    Ok(value)
+}
+
+fn positive_unsigned64(
+    read: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: u64,
+) -> Result<u64, ConfigError> {
+    let value = match read(name) {
+        None => default,
+        Some(value) if value.trim().is_empty() => {
+            return Err(ConfigError::new(format!("{name} must not be empty")));
+        }
+        Some(value) => value
+            .parse::<u64>()
+            .map_err(|_| ConfigError::new(format!("{name} must be an unsigned 64-bit integer")))?,
+    };
+    if value == 0 {
+        return Err(ConfigError::new(format!("{name} must be positive")));
+    }
+    Ok(value)
+}
+
+fn absolute_path(value: String, name: &str) -> Result<PathBuf, ConfigError> {
+    let path = PathBuf::from(value);
+    if !path.is_absolute() {
+        return Err(ConfigError::new(format!("{name} must be an absolute path")));
+    }
+    Ok(path)
+}
+
 fn duration(
     read: &impl Fn(&str) -> Option<String>,
     name: &str,
@@ -375,6 +531,11 @@ mod tests {
         assert!(config.executor.launches.is_empty());
         assert_eq!(config.executor.max_restarts, DEFAULT_EXECUTOR_MAX_RESTARTS);
         assert!(config.executor.restart_initial <= config.executor.restart_max);
+        assert_eq!(
+            config.executor.sandbox,
+            SandboxConfig::default(),
+            "sandbox defaults must remain mandatory and stable"
+        );
     }
 
     #[test]
@@ -402,6 +563,38 @@ mod tests {
             values.insert("FOUETTES_AGENT_EXECUTORS", launches);
             assert!(load(&values).is_err());
         }
+    }
+
+    #[test]
+    fn agent_config_when_sandbox_limit_is_zero_or_path_is_relative_rejects() {
+        for (name, value) in [
+            ("FOUETTES_AGENT_SANDBOX_CPU_QUOTA_PERCENT", "0"),
+            ("FOUETTES_AGENT_SANDBOX_MEMORY_MAX_BYTES", "0"),
+            ("FOUETTES_AGENT_SANDBOX_PIDS_MAX", "0"),
+            ("FOUETTES_AGENT_SANDBOX_WORK_ROOT", "relative/work"),
+            ("FOUETTES_AGENT_SANDBOX_HELPER_PATH", "fouettes-agent"),
+        ] {
+            let mut values = values();
+            values.insert(name, value);
+            assert!(load(&values).is_err(), "{name} must reject invalid input");
+        }
+    }
+
+    #[test]
+    fn agent_config_when_sandbox_values_are_valid_preserves_limits_and_paths() {
+        let mut values = values();
+        values.insert("FOUETTES_AGENT_SANDBOX_CPU_QUOTA_PERCENT", "150");
+        values.insert("FOUETTES_AGENT_SANDBOX_MEMORY_MAX_BYTES", "1048576");
+        values.insert("FOUETTES_AGENT_SANDBOX_PIDS_MAX", "8");
+        values.insert("FOUETTES_AGENT_SANDBOX_WORK_ROOT", "/srv/executor");
+        let config = load(&values).expect("valid sandbox configuration");
+        assert_eq!(config.executor.sandbox.cpu_quota_percent, 150);
+        assert_eq!(config.executor.sandbox.memory_max_bytes, 1_048_576);
+        assert_eq!(config.executor.sandbox.pids_max, 8);
+        assert_eq!(
+            config.executor.sandbox.work_root,
+            PathBuf::from("/srv/executor")
+        );
     }
 
     #[test]

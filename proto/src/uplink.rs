@@ -18,6 +18,9 @@ pub enum ExecutorEventKind {
     /// Restart budget was exhausted and the executor remains stopped.
     /// 重启预算已耗尽，executor 保持停止。
     RestartExhausted,
+    /// The cgroup OOM killer terminated the executor after memory exhaustion.
+    /// executor 内存超限后被 cgroup OOM killer 终止。
+    OomKilled,
 }
 
 impl ExecutorEventKind {
@@ -25,6 +28,7 @@ impl ExecutorEventKind {
         match self {
             Self::RegistrationRejected => "registration_rejected",
             Self::RestartExhausted => "restart_exhausted",
+            Self::OomKilled => "oom_killed",
         }
     }
 
@@ -32,6 +36,7 @@ impl ExecutorEventKind {
         match value {
             "registration_rejected" => Ok(Self::RegistrationRejected),
             "restart_exhausted" => Ok(Self::RestartExhausted),
+            "oom_killed" => Ok(Self::OomKilled),
             _ => Err(UplinkError::InvalidField("event")),
         }
     }

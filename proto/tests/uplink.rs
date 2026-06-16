@@ -115,6 +115,22 @@ fn uplink_shared_vectors_when_encoded_match_hex_and_round_trip() {
         AgentUplink::decode(&decode_hex(event_hex)),
         Ok(event_message)
     );
+
+    let oom = load_vector("executor-event-oom.json");
+    let oom_message = AgentUplink::ExecutorEvent(ExecutorEvent {
+        executor: oom["decoded"]["executor"]
+            .as_str()
+            .expect("executor")
+            .to_owned(),
+        event: ExecutorEventKind::OomKilled,
+        reason: oom["decoded"]["reason"]
+            .as_str()
+            .expect("event reason")
+            .to_owned(),
+    });
+    let oom_hex = decode_hex(oom["hex"].as_str().expect("OOM event hex"));
+    assert_eq!(oom_message.encode().expect("encode OOM event"), oom_hex);
+    assert_eq!(AgentUplink::decode(&oom_hex), Ok(oom_message));
 }
 
 #[test]

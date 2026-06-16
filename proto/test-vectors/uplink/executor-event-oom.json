@@ -1,0 +1,10 @@
+{
+  "description": "Executor 内存超限事件，仅包含稳定类别与非机密诊断。",
+  "message": "executor_event",
+  "decoded": {
+    "executor": "fake",
+    "event": "oom_killed",
+    "reason": "memory limit exceeded"
+  },
+  "hex": "a464747970656e6578656375746f725f6576656e74656576656e746a6f6f6d5f6b696c6c656466726561736f6e756d656d6f7279206c696d6974206578636565646564686578656375746f726466616b65"
+}

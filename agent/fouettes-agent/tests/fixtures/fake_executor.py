@@ -206,6 +206,19 @@ def main():
             os._exit(1)
         if MODE == "crash":
             os._exit(1)
+        if MODE == "orphan" and invocation_count() == 1:
+            import subprocess
+
+            subprocess.Popen(
+                ["/bin/sleep", "60"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            os._exit(1)
+        if MODE == "memory_hog":
+            value = bytearray(256 * 1024 * 1024)
+            time.sleep(10)
+            continue
         if MODE in ("timeout", "timeout_ignore_term", "no_health"):
             time.sleep(10)
             continue

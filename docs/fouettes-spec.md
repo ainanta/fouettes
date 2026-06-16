@@ -52,6 +52,7 @@
 - Agent 必须提供 `FOUETTES_AGENT_TLS_CA_CERT`、`FOUETTES_AGENT_TLS_CERT`、`FOUETTES_AGENT_TLS_KEY`，不存在跳过证书校验的开关。续租间隔与 TTL 分别由 `FOUETTES_AGENT_LEASE_RENEW_MS`、`FOUETTES_AGENT_LEASE_TTL_MS` 配置，默认 1000/5000 毫秒且续租间隔必须小于 TTL；重连初始/最大退避由 `FOUETTES_AGENT_RECONNECT_INITIAL_MS`、`FOUETTES_AGENT_RECONNECT_MAX_MS` 配置，默认 200/5000 毫秒。
 - Agent 本地 journal 路径由 `FOUETTES_AGENT_JOURNAL_PATH` 配置，默认 `fouettes-agent.db`，必须使用独立于 Hub 数据库的 SQLite 文件；空路径拒绝启动。
 - Executor 启动清单由 `FOUETTES_AGENT_EXECUTORS` 配置，是 `[{"name":"...","program":"...","args":["..."],"verbs":["..."]}]` 形式的 JSON 数组，默认空数组；`program/args` 不经过 shell，name 必须唯一，verb 必须非空且全局唯一。握手、health、TERM/KILL 宽限、重启初始/最大退避分别由 `FOUETTES_AGENT_EXECUTOR_HANDSHAKE_TIMEOUT_MS`、`FOUETTES_AGENT_EXECUTOR_HEALTH_TIMEOUT_MS`、`FOUETTES_AGENT_EXECUTOR_TERMINATION_GRACE_MS`、`FOUETTES_AGENT_EXECUTOR_RESTART_INITIAL_MS`、`FOUETTES_AGENT_EXECUTOR_RESTART_MAX_MS` 配置，默认 2000/3000/500/100/2000 毫秒；`FOUETTES_AGENT_EXECUTOR_MAX_RESTARTS` 是每种 executor 在 agent 生命周期内的总重启预算，默认 5，允许配置为 0。
+- Executor 沙箱没有关闭开关。`FOUETTES_AGENT_SANDBOX_CPU_QUOTA_PERCENT`、`FOUETTES_AGENT_SANDBOX_MEMORY_MAX_BYTES`、`FOUETTES_AGENT_SANDBOX_PIDS_MAX` 分别配置 CPU 单核百分比、内存字节数与任务数上限，默认 100、268435456、64，必须为正。cgroup、工作区、quarantine 根目录分别由 `FOUETTES_AGENT_SANDBOX_CGROUP_ROOT`、`FOUETTES_AGENT_SANDBOX_WORK_ROOT`、`FOUETTES_AGENT_SANDBOX_QUARANTINE_ROOT` 配置；helper 与 sudo 的绝对路径由 `FOUETTES_AGENT_SANDBOX_HELPER_PATH`、`FOUETTES_AGENT_SANDBOX_SUDO_PATH` 配置。默认值见 `config/agent.env.example`。
 - 传输帧为四字节大端长度前缀加封闭确定性 CBOR envelope，body 上限 1 MiB。控制消息承载租约请求/授予及关键 executor 事件；Intent 与 ACK/result/failure/uncertain/rejected 以嵌套原始 CBOR 字节承载，字段与拒绝规则见 `proto/intent.cddl`，未知类型、错误方向、缺字段及变体外字段一律拒绝。`failure` 是带 `error { code, message }` 的确定执行失败，与成功和不确定终态严格区分；`rejected` 仅表示执行前的 fencing 或断链准入拒收，不表示执行结果不确定，也不触发 uncertain 审计与人工处理。握手拒绝与重启耗尽事件仅包含 executor 种类、封闭事件类别及非机密诊断，不携带命令参数或执行载荷，取得租约后发送，断链期间待报。
 - Hub 从已验证证书取得节点名与 node_class，以 DER 证书的小写 SHA-256 指纹核验持久身份；同名异证书或 node_class 变化拒绝续租。连接建立与周期消息均通过 P15 事务续租。断连只停止续租，不立即删除租约或提升 epoch；后台仅按 `expires_at <= now` 过期租约并单调 fencing，重连不引入其他死亡信号。
 
@@ -241,6 +242,12 @@ agent 持久化单行表 `fencing(epoch)`，记录最近准入的新 Intent toke
 ### 5.4 Executor 沙箱
 
 MVP：专用低权限用户 + cgroup v2，第一行代码起非 root。seccomp/Landlock 进 M2；Windows Job Objects 进 M3（Windows 节点本身 M0 不进，Job Objects 是 Windows 执行面加固，随 Windows 一起走）。
+
+普通 Agent 固定以 `fouettes-agent` 非 root 系统用户运行，有效 UID 为 0 时拒绝进入配置与 journal 路径。Executor 固定以独立的 `fouettes-exec` 用户运行，账号 UID/GID 为 0 时 helper 拒绝启动；生产启动只能经过 root 所有的同二进制 `--sandbox-helper` 固定入口，由最小 sudoers 规则授权。helper 仅接收沙箱参数与 literal program/args，不提供通用特权命令，清除附加组后完成 setgid/setuid 与 `no_new_privs`。固定 `--sandbox-cleanup` 入口只负责向该 Executor 的 `cgroup.kill` 写入并等待清空；失败与正常关闭都执行整体清理，确保后代不能脱离监管或阻断重启。清理失败形成 `sandbox_cleanup_failed` 并进入既有失败与重启预算路径，不得当作正常停止。安装与权限模型见 `docs/adr/0002-executor-sandbox.md`。
+
+每种 Executor 使用独立 cgroup v2，CPU、内存、PID 限额均有集中默认值且必须为正。`memory.oom.group=1` 使内存超限由内核终止；Agent 观测 `memory.events.oom_kill` 增量，将调用形成 `executor_oom_killed` 确定失败，记录结构化日志并通过既有 uplink 上报 `oom_killed` 事件，重启预算仍按原规则生效。
+
+helper 在私有 mount namespace 内把系统视图递归设为只读，仅将本 Executor 的工作目录和 quarantine 指定区 bind 为可写。其他路径（包括 `/tmp`）写入必须失败；沙箱准备、cgroup、挂载或降权任一步失败均拒绝启动，不存在调试关闭开关。真实 root 验证由 `just test-sandbox` 执行；未安装 helper 的环境必须明确跳过需要真实沙箱的 Agent 进程级 E2E，而不是绕过沙箱。
 
 ---
 

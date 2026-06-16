@@ -122,7 +122,7 @@ executor-event-envelope = {
   ; NOTE: stable configured executor kind, never a command line. 配置的稳定 executor 种类，不是命令行。
   executor: text,
   ; NOTE: only critical lifecycle categories are reportable. 仅允许上报关键生命周期类别。
-  event: "registration_rejected" / "restart_exhausted",
+  event: "registration_rejected" / "restart_exhausted" / "oom_killed",
   ; NOTE: non-secret diagnostic without arguments or execution payload. 不含参数或执行载荷的非机密诊断。
   reason: text,
 }

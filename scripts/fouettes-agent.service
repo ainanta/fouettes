@@ -1,0 +1,16 @@
+[Unit]
+Description=Fouettes node Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fouettes-agent
+Group=fouettes-agent
+EnvironmentFile=/etc/fouettes/agent.env
+ExecStart=/usr/local/bin/fouettes-agent
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

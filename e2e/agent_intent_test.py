@@ -93,6 +93,10 @@ def ulid_text(identifier):
 class AgentIntentTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if os.environ.get("FOUETTES_SANDBOX_E2E_READY") != "1":
+            raise unittest.SkipTest(
+                "Agent E2E requires an installed sandbox helper; run just test-sandbox for real isolation checks"
+            )
         subprocess.run(
             ["cargo", "build", "-p", "fouettes-agent", "--features", "crash-injection"],
             cwd=ROOT,

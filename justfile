@@ -28,3 +28,6 @@ test:
 
 build:
     cargo build --release
+
+test-sandbox:
+    scripts/test-executor-sandbox.sh

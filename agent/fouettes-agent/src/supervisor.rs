@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use fouettes_agent_core::supervisor::{RestartDecision, RestartPolicy};
-use fouettes_config::{ExecutorConfig, ExecutorLaunch};
+use fouettes_config::{ExecutorConfig, ExecutorLaunch, SandboxConfig};
 use fouettes_proto::{
     read_frame, validate_registration, write_frame, ExecutionError, ExecutorEvent,
     ExecutorEventKind, ExecutorMessage, Frame, HealthStatus, Intent, InvokeMessage,
@@ -20,7 +20,14 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout, Instant};
 use tracing::{error, info, warn};
 
+use crate::sandbox::{self, CgroupObservation};
 use crate::state_machine::{Clock, IntentExecutor, SystemClock};
+
+type CommandFactory = Arc<
+    dyn Fn(&ExecutorLaunch, &SandboxConfig) -> Result<(Command, Option<CgroupObservation>), String>
+        + Send
+        + Sync,
+>;
 
 /// Summary: owns one serial worker per executor kind and routes verbs between them.
 /// 每种 executor 持有一个串行 worker，并在它们之间路由 verb。
@@ -52,6 +59,28 @@ impl ExecutorSupervisor {
         events: mpsc::UnboundedSender<ExecutorEvent>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, String> {
+        Self::start_with_launcher(config, events, clock, Arc::new(sandbox_launch_command))
+    }
+
+    #[cfg(test)]
+    fn start_test(
+        config: &ExecutorConfig,
+        events: mpsc::UnboundedSender<ExecutorEvent>,
+    ) -> Result<Self, String> {
+        Self::start_with_launcher(
+            config,
+            events,
+            Arc::new(SystemClock),
+            Arc::new(direct_launch_command),
+        )
+    }
+
+    fn start_with_launcher(
+        config: &ExecutorConfig,
+        events: mpsc::UnboundedSender<ExecutorEvent>,
+        clock: Arc<dyn Clock>,
+        command_factory: CommandFactory,
+    ) -> Result<Self, String> {
         let initial_ms = duration_ms(config.restart_initial)?;
         let max_ms = duration_ms(config.restart_max)?;
         let mut routes = HashMap::new();
@@ -72,6 +101,7 @@ impl ExecutorSupervisor {
                 events.clone(),
                 clock.clone(),
                 policy,
+                command_factory.clone(),
             )));
         }
         Ok(Self { routes, workers })
@@ -133,6 +163,7 @@ struct ChildProcess {
     stdin: ChildStdin,
     messages: mpsc::Receiver<ChildMessage>,
     reader: JoinHandle<()>,
+    sandbox: Option<CgroupObservation>,
 }
 
 struct SessionFailure {
@@ -154,10 +185,20 @@ async fn run_worker(
     events: mpsc::UnboundedSender<ExecutorEvent>,
     clock: Arc<dyn Clock>,
     mut restart_policy: RestartPolicy,
+    command_factory: CommandFactory,
 ) {
     let executor = launch.name.clone();
     loop {
-        let failure = match run_session(&launch, &config, &mut commands, clock.clone()).await {
+        let failure = match run_session(
+            &launch,
+            &config,
+            &mut commands,
+            clock.clone(),
+            &events,
+            &command_factory,
+        )
+        .await
+        {
             SessionEnd::Shutdown => {
                 info!(event = "agent.executor.worker.stopped", executor = %executor);
                 return;
@@ -216,9 +257,11 @@ async fn run_session(
     config: &ExecutorConfig,
     commands: &mut mpsc::Receiver<Invocation>,
     clock: Arc<dyn Clock>,
+    events: &mpsc::UnboundedSender<ExecutorEvent>,
+    command_factory: &CommandFactory,
 ) -> SessionEnd {
     let executor = launch.name.clone();
-    let mut process = match spawn_child(launch).await {
+    let mut process = match spawn_child(launch, &config.sandbox, command_factory).await {
         Ok(process) => process,
         Err(reason) => {
             return SessionEnd::Failure(SessionFailure {
@@ -238,26 +281,36 @@ async fn run_session(
     let registration = match registration {
         Ok(registration) => registration,
         Err(reason) => {
-            terminate(&mut process.child, config.termination_grace).await;
-            process.reader.abort();
-            return SessionEnd::Failure(SessionFailure {
-                code: "registration_failed",
-                reason,
-                invocation: None,
-                is_registration_rejected: true,
-            });
+            return finish_failure(
+                &mut process,
+                SessionFailure {
+                    code: "registration_failed",
+                    reason,
+                    invocation: None,
+                    is_registration_rejected: true,
+                },
+                events,
+                &executor,
+                config,
+            )
+            .await;
         }
     };
     if registration.executor != launch.name || registration.verbs != launch.verbs {
-        terminate(&mut process.child, config.termination_grace).await;
-        process.reader.abort();
-        return SessionEnd::Failure(SessionFailure {
-            code: "registration_failed",
-            reason: "registration does not match the configured executor identity and verbs"
-                .to_owned(),
-            invocation: None,
-            is_registration_rejected: true,
-        });
+        return finish_failure(
+            &mut process,
+            SessionFailure {
+                code: "registration_failed",
+                reason: "registration does not match the configured executor identity and verbs"
+                    .to_owned(),
+                invocation: None,
+                is_registration_rejected: true,
+            },
+            events,
+            &executor,
+            config,
+        )
+        .await;
     }
     info!(
         event = "agent.executor.registered",
@@ -394,9 +447,7 @@ async fn run_session(
                         }
                     }
                     None => {
-                        terminate(&mut process.child, config.termination_grace).await;
-                        process.reader.abort();
-                        return SessionEnd::Shutdown;
+                        return finish_shutdown(&mut process, config, &executor).await;
                     }
                 }
             }
@@ -418,15 +469,85 @@ async fn run_session(
             }
         }
     };
-    terminate(&mut process.child, config.termination_grace).await;
-    process.reader.abort();
-    SessionEnd::Failure(session_failure)
+    finish_failure(&mut process, session_failure, events, &executor, config).await
 }
 
-async fn spawn_child(launch: &ExecutorLaunch) -> Result<ChildProcess, String> {
-    let mut command = Command::new(&launch.program);
+async fn finish_shutdown(
+    process: &mut ChildProcess,
+    config: &ExecutorConfig,
+    executor: &str,
+) -> SessionEnd {
+    terminate(&mut process.child, config.termination_grace).await;
+    process.reader.abort();
+    match cleanup_process(process, config).await {
+        Ok(()) => SessionEnd::Shutdown,
+        Err(reason) => {
+            error!(event = "agent.executor.sandbox_cleanup_failed", executor = %executor, error = %reason);
+            SessionEnd::Failure(SessionFailure {
+                code: "sandbox_cleanup_failed",
+                reason,
+                invocation: None,
+                is_registration_rejected: false,
+            })
+        }
+    }
+}
+
+async fn finish_failure(
+    process: &mut ChildProcess,
+    mut failure: SessionFailure,
+    events: &mpsc::UnboundedSender<ExecutorEvent>,
+    executor: &str,
+    config: &ExecutorConfig,
+) -> SessionEnd {
+    let oom_killed = match &process.sandbox {
+        Some(sandbox) => match sandbox.has_oom_killed() {
+            Ok(value) => value,
+            Err(error) => {
+                warn!(event = "agent.executor.oom.unobservable", executor = %executor, error = %error);
+                false
+            }
+        },
+        None => false,
+    };
+    terminate(&mut process.child, config.termination_grace).await;
+    process.reader.abort();
+    if let Err(reason) = cleanup_process(process, config).await {
+        error!(event = "agent.executor.sandbox_cleanup_failed", executor = %executor, error = %reason);
+        failure.code = "sandbox_cleanup_failed";
+        failure.reason = reason;
+    }
+    if oom_killed {
+        failure.code = "executor_oom_killed";
+        failure.reason = "executor exceeded its cgroup memory limit".to_owned();
+        error!(event = "agent.executor.oom_killed", executor = %executor);
+        report_event(
+            events,
+            executor,
+            ExecutorEventKind::OomKilled,
+            "executor exceeded its cgroup memory limit",
+        );
+    }
+    SessionEnd::Failure(failure)
+}
+
+async fn cleanup_process(
+    process: &mut ChildProcess,
+    config: &ExecutorConfig,
+) -> Result<(), String> {
+    if let Some(sandbox) = &process.sandbox {
+        sandbox.cleanup(&config.sandbox).await?;
+    }
+    Ok(())
+}
+
+async fn spawn_child(
+    launch: &ExecutorLaunch,
+    sandbox_config: &SandboxConfig,
+    command_factory: &CommandFactory,
+) -> Result<ChildProcess, String> {
+    let (mut command, sandbox) = command_factory(launch, sandbox_config)?;
     command
-        .args(&launch.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -472,7 +593,26 @@ async fn spawn_child(launch: &ExecutorLaunch) -> Result<ChildProcess, String> {
         stdin,
         messages,
         reader,
+        sandbox,
     })
+}
+
+fn sandbox_launch_command(
+    launch: &ExecutorLaunch,
+    config: &SandboxConfig,
+) -> Result<(Command, Option<CgroupObservation>), String> {
+    let (command, observation) = sandbox::sandboxed_command(launch, config)?;
+    Ok((command.into(), Some(observation)))
+}
+
+#[cfg(test)]
+fn direct_launch_command(
+    launch: &ExecutorLaunch,
+    _config: &SandboxConfig,
+) -> Result<(Command, Option<CgroupObservation>), String> {
+    let mut command = Command::new(&launch.program);
+    command.args(&launch.args);
+    Ok((command, None))
 }
 
 async fn wait_for_registration(
@@ -616,6 +756,7 @@ mod tests {
             restart_initial: Duration::from_millis(10),
             restart_max: Duration::from_millis(20),
             max_restarts,
+            sandbox: SandboxConfig::default(),
         }
     }
 
@@ -656,7 +797,7 @@ mod tests {
         let record = directory.path().join("calls.log");
         let launch = fixture("normal", &record.to_string_lossy(), "fake", "svc.stop");
         let (events, _receiver) = mpsc::unbounded_channel();
-        let supervisor = ExecutorSupervisor::start(&settings(vec![launch], 0), events)
+        let supervisor = ExecutorSupervisor::start_test(&settings(vec![launch], 0), events)
             .expect("start supervisor");
         let output = vec![0xa1, 0x61, 0x78, 0x01];
         let outcome = invoke(&supervisor, intent(1, "svc.stop", output.clone(), 1_000)).await;
@@ -685,7 +826,7 @@ mod tests {
             "svc.stop",
         );
         let (events, mut receiver) = mpsc::unbounded_channel();
-        let supervisor = ExecutorSupervisor::start(&settings(vec![launch], 0), events)
+        let supervisor = ExecutorSupervisor::start_test(&settings(vec![launch], 0), events)
             .expect("start supervisor");
         let outcome = invoke(&supervisor, intent(2, "svc.stop", vec![0xa0], 100)).await;
         assert_eq!(error_code(outcome), "invoke_timeout");
@@ -702,7 +843,7 @@ mod tests {
         let record = directory.path().join("calls.log");
         let launch = fixture("crash_once", &record.to_string_lossy(), "fake", "svc.stop");
         let (events, _receiver) = mpsc::unbounded_channel();
-        let supervisor = ExecutorSupervisor::start(&settings(vec![launch], 1), events)
+        let supervisor = ExecutorSupervisor::start_test(&settings(vec![launch], 1), events)
             .expect("start supervisor");
         let crashed = invoke(&supervisor, intent(3, "svc.stop", vec![0xa0], 1_000)).await;
         assert_eq!(error_code(crashed), "executor_crashed");
@@ -726,7 +867,7 @@ mod tests {
             "svc.stop",
         );
         let (events, mut receiver) = mpsc::unbounded_channel();
-        let supervisor = ExecutorSupervisor::start(&settings(vec![launch], 0), events)
+        let supervisor = ExecutorSupervisor::start_test(&settings(vec![launch], 0), events)
             .expect("start supervisor");
         let outcome = invoke(&supervisor, intent(5, "svc.stop", vec![0xa0], 1_000)).await;
         assert_eq!(error_code(outcome), "executor_stopped");
@@ -751,7 +892,7 @@ mod tests {
         let record = directory.path().join("calls.log");
         let launch = fixture("no_health", &record.to_string_lossy(), "fake", "svc.stop");
         let (events, _receiver) = mpsc::unbounded_channel();
-        let supervisor = ExecutorSupervisor::start(&settings(vec![launch], 0), events)
+        let supervisor = ExecutorSupervisor::start_test(&settings(vec![launch], 0), events)
             .expect("start supervisor");
         let outcome = invoke(&supervisor, intent(6, "svc.stop", vec![0xa0], 1_000)).await;
         assert_eq!(error_code(outcome), "health_timeout");
@@ -764,7 +905,7 @@ mod tests {
         let record = directory.path().join("calls.log");
         let launch = fixture("serial", &record.to_string_lossy(), "fake", "svc.stop");
         let (events, _receiver) = mpsc::unbounded_channel();
-        let supervisor = ExecutorSupervisor::start(&settings(vec![launch], 0), events)
+        let supervisor = ExecutorSupervisor::start_test(&settings(vec![launch], 0), events)
             .expect("start supervisor");
         let first_work = intent(7, "svc.stop", vec![0xa0], 2_000);
         let second_work = intent(8, "svc.stop", vec![0xa1, 0x61, 0x78, 0x01], 2_000);
@@ -805,7 +946,7 @@ mod tests {
             "svc.start",
         );
         let (events, _receiver) = mpsc::unbounded_channel();
-        let supervisor = ExecutorSupervisor::start(&settings(vec![first, second], 0), events)
+        let supervisor = ExecutorSupervisor::start_test(&settings(vec![first, second], 0), events)
             .expect("start supervisor");
         let stop_work = intent(9, "svc.stop", vec![0xa0], 1_000);
         let start_work = intent(10, "svc.start", vec![0xa1, 0x61, 0x78, 0x02], 1_000);
@@ -820,6 +961,202 @@ mod tests {
         assert!(matches!(started, ResultOutcome::Success { .. }));
         assert!(first_record.exists());
         assert!(second_record.exists());
+        drop(supervisor);
+    }
+
+    #[tokio::test]
+    async fn supervisor_when_cleanup_fails_does_not_report_normal_shutdown() {
+        let directory = TempDir::new().expect("temporary directory");
+        let record = directory.path().join("calls.log");
+        let launch = fixture("normal", &record.to_string_lossy(), "fake", "svc.stop");
+        let mut config = settings(vec![launch.clone()], 0);
+        config.sandbox.cgroup_root = directory.path().join("cgroup");
+        config.sandbox.sudo_path = directory.path().join("missing-sudo");
+        let observation = CgroupObservation::new(&config.sandbox, &launch);
+        std::fs::create_dir_all(config.sandbox.cgroup_root.join(
+            fouettes_agent_core::sandbox::executor_path_component("fake"),
+        ))
+        .expect("simulated existing cgroup");
+        // NOTE: test injection replaces only the observation; process teardown itself remains real. 测试注入仅替换观测对象；进程清理仍真实执行。
+        let command_factory: CommandFactory = Arc::new(direct_launch_command);
+        let mut process = spawn_child(&launch, &config.sandbox, &command_factory)
+            .await
+            .expect("spawn direct test child");
+        process.sandbox = Some(observation);
+        match finish_shutdown(&mut process, &config, "fake").await {
+            SessionEnd::Failure(failure) => {
+                assert_eq!(failure.code, "sandbox_cleanup_failed");
+            }
+            SessionEnd::Shutdown => panic!("cleanup failure must not become normal shutdown"),
+        }
+    }
+
+    struct PrivilegedSandbox {
+        directory: TempDir,
+        cgroup_root: PathBuf,
+        account_created: bool,
+    }
+
+    impl PrivilegedSandbox {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+            assert_eq!(unsafe { libc::geteuid() }, 0, "root is required");
+            let account_created = !std::process::Command::new("getent")
+                .args(["passwd", "fouettes-exec"])
+                .output()
+                .expect("query executor account")
+                .status
+                .success();
+            if account_created {
+                let status = std::process::Command::new("useradd")
+                    .args([
+                        "--system",
+                        "--no-create-home",
+                        "--home-dir",
+                        "/nonexistent",
+                        "--shell",
+                        "/usr/sbin/nologin",
+                        "fouettes-exec",
+                    ])
+                    .status()
+                    .expect("create executor account");
+                assert!(status.success());
+            }
+            let directory = TempDir::new().expect("privileged sandbox directories");
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o711))
+                .expect("traversable test root");
+            Self {
+                cgroup_root: PathBuf::from(format!(
+                    "/sys/fs/cgroup/fouettes-supervisor-test-{}",
+                    std::process::id()
+                )),
+                directory,
+                account_created,
+            }
+        }
+
+        fn config(&self, mode: &str, max_restarts: u32) -> ExecutorConfig {
+            let record = self.record_path();
+            let mut launch = fixture(mode, &record.to_string_lossy(), "fake", "svc.stop");
+            let mut config = settings(vec![], max_restarts);
+            config.sandbox.cgroup_root = self.cgroup_root.clone();
+            config.sandbox.work_root = self.directory.path().join("work");
+            config.sandbox.quarantine_root = self.directory.path().join("quarantine");
+            config.sandbox.memory_max_bytes = 32 * 1024 * 1024;
+            config.sandbox.helper_path =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/fouettes-agent");
+            let probe = ExecutorLaunch {
+                name: "fake".to_owned(),
+                program: PathBuf::from("/usr/bin/true"),
+                args: vec![],
+                verbs: vec!["svc.stop".to_owned()],
+            };
+            let (mut command, _observation) =
+                sandbox::sandboxed_command(&probe, &config.sandbox).expect("probe command");
+            let status = command.status().expect("run privileged spawn probe");
+            assert!(status.success(), "privileged spawn probe failed: {status}");
+            let installed_script = self
+                .record_path()
+                .parent()
+                .expect("executor work directory")
+                .join("fake_executor.py");
+            std::fs::copy(&launch.args[0], &installed_script)
+                .expect("install test executor in its writable work directory");
+            launch.program = PathBuf::from("/usr/bin/python3");
+            launch.args[0] = installed_script.to_string_lossy().into_owned();
+            config.launches = vec![launch];
+            config
+        }
+
+        fn record_path(&self) -> PathBuf {
+            self.directory
+                .path()
+                .join("work")
+                .join(fouettes_agent_core::sandbox::executor_path_component(
+                    "fake",
+                ))
+                .join("calls.log")
+        }
+    }
+
+    impl Drop for PrivilegedSandbox {
+        fn drop(&mut self) {
+            let helper =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/fouettes-agent");
+            let _ = std::process::Command::new(helper)
+                .arg("--sandbox-cleanup")
+                .arg("--cgroup-root")
+                .arg(&self.cgroup_root)
+                .arg("--executor-name")
+                .arg(fouettes_agent_core::sandbox::executor_path_component(
+                    "fake",
+                ))
+                .output();
+            let cgroup =
+                self.cgroup_root
+                    .join(fouettes_agent_core::sandbox::executor_path_component(
+                        "fake",
+                    ));
+            if cgroup.exists() {
+                let _ = std::fs::remove_dir(cgroup);
+            }
+            if self.cgroup_root.exists() {
+                let _ = std::fs::remove_dir(&self.cgroup_root);
+            }
+            if self.account_created {
+                let _ = std::process::Command::new("userdel")
+                    .arg("fouettes-exec")
+                    .status();
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires real root, cgroup v2 and a temporary fouettes-exec account"]
+    async fn supervisor_when_sandboxed_executor_ooms_returns_failure_and_reports_event() {
+        let sandbox = PrivilegedSandbox::new();
+        let config = sandbox.config("memory_hog", 0);
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        let supervisor =
+            ExecutorSupervisor::start(&config, events).expect("start sandboxed worker");
+        let outcome = invoke(&supervisor, intent(11, "svc.stop", vec![0xa0], 2_000)).await;
+        assert_eq!(error_code(outcome), "executor_oom_killed");
+        assert_eq!(
+            receiver.try_recv().expect("OOM event").event,
+            ExecutorEventKind::OomKilled
+        );
+        assert_eq!(
+            receiver.try_recv().expect("restart exhaustion event").event,
+            ExecutorEventKind::RestartExhausted
+        );
+        drop(supervisor);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires real root, cgroup v2 and a temporary fouettes-exec account"]
+    async fn supervisor_when_executor_leaves_descendants_cleans_cgroup_and_restarts() {
+        let sandbox = PrivilegedSandbox::new();
+        let config = sandbox.config("orphan", 1);
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let supervisor =
+            ExecutorSupervisor::start(&config, events).expect("start sandboxed worker");
+        let crashed = invoke(&supervisor, intent(12, "svc.stop", vec![0xa0], 2_000)).await;
+        assert_eq!(error_code(crashed), "executor_crashed");
+        let recovered = invoke(
+            &supervisor,
+            intent(13, "svc.stop", vec![0xa1, 0x61, 0x78, 0x01], 2_000),
+        )
+        .await;
+        assert!(matches!(recovered, ResultOutcome::Success { .. }));
+        assert_eq!(
+            std::fs::read_to_string(sandbox.record_path())
+                .expect("sandbox invocation record")
+                .lines()
+                .count(),
+            2
+        );
         drop(supervisor);
     }
 }
