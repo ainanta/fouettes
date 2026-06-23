@@ -178,6 +178,9 @@ fn signed_integer(value: Int) -> cbor.Value {
 
 /// Summary: rejection modes of the registration flow. 注册流程的拒绝类别。
 pub type RegisterError {
+  /// A compiled Agent rollback name cannot be registered or overridden.
+  /// 编译进 Agent 的回滚名称不得注册或覆盖。
+  BuiltinNameReserved(name: String)
   /// request_schema is not one complete deterministic CBOR item.
   /// request_schema 不是一个完整的确定性 CBOR 项。
   SchemaUnparseable(name: String)
@@ -214,10 +217,10 @@ const mask64: Int = 0xFFFF_FFFF_FFFF_FFFF
 /// Returns: Nil when the whole batch committed. 整批提交成功返回 Nil。
 /// Errors: any rejection aborts the batch and rolls back; nothing is persisted.
 /// 任一拒绝即中止并回滚，不落任何数据。
-/// Invariants: validation order is timestamp and unsigned-numeric ranges -> schema
-/// parse -> data flag and snapshot hook -> signature -> dangling inverse; numeric
+/// Invariants: validation order is reserved-name rejection -> timestamp and unsigned-numeric
+/// ranges -> schema parse -> data flag and snapshot hook -> signature -> dangling inverse; numeric
 /// range checks always precede CBOR signing and no NULL-inverse fallback exists.
-/// 校验顺序：时间戳与无符号数值范围 → schema 解析 → 数据标志与 snapshot hook →
+/// 校验顺序：保留名拒绝 → 时间戳与无符号数值范围 → schema 解析 → 数据标志与 snapshot hook →
 /// 验签 → inverse 悬空；数值范围校验先于 CBOR 签名，不存在 inverse 为空的兜底放行。
 /// Side effects: one transaction with verb INSERTs and audit INSERTs.
 /// 副作用：单事务内执行动词与审计的 INSERT。
@@ -245,6 +248,14 @@ fn validate_batch(
   verbs: List(Verb),
   verifier: Verifier,
 ) -> Result(Nil, RegisterError) {
+  use _ <- result.try(
+    list.try_fold(verbs, Nil, fn(_, verb) {
+      case is_builtin_name(verb.name) {
+        True -> Error(BuiltinNameReserved(name: verb.name))
+        False -> Ok(Nil)
+      }
+    }),
+  )
   use _ <- result.try(
     list.try_fold(verbs, Nil, fn(_, verb) {
       case verb.registered_at >= 0 && verb.registered_at <= mask64 {
@@ -287,6 +298,17 @@ fn validate_batch(
     }),
   )
   Ok(Nil)
+}
+
+fn is_builtin_name(name: String) -> Bool {
+  case name {
+    "config-restore"
+    | "service-stop"
+    | "service-start"
+    | "quarantine-restore"
+    | "snapshot-replace" -> True
+    _ -> False
+  }
 }
 
 fn validate_unsigned_fields(verb: Verb) -> Result(Nil, RegisterError) {

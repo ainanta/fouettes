@@ -12,10 +12,9 @@ use fouettes_agent_core::partition::LinkMode;
 use fouettes_proto::{Intent, IntentError, IntentResponse, ResultOutcome, Ulid};
 use tracing::info;
 
+use crate::builtins::BuiltinDispatcher;
 use crate::crash_injection;
 use crate::journal::{Journal, JournalEntry, JournalError};
-use crate::supervisor::ExecutorSupervisor;
-
 const UNCERTAIN_REASON: &str = "non-idempotent execution outcome is unknown after interruption";
 
 /// Summary: captures deterministic before-image bytes before execution.
@@ -116,9 +115,9 @@ pub struct StateMachine<B, E, C> {
     link_mode: Cell<LinkMode>,
 }
 
-/// Summary: concrete production state machine with supervised child execution.
-/// 使用受监管子进程执行的具体生产状态机。
-pub type AgentStateMachine = StateMachine<EmptyMapBeforeImage, ExecutorSupervisor, SystemClock>;
+/// Summary: concrete production state machine with compiled rollback and supervised execution.
+/// 使用编译回滚能力与受监管执行的具体生产状态机。
+pub type AgentStateMachine = StateMachine<EmptyMapBeforeImage, BuiltinDispatcher, SystemClock>;
 
 impl<B, E, C> StateMachine<B, E, C>
 where
@@ -192,6 +191,14 @@ where
                 response,
                 disposition,
             });
+        }
+        if let Some(required) = crate::builtins::idempotency(&intent.verb) {
+            if intent.idempotent != required {
+                return Ok(rejected(
+                    intent,
+                    "built-in capability has invalid idempotency metadata".to_owned(),
+                ));
+            }
         }
         if !self.link_mode.get().can_start_intent() {
             return Ok(rejected(
@@ -350,7 +357,7 @@ where
             .as_deref()
             .ok_or(StateMachineError::InvalidEntry)?;
         let outcome = self.executor.execute(&entry.intent, before_image).await;
-        info!(event = "agent.executor.completed", %intent_id);
+        info!(event = "agent.intent.completed", %intent_id);
         crash_injection::after_commit(JournalState::Executed, intent_id);
         let timestamp = self.clock.now_ms().map_err(StateMachineError::Clock)?;
         let response = match outcome {

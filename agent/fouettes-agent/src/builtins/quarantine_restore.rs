@@ -1,0 +1,174 @@
+//! Quarantine snapshot lookup and atomic file restoration primitives.
+//! quarantine 快照定位与原子文件恢复原语。
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use fouettes_proto::{Intent, ResultOutcome, Ulid};
+use std::os::unix::fs::OpenOptionsExt;
+
+use super::{boolean_field, decode_args, failure, required_text, success, target_path};
+
+/// Summary: validated destination and immutable snapshot source for one restore.
+/// 一次恢复所需的已校验目标与不可变快照来源。
+pub(crate) struct SnapshotRequest<'a> {
+    /// Destination replaced only by rename. 仅通过 rename 替换的目标。
+    pub(crate) target: &'a Path,
+    /// Snapshot below the configured quarantine root. 配置的 quarantine 根目录下的快照。
+    pub(crate) snapshot: PathBuf,
+}
+
+/// Summary: restores a quarantine snapshot without stopping or starting a service.
+/// 恢复 quarantine 快照，不停止或启动服务。
+pub(crate) fn execute(quarantine_root: &Path, intent: &Intent) -> ResultOutcome {
+    match request(quarantine_root, intent)
+        .and_then(|request| restore(&request, "quarantine_restore_failed"))
+    {
+        Ok(()) => success(fouettes_proto::Value::Map(vec![boolean_field(
+            "restored", true,
+        )])),
+        Err(error) => ResultOutcome::Failure { error },
+    }
+}
+
+/// Summary: validates the closed snapshot arguments and canonical ULID directory contract.
+/// 校验封闭快照参数与规范化 ULID 目录契约。
+pub(crate) fn request<'a>(
+    quarantine_root: &Path,
+    intent: &'a Intent,
+) -> Result<SnapshotRequest<'a>, fouettes_proto::ExecutionError> {
+    let fields = decode_args(&intent.args, &["service", "snapshot_id"])?;
+    let service = required_text(&fields, "service")?;
+    let snapshot_id = required_text(&fields, "snapshot_id")?;
+    validated_request(quarantine_root, target_path(intent)?, service, snapshot_id)
+}
+
+pub(crate) fn validated_request<'a>(
+    quarantine_root: &Path,
+    target: &'a Path,
+    service: &str,
+    snapshot_id: &str,
+) -> Result<SnapshotRequest<'a>, fouettes_proto::ExecutionError> {
+    validate_service(service)?;
+    let ulid = Ulid::parse(snapshot_id)
+        .map_err(|_| failure("invalid_snapshot", "snapshot_id must be a canonical ULID"))?;
+    if ulid.to_string() != snapshot_id {
+        return Err(failure(
+            "invalid_snapshot",
+            "snapshot_id must be a canonical ULID",
+        ));
+    }
+    Ok(SnapshotRequest {
+        target,
+        snapshot: quarantine_root
+            .join("snapshots")
+            .join(service)
+            .join(format!("{snapshot_id}.db")),
+    })
+}
+
+/// Summary: copies a regular, non-symlink snapshot and atomically replaces the destination.
+/// 复制普通非符号链接快照，并原子替换目标。
+pub(crate) fn restore(
+    request: &SnapshotRequest<'_>,
+    failure_code: &str,
+) -> Result<(), fouettes_proto::ExecutionError> {
+    let mut source = open_snapshot(request)?;
+    atomic_replace(request.target, failure_code, |temporary| {
+        io::copy(&mut source, temporary).map(|_| ())
+    })
+}
+
+/// Summary: rejects an absent or invalid snapshot before a service is stopped.
+/// 在停止服务前拒绝缺失或非法快照。
+pub(crate) fn validate_snapshot(
+    request: &SnapshotRequest<'_>,
+) -> Result<(), fouettes_proto::ExecutionError> {
+    open_snapshot(request).map(|_| ())
+}
+
+fn open_snapshot(request: &SnapshotRequest<'_>) -> Result<File, fouettes_proto::ExecutionError> {
+    let source = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&request.snapshot)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => failure(
+                "snapshot_not_found",
+                "requested quarantine snapshot does not exist",
+            ),
+            _ => failure(
+                "snapshot_unavailable",
+                "quarantine snapshot could not be opened",
+            ),
+        })?;
+    if !source
+        .metadata()
+        .map_err(|_| failure("snapshot_unavailable", "snapshot metadata is unavailable"))?
+        .is_file()
+    {
+        return Err(failure(
+            "invalid_snapshot",
+            "snapshot must be a regular file",
+        ));
+    }
+    Ok(source)
+}
+
+pub(crate) fn atomic_write(
+    target: &Path,
+    bytes: &[u8],
+    failure_code: &str,
+) -> Result<(), fouettes_proto::ExecutionError> {
+    atomic_replace(target, failure_code, |temporary| temporary.write_all(bytes))
+}
+
+fn atomic_replace(
+    target: &Path,
+    failure_code: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), fouettes_proto::ExecutionError> {
+    let io_failure = || failure(failure_code, "atomic file replacement failed");
+    let parent = target.parent().ok_or_else(&io_failure)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|_| io_failure())?;
+    match fs::symlink_metadata(target) {
+        Ok(metadata) if metadata.file_type().is_file() => temporary
+            .as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(|_| io_failure())?,
+        Ok(_) => {
+            return Err(failure(
+                "invalid_target",
+                "replacement target must be a regular file",
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(io_failure()),
+    }
+    write(temporary.as_file_mut()).map_err(|_| io_failure())?;
+    temporary.as_file().sync_all().map_err(|_| io_failure())?;
+    temporary.persist(target).map_err(|_| io_failure())?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| io_failure())?;
+    Ok(())
+}
+
+fn validate_service(service: &str) -> Result<(), fouettes_proto::ExecutionError> {
+    let valid = !service.is_empty()
+        && service.len() <= 64
+        && service != "."
+        && service != ".."
+        && service
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte));
+    if valid {
+        Ok(())
+    } else {
+        Err(failure(
+            "invalid_snapshot",
+            "snapshot service name is invalid",
+        ))
+    }
+}

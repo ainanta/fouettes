@@ -50,8 +50,8 @@
 
 - Intent 监听与 9P 监听分离，仅绑定 loopback；端口由 `FOUETTES_HUB_INTENT_PORT` 配置，默认 `5641`。Agent 通过 `FOUETTES_AGENT_HUB_ADDR` 连接，默认 `localhost:5641`，主机名同时用于 TLS 服务端身份验证。
 - Agent 必须提供 `FOUETTES_AGENT_TLS_CA_CERT`、`FOUETTES_AGENT_TLS_CERT`、`FOUETTES_AGENT_TLS_KEY`，不存在跳过证书校验的开关。续租间隔与 TTL 分别由 `FOUETTES_AGENT_LEASE_RENEW_MS`、`FOUETTES_AGENT_LEASE_TTL_MS` 配置，默认 1000/5000 毫秒且续租间隔必须小于 TTL；重连初始/最大退避由 `FOUETTES_AGENT_RECONNECT_INITIAL_MS`、`FOUETTES_AGENT_RECONNECT_MAX_MS` 配置，默认 200/5000 毫秒。
-- Agent 本地 journal 路径由 `FOUETTES_AGENT_JOURNAL_PATH` 配置，默认 `fouettes-agent.db`，必须使用独立于 Hub 数据库的 SQLite 文件；空路径拒绝启动。
-- Executor 启动清单由 `FOUETTES_AGENT_EXECUTORS` 配置，是 `[{"name":"...","program":"...","args":["..."],"verbs":["..."]}]` 形式的 JSON 数组，默认空数组；`program/args` 不经过 shell，name 必须唯一，verb 必须非空且全局唯一。握手、health、TERM/KILL 宽限、重启初始/最大退避分别由 `FOUETTES_AGENT_EXECUTOR_HANDSHAKE_TIMEOUT_MS`、`FOUETTES_AGENT_EXECUTOR_HEALTH_TIMEOUT_MS`、`FOUETTES_AGENT_EXECUTOR_TERMINATION_GRACE_MS`、`FOUETTES_AGENT_EXECUTOR_RESTART_INITIAL_MS`、`FOUETTES_AGENT_EXECUTOR_RESTART_MAX_MS` 配置，默认 2000/3000/500/100/2000 毫秒；`FOUETTES_AGENT_EXECUTOR_MAX_RESTARTS` 是每种 executor 在 agent 生命周期内的总重启预算，默认 5，允许配置为 0。
+- Agent 本地 journal 路径由 `FOUETTES_AGENT_JOURNAL_PATH` 配置，默认 `fouettes-agent.db`，必须使用独立于 Hub 数据库的 SQLite 文件；空路径拒绝启动。内置服务控制超时由 `FOUETTES_AGENT_SERVICE_TIMEOUT_MS` 配置，默认 30000 毫秒且必须为正。
+- Executor 启动清单由 `FOUETTES_AGENT_EXECUTORS` 配置，是 `[{"name":"...","program":"...","args":["..."],"verbs":["..."]}]` 形式的 JSON 数组，默认空数组；`program/args` 不经过 shell，name 必须唯一，verb 必须非空且全局唯一，内置回滚名称不得分配给 executor。握手、health、TERM/KILL 宽限、重启初始/最大退避分别由 `FOUETTES_AGENT_EXECUTOR_HANDSHAKE_TIMEOUT_MS`、`FOUETTES_AGENT_EXECUTOR_HEALTH_TIMEOUT_MS`、`FOUETTES_AGENT_EXECUTOR_TERMINATION_GRACE_MS`、`FOUETTES_AGENT_EXECUTOR_RESTART_INITIAL_MS`、`FOUETTES_AGENT_EXECUTOR_RESTART_MAX_MS` 配置，默认 2000/3000/500/100/2000 毫秒；`FOUETTES_AGENT_EXECUTOR_MAX_RESTARTS` 是每种 executor 在 agent 生命周期内的总重启预算，默认 5，允许配置为 0。
 - Executor 沙箱没有关闭开关。`FOUETTES_AGENT_SANDBOX_CPU_QUOTA_PERCENT`、`FOUETTES_AGENT_SANDBOX_MEMORY_MAX_BYTES`、`FOUETTES_AGENT_SANDBOX_PIDS_MAX` 分别配置 CPU 单核百分比、内存字节数与任务数上限，默认 100、268435456、64，必须为正。cgroup、工作区、quarantine 根目录分别由 `FOUETTES_AGENT_SANDBOX_CGROUP_ROOT`、`FOUETTES_AGENT_SANDBOX_WORK_ROOT`、`FOUETTES_AGENT_SANDBOX_QUARANTINE_ROOT` 配置；helper 与 sudo 的绝对路径由 `FOUETTES_AGENT_SANDBOX_HELPER_PATH`、`FOUETTES_AGENT_SANDBOX_SUDO_PATH` 配置。默认值见 `config/agent.env.example`。
 - 传输帧为四字节大端长度前缀加封闭确定性 CBOR envelope，body 上限 1 MiB。控制消息承载租约请求/授予及关键 executor 事件；Intent 与 ACK/result/failure/uncertain/rejected 以嵌套原始 CBOR 字节承载，字段与拒绝规则见 `proto/intent.cddl`，未知类型、错误方向、缺字段及变体外字段一律拒绝。`failure` 是带 `error { code, message }` 的确定执行失败，与成功和不确定终态严格区分；`rejected` 仅表示执行前的 fencing 或断链准入拒收，不表示执行结果不确定，也不触发 uncertain 审计与人工处理。握手拒绝与重启耗尽事件仅包含 executor 种类、封闭事件类别及非机密诊断，不携带命令参数或执行载荷，取得租约后发送，断链期间待报。
 - Hub 从已验证证书取得节点名与 node_class，以 DER 证书的小写 SHA-256 指纹核验持久身份；同名异证书或 node_class 变化拒绝续租。连接建立与周期消息均通过 P15 事务续租。断连只停止续租，不立即删除租约或提升 epoch；后台仅按 `expires_at <= now` 过期租约并单调 fencing，重连不引入其他死亡信号。
@@ -235,7 +235,11 @@ agent 持久化单行表 `fencing(epoch)`，记录最近准入的新 Intent toke
 
 能力清单只固定名称、不规定数量：此前 stop/start 按合并还是拆分统计曾产生口径歧义，因此本设计仅固定能力名称清单，清单即契约。
 
-这些能力的依赖只有 agent 二进制 + journal + quarantine；代码量控制在单次审计可逐行审查的规模。代价是它们不经过签名注册表，以“规模小 + 版本审计”作为兜底——hub 断链时仍具备回滚能力，该代价可接受。
+这些能力的依赖只有 agent 二进制 + journal + quarantine；代码量控制在单次审计可逐行审查的规模。代价是它们不经过签名注册表，以“规模小 + 版本审计”作为兜底——hub 断链时仍具备回滚能力，该代价可接受。五个名称是编译期封闭表，全部按幂等能力声明；Agent 拒绝把同名 verb 路由给 executor，Hub 拒绝同名注册，Intent 携带的幂等标志与表不一致时拒绝准入。
+
+内置参数采用封闭确定性 CBOR map：service-stop/start 的 target 是 `.service` 单元名且 args 为空 map；config-restore 的 target 是绝对配置路径，args 为 `{"source_key": text}`，来源 journal 行必须已有 before-image 且 target 相同；quarantine-restore 的 target 是绝对恢复路径，args 为 `{"service": text, "snapshot_id": text}`；snapshot-replace 在此基础上增加 `unit` 字段。快照路径固定为 `quarantine/snapshots/<svc>/<ULID>.db`，ULID 必须为规范大写形式，来源必须是普通非符号链接文件。配置与快照恢复均通过同目录临时文件、同步、rename 与父目录同步完成原子替换。
+
+服务控制采用无 shell 的 systemctl 子进程。普通 Agent 通过非交互 sudo 调用同二进制固定 `--service-control` 入口，helper 仅接受 stop/start、严格服务单元名和超时，不接收任意程序或参数；具体权限与超时边界见 `docs/adr/0003-builtin-rollback.md`。snapshot-replace 在快照预检通过后执行停止、替换、启动，替换失败后仍尝试启动，result 记录实际停机毫秒数。
 
 组件层次：Watchdog（系统服务）在 agent 崩溃时负责拉起；agent 内置回滚能力；journal/quarantine 为回滚提供数据；executor 为无状态、可替换的执行组件。
 

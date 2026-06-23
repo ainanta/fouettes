@@ -1,5 +1,5 @@
 #!/bin/sh
-# NOTE: installation creates two distinct system identities and grants only the fixed sandbox helper through sudo. 安装创建两个独立系统身份，仅通过 sudo 授权固定沙箱 helper。
+# NOTE: installation creates two distinct system identities and grants only fixed helper entry points through sudo. 安装创建两个独立系统身份，仅通过 sudo 授权固定 helper 入口。
 set -eu
 
 if test "$(id -u)" -ne 0; then

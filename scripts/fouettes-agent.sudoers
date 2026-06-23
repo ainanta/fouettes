@@ -1,3 +1,4 @@
-# NOTE: only the fixed launch/cleanup helper entry points are privileged; ordinary Agent execution always remains unprivileged. 仅固定启动/清理 helper 入口可提权；普通 Agent 始终非 root 运行。
+# NOTE: only fixed sandbox and service-control helper entry points are privileged; ordinary Agent execution always remains unprivileged. 仅固定沙箱与服务控制 helper 入口可提权；普通 Agent 始终非 root 运行。
 fouettes-agent ALL=(root:root) NOPASSWD: /usr/local/bin/fouettes-agent --sandbox-helper *
 fouettes-agent ALL=(root:root) NOPASSWD: /usr/local/bin/fouettes-agent --sandbox-cleanup *
+fouettes-agent ALL=(root:root) NOPASSWD: /usr/local/bin/fouettes-agent --service-control *

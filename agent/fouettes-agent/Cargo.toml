@@ -21,11 +21,9 @@ fouettes-proto = { path = "../../proto", default-features = false, features = ["
 libc = "0.2"
 rand = "0.9"
 rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile = "3.23"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
-
-[dev-dependencies]
-tempfile = "3.23"

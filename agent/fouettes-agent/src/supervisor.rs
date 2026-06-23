@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout, Instant};
 use tracing::{error, info, warn};
 
+use crate::builtins::is_builtin;
 use crate::sandbox::{self, CgroupObservation};
 use crate::state_machine::{Clock, IntentExecutor, SystemClock};
 
@@ -81,6 +82,13 @@ impl ExecutorSupervisor {
         clock: Arc<dyn Clock>,
         command_factory: CommandFactory,
     ) -> Result<Self, String> {
+        for launch in &config.launches {
+            for verb in &launch.verbs {
+                if is_builtin(verb) {
+                    return Err("built-in rollback verbs cannot be routed to executors".to_owned());
+                }
+            }
+        }
         let initial_ms = duration_ms(config.restart_initial)?;
         let max_ms = duration_ms(config.restart_max)?;
         let mut routes = HashMap::new();
@@ -143,6 +151,16 @@ impl Drop for ExecutorSupervisor {
     fn drop(&mut self) {
         for worker in &self.workers {
             worker.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+impl ExecutorSupervisor {
+    pub(crate) fn idle() -> Self {
+        Self {
+            routes: HashMap::new(),
+            workers: Vec::new(),
         }
     }
 }

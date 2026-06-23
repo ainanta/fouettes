@@ -6,6 +6,7 @@ use fouettes_pki::{load_client_config, ClientTlsPaths};
 use rustls::pki_types::ServerName;
 use tracing::{error, info};
 
+mod builtins;
 mod crash_injection;
 mod journal;
 mod sandbox;
@@ -22,7 +23,19 @@ async fn main() -> ExitCode {
         .try_init();
     let mut arguments = std::env::args_os();
     let _program = arguments.next();
-    let helper_result = match arguments.next().as_deref() {
+    let argument = arguments.next();
+    if let Some(value) = &argument {
+        if value == "--service-control" {
+            match builtins::run_service_helper(arguments.collect()) {
+                Ok(code) => return ExitCode::from(code),
+                Err(error) => {
+                    error!(event = "agent.service.helper_failed", error);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+    let helper_result = match argument.as_deref() {
         Some(argument) if argument == "--sandbox-helper" => {
             Some(sandbox::run_helper(arguments.collect()))
         }
@@ -58,6 +71,13 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let builtin_journal = match journal::Journal::open(&config.journal_path) {
+        Ok(journal) => journal,
+        Err(error) => {
+            error!(event = "agent.journal.open_failed", error = %error);
+            return ExitCode::FAILURE;
+        }
+    };
     let (executor_events, event_receiver) = tokio::sync::mpsc::unbounded_channel();
     let executor = match supervisor::ExecutorSupervisor::start(&config.executor, executor_events) {
         Ok(executor) => executor,
@@ -66,10 +86,18 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let dispatcher = builtins::BuiltinDispatcher::new(
+        builtin_journal,
+        executor,
+        config.executor.sandbox.quarantine_root.clone(),
+        config.executor.sandbox.sudo_path.clone(),
+        config.executor.sandbox.helper_path.clone(),
+        config.service_timeout,
+    );
     let state_machine = state_machine::StateMachine::new(
         journal,
         state_machine::EmptyMapBeforeImage,
-        executor,
+        dispatcher,
         state_machine::SystemClock,
     );
     let tls_paths = ClientTlsPaths {

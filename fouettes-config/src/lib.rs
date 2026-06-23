@@ -15,6 +15,7 @@ const DEFAULT_LEASE_RENEW_MS: u64 = 1_000;
 const DEFAULT_RECONNECT_INITIAL_MS: u64 = 200;
 const DEFAULT_RECONNECT_MAX_MS: u64 = 5_000;
 const DEFAULT_AGENT_JOURNAL_PATH: &str = "fouettes-agent.db";
+const DEFAULT_SERVICE_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_EXECUTORS_JSON: &str = "[]";
 const DEFAULT_EXECUTOR_HANDSHAKE_TIMEOUT_MS: u64 = 2_000;
 const DEFAULT_EXECUTOR_HEALTH_TIMEOUT_MS: u64 = 3_000;
@@ -142,6 +143,8 @@ pub struct AgentConfig {
     pub journal_path: PathBuf,
     /// Executor launch and supervision configuration. executor 启动与监管配置。
     pub executor: ExecutorConfig,
+    /// Maximum time for one built-in systemd transition. 单次内置 systemd 迁移的最长耗时。
+    pub service_timeout: Duration,
 }
 
 /// Summary: configuration loading failure without environment or key-material contents.
@@ -212,6 +215,11 @@ fn load_agent(read: impl Fn(&str) -> Option<String>) -> Result<AgentConfig, Conf
         DEFAULT_AGENT_JOURNAL_PATH,
     )?);
     let executor = load_executor(&read)?;
+    let service_timeout = duration(
+        &read,
+        "FOUETTES_AGENT_SERVICE_TIMEOUT_MS",
+        DEFAULT_SERVICE_TIMEOUT_MS,
+    )?;
     Ok(AgentConfig {
         hub_addr,
         ca_certificate: required(&read, "FOUETTES_AGENT_TLS_CA_CERT")?,
@@ -223,6 +231,7 @@ fn load_agent(read: impl Fn(&str) -> Option<String>) -> Result<AgentConfig, Conf
         reconnect_max,
         journal_path,
         executor,
+        service_timeout,
     })
 }
 
@@ -529,6 +538,7 @@ mod tests {
             PathBuf::from(DEFAULT_AGENT_JOURNAL_PATH)
         );
         assert!(config.executor.launches.is_empty());
+        assert_eq!(config.service_timeout, Duration::from_millis(30_000));
         assert_eq!(config.executor.max_restarts, DEFAULT_EXECUTOR_MAX_RESTARTS);
         assert!(config.executor.restart_initial <= config.executor.restart_max);
         assert_eq!(
@@ -614,6 +624,13 @@ mod tests {
             error.to_string(),
             "FOUETTES_AGENT_JOURNAL_PATH must not be empty"
         );
+    }
+
+    #[test]
+    fn agent_config_when_service_timeout_is_zero_rejects() {
+        let mut values = values();
+        values.insert("FOUETTES_AGENT_SERVICE_TIMEOUT_MS", "0");
+        assert!(load(&values).is_err());
     }
 
     #[test]

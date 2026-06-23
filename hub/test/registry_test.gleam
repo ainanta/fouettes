@@ -134,6 +134,24 @@ pub fn register_when_verb_is_valid_inserts_row_and_writes_audit_test() {
   cleanup(store, dir)
 }
 
+pub fn register_when_name_is_a_builtin_rollback_rejects_every_name_test() {
+  let #(store, dir) = migrated_store()
+  let names = [
+    "config-restore",
+    "service-stop",
+    "service-start",
+    "quarantine-restore",
+    "snapshot-replace",
+  ]
+
+  let results =
+    list.map(names, fn(name) { register_one(store, sample_verb(name, name)) })
+  assert results
+    == list.map(names, fn(name) { Error(registry.BuiltinNameReserved(name:)) })
+  assert_registration_left_no_rows(store)
+  cleanup(store, dir)
+}
+
 pub fn register_when_batch_inverses_point_to_each_other_succeeds_test() {
   let #(store, dir) = migrated_store()
 
