@@ -785,6 +785,7 @@ mod tests {
             fencing_token: 1,
             idempotency_key: format!("key-{id}"),
             idempotent: true,
+            touches_data: false,
             verb: verb.to_owned(),
             target: "/svc/web".to_owned(),
             args,

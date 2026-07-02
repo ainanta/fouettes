@@ -22,6 +22,7 @@ type RawIntent {
     fencing_token: Int,
     idempotency_key: String,
     idempotent: Bool,
+    touches_data: Bool,
     verb: String,
     target: String,
     args: String,
@@ -88,6 +89,7 @@ fn raw_intent_decoder() -> Decoder(RawIntent) {
   use fencing_token <- decode.field("fencing_token", decode.int)
   use idempotency_key <- decode.field("idempotency_key", decode.string)
   use idempotent <- decode.field("idempotent", decode.bool)
+  use touches_data <- decode.field("touches_data", decode.bool)
   use verb <- decode.field("verb", decode.string)
   use target <- decode.field("target", decode.string)
   use args_hex <- decode.field(
@@ -102,6 +104,7 @@ fn raw_intent_decoder() -> Decoder(RawIntent) {
     fencing_token:,
     idempotency_key:,
     idempotent:,
+    touches_data:,
     verb:,
     target:,
     args: args_hex,
@@ -122,6 +125,7 @@ fn intent_vector_decoder() -> Decoder(IntentVector) {
       fencing_token: raw.fencing_token,
       idempotency_key: raw.idempotency_key,
       idempotent: raw.idempotent,
+      touches_data: raw.touches_data,
       verb: raw.verb,
       target: raw.target,
       args:,
@@ -299,6 +303,7 @@ fn minimal_intent() -> intent.Intent {
     fencing_token: 1,
     idempotency_key: "key",
     idempotent: True,
+    touches_data: False,
     verb: "deploy",
     target: "/svc/web",
     args: <<>>,
@@ -328,6 +333,15 @@ pub fn intent_decode_when_legacy_idempotent_is_absent_defaults_to_false_test() {
     list.filter(entries, fn(entry) { entry.0 != cbor.Text("idempotent") })
   let assert Ok(decoded) = intent.decode(cbor.encode(cbor.Map(entries)))
   assert decoded.idempotent == False
+}
+
+pub fn intent_decode_when_legacy_touches_data_is_absent_defaults_to_false_test() {
+  let assert Ok(encoded) = intent.encode(minimal_intent())
+  let assert Ok(cbor.Map(entries)) = cbor.decode(encoded)
+  let entries =
+    list.filter(entries, fn(entry) { entry.0 != cbor.Text("touches_data") })
+  let assert Ok(decoded) = intent.decode(cbor.encode(cbor.Map(entries)))
+  assert decoded.touches_data == False
 }
 
 pub fn intent_decode_when_field_is_unknown_rejects_test() {

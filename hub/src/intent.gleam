@@ -37,6 +37,9 @@ pub type Intent {
     /// Whether replay after an executed interruption is safe; legacy absence means false.
     /// 执行中断后是否可安全重放；旧数据缺少该字段时按 false 处理。
     idempotent: Bool,
+    /// Whether execution mutates service data and requires a snapshot; legacy absence means false.
+    /// 执行是否修改服务数据并要求快照；旧数据缺少该字段时按 false 处理。
+    touches_data: Bool,
     /// Registered verb name. 已注册动词名称。
     verb: String,
     /// Canonical target text. 规范目标文本。
@@ -107,6 +110,7 @@ pub fn encode(message: Intent) -> Result(BitArray, IntentError) {
         #(cbor.Text("fencing_token"), cbor.Uint(message.fencing_token)),
         #(cbor.Text("idempotency_key"), cbor.Text(message.idempotency_key)),
         #(cbor.Text("idempotent"), cbor.Bool(message.idempotent)),
+        #(cbor.Text("touches_data"), cbor.Bool(message.touches_data)),
         #(cbor.Text("verb"), cbor.Text(message.verb)),
         #(cbor.Text("target"), cbor.Text(message.target)),
         #(cbor.Text("args"), cbor.Bytes(message.args)),
@@ -168,6 +172,7 @@ type IntentFields {
     fencing_token: Option(Int),
     idempotency_key: Option(String),
     idempotent: Option(Bool),
+    touches_data: Option(Bool),
     verb: Option(String),
     target: Option(String),
     args: Option(BitArray),
@@ -187,7 +192,19 @@ pub fn decode(bytes: BitArray) -> Result(Intent, IntentError) {
     cbor.Map(entries) -> {
       use fields <- result.try(list.try_fold(
         entries,
-        IntentFields(None, None, None, None, None, None, None, None, None, None),
+        IntentFields(
+          None,
+          None,
+          None,
+          None,
+          None,
+          None,
+          None,
+          None,
+          None,
+          None,
+          None,
+        ),
         intent_field,
       ))
       use intent_id <- result.try(required(fields.intent_id, "intent_id"))
@@ -211,6 +228,7 @@ pub fn decode(bytes: BitArray) -> Result(Intent, IntentError) {
         fencing_token:,
         idempotency_key:,
         idempotent: option.unwrap(fields.idempotent, False),
+        touches_data: option.unwrap(fields.touches_data, False),
         verb:,
         target:,
         args:,
@@ -311,6 +329,10 @@ fn intent_field(
     #(cbor.Text("idempotent"), value) -> {
       use parsed <- result.try(parse_bool(value, "idempotent"))
       Ok(IntentFields(..fields, idempotent: Some(parsed)))
+    }
+    #(cbor.Text("touches_data"), value) -> {
+      use parsed <- result.try(parse_bool(value, "touches_data"))
+      Ok(IntentFields(..fields, touches_data: Some(parsed)))
     }
     #(cbor.Text("verb"), value) -> {
       use parsed <- result.try(parse_text(value, "verb"))

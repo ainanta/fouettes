@@ -10,6 +10,8 @@ intent = {
   idempotency_key: text,
   ; NOTE: optional for legacy journals; absence is conservatively false and new hub Intents always include it. 为兼容旧 journal 而可选；缺失时保守按 false 处理，新 Hub Intent 始终携带。
   ? idempotent: bool,
+  ; NOTE: optional for legacy journals; new Hub Intents always declare whether a data snapshot is mandatory. 为兼容旧 journal 而可选；新 Hub Intent 始终声明是否必须生成数据快照。
+  ? touches_data: bool,
   ; NOTE: registered verb name; this contract does not execute it. 已注册动词名称；本契约不负责执行。
   verb: text,
   ; NOTE: canonical target text such as /svc/web. 规范目标文本，例如 /svc/web。

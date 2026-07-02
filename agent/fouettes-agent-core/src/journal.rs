@@ -64,6 +64,14 @@ impl JournalState {
         )
     }
 
+    /// Summary: reports whether before-image failure may terminate work without execution.
+    /// 判断 before-image 失败是否允许在未执行的情况下终止工作。
+    /// Invariants: this edge stores failure only and never represents a successful result.
+    /// 此边仅用于保存失败，绝不表示成功结果。
+    pub const fn can_fail_before_execution(self) -> bool {
+        matches!(self, Self::Received)
+    }
+
     /// Summary: selects recovery behavior from durable state and registered idempotency.
     /// 根据持久状态与注册幂等性选择恢复行为。
     /// Invariants: non-idempotent executed work becomes uncertain; terminal rows never resume.
@@ -122,6 +130,8 @@ mod tests {
             assert!(!JournalState::Uncertain.can_transition_to(state));
         }
         assert!(!JournalState::Received.can_transition_to(JournalState::Result));
+        assert!(JournalState::Received.can_fail_before_execution());
+        assert!(!JournalState::BeforeImage.can_fail_before_execution());
         assert!(!JournalState::BeforeImage.can_transition_to(JournalState::Uncertain));
     }
 

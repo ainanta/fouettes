@@ -251,6 +251,7 @@ fn to_intent(
     fencing_token:,
     idempotency_key: context.idempotency_key,
     idempotent: registered.idempotent == 1,
+    touches_data: registered.touches_data == 1,
     verb: registered.name,
     target:,
     args: arguments,

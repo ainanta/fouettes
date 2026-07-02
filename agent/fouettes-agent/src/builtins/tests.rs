@@ -112,6 +112,7 @@ fn intent(verb: &str, key: &str, token: u64, target: &str, arguments: Vec<u8>) -
         fencing_token: token,
         idempotency_key: key.to_owned(),
         idempotent: true,
+        touches_data: false,
         verb: verb.to_owned(),
         target: target.to_owned(),
         args: arguments,

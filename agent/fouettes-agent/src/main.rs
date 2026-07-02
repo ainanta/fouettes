@@ -10,6 +10,7 @@ mod builtins;
 mod crash_injection;
 mod journal;
 mod sandbox;
+mod snapshot;
 mod state_machine;
 mod supervisor;
 mod uplink;
@@ -96,7 +97,10 @@ async fn main() -> ExitCode {
     );
     let state_machine = state_machine::StateMachine::new(
         journal,
-        state_machine::EmptyMapBeforeImage,
+        snapshot::SqliteBeforeImage::new(
+            config.sqlite_sources.clone(),
+            config.executor.sandbox.quarantine_root.clone(),
+        ),
         dispatcher,
         state_machine::SystemClock,
     );

@@ -227,6 +227,7 @@ pub fn execute_when_all_stages_pass_persists_before_sending_test() {
     assert accepted.intent.args == <<0xA0>>
     assert accepted.intent.fencing_token == 7
     assert accepted.intent.idempotent == True
+    assert accepted.intent.touches_data == False
     assert accepted.intent.saga.compensation == ["svc.stop"]
 
     let assert [encoded] = sent_messages()
@@ -239,6 +240,19 @@ pub fn execute_when_all_stages_pass_persists_before_sending_test() {
     let assert Ok(version) =
       qid_versions.current_version(store:, path: "/svc/web/ctl/svc.stop")
     assert version == 1
+  })
+}
+
+pub fn execute_when_registered_verb_touches_data_marks_outbound_intent_test() {
+  with_store(fn(store) {
+    reset_trace()
+    register_data_verb(store, "db.write", <<0xA0>>, "true")
+    let assert Ok(accepted) =
+      execute(store, "/svc/web/ctl/db.write", <<0xA0>>, default_dependencies())
+    assert accepted.intent.touches_data == True
+    let assert [encoded] = sent_messages()
+    let assert Ok(decoded) = intent.decode(encoded)
+    assert decoded.touches_data == True
   })
 }
 
@@ -406,6 +420,25 @@ fn register_verb(
   request_schema: BitArray,
   preconditions: String,
 ) -> Nil {
+  register_verb_with_data(store, name, request_schema, preconditions, False)
+}
+
+fn register_data_verb(
+  store: connection.Store,
+  name: String,
+  request_schema: BitArray,
+  preconditions: String,
+) -> Nil {
+  register_verb_with_data(store, name, request_schema, preconditions, True)
+}
+
+fn register_verb_with_data(
+  store: connection.Store,
+  name: String,
+  request_schema: BitArray,
+  preconditions: String,
+  touches_data: Bool,
+) -> Nil {
   let verb =
     registry.Verb(
       name:,
@@ -414,8 +447,14 @@ fn register_verb(
       request_schema:,
       preconditions:,
       inverse: name,
-      touches_data: 0,
-      snapshot_hook: None,
+      touches_data: case touches_data {
+        True -> 1
+        False -> 0
+      },
+      snapshot_hook: case touches_data {
+        True -> option.Some("sqlite.snapshot")
+        False -> None
+      },
       timeout_ms: 30_000,
       policy_default: "rollback",
       idempotent: 1,

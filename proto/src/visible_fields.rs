@@ -7,12 +7,13 @@ pub const QID_VISIBLE_FIELDS: [&str; 3] = ["path", "type", "version"];
 
 /// Summary: Intent fields visible on the hub-to-agent protocol boundary.
 /// hub→agent 协议边界可见的 Intent 字段。
-pub const INTENT_VISIBLE_FIELDS: [&str; 10] = [
+pub const INTENT_VISIBLE_FIELDS: [&str; 11] = [
     "intent_id",
     "goal_id",
     "fencing_token",
     "idempotency_key",
     "idempotent",
+    "touches_data",
     "verb",
     "target",
     "args",

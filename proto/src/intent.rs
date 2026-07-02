@@ -200,6 +200,9 @@ pub struct Intent {
     /// Whether replay after an executed interruption is safe; absent legacy values decode as false.
     /// 执行中断后是否可安全重放；旧数据缺少该字段时按 false 解码。
     pub idempotent: bool,
+    /// Whether the registered verb mutates service data and requires a pre-execution snapshot.
+    /// 注册动词是否修改服务数据并要求执行前快照；旧数据缺少该字段时按 false 解码。
+    pub touches_data: bool,
     /// Registered verb name. 已注册动词名称。
     pub verb: String,
     /// Canonical target text. 规范目标文本。
@@ -229,6 +232,7 @@ impl Intent {
             text_entry("fencing_token", Value::Uint(self.fencing_token)),
             text_entry("idempotency_key", Value::Text(self.idempotency_key.clone())),
             text_entry("idempotent", Value::Bool(self.idempotent)),
+            text_entry("touches_data", Value::Bool(self.touches_data)),
             text_entry("verb", Value::Text(self.verb.clone())),
             text_entry("target", Value::Text(self.target.clone())),
             text_entry("args", Value::Bytes(self.args.clone())),
@@ -252,6 +256,7 @@ impl Intent {
         let mut fencing_token = None;
         let mut idempotency_key = None;
         let mut idempotent = None;
+        let mut touches_data = None;
         let mut verb = None;
         let mut target = None;
         let mut args = None;
@@ -267,6 +272,7 @@ impl Intent {
                 "fencing_token" => fencing_token = Some(parse_uint(value, "fencing_token")?),
                 "idempotency_key" => idempotency_key = Some(parse_text(value, "idempotency_key")?),
                 "idempotent" => idempotent = Some(parse_bool(value, "idempotent")?),
+                "touches_data" => touches_data = Some(parse_bool(value, "touches_data")?),
                 "verb" => verb = Some(parse_text(value, "verb")?),
                 "target" => target = Some(parse_text(value, "target")?),
                 "args" => args = Some(parse_bytes(value, "args")?),
@@ -281,6 +287,7 @@ impl Intent {
             fencing_token: required(fencing_token, "fencing_token")?,
             idempotency_key: required(idempotency_key, "idempotency_key")?,
             idempotent: idempotent.unwrap_or(false),
+            touches_data: touches_data.unwrap_or(false),
             verb: required(verb, "verb")?,
             target: required(target, "target")?,
             args: required(args, "args")?,

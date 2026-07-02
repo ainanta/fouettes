@@ -11,7 +11,7 @@ use fouettes_proto::{ExecutionError, Intent, IntentError};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 4;
 
 /// Summary: one decoded journal row with all original payload bytes.
 /// 一条解码后的 journal 行，保留全部原始载荷字节。
@@ -58,7 +58,7 @@ impl Journal {
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
         let version = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
-            0..=2 => migrate_to_latest(&mut connection, version)?,
+            0..=3 => migrate_to_latest(&mut connection, version)?,
             SCHEMA_VERSION => {}
             _ => return Err(JournalError::UnsupportedSchema(version)),
         }
@@ -179,6 +179,32 @@ impl Journal {
         require_transition(changed)
     }
 
+    /// Summary: atomically terminates `received` work when before-image capture fails.
+    /// before-image 捕获失败时，原子终止 `received` 工作。
+    /// Invariants: only structured failure details are stored; no image, execution or output is invented.
+    /// 仅保存结构化失败详情；不伪造镜像、执行状态或输出。
+    pub fn record_pre_execution_failure(
+        &self,
+        idempotency_key: &str,
+        error: &ExecutionError,
+        timestamp_ms: u64,
+    ) -> Result<(), JournalError> {
+        validate_execution_error(error)?;
+        let changed = self.connection.execute(
+            "UPDATE journal
+             SET state = 'result', result = NULL, execution_error_code = ?2,
+                 execution_error_message = ?3, updated_at_ms = ?4
+             WHERE idempotency_key = ?1 AND state = 'received'",
+            params![
+                idempotency_key,
+                error.code,
+                error.message,
+                timestamp(timestamp_ms)?
+            ],
+        )?;
+        require_transition(changed)
+    }
+
     /// Summary: atomically advances `executed` to terminal `result` with failure details.
     /// 携带失败详情原子地从 `executed` 推进到 `result` 终态。
     /// Invariants: success output and failure details are mutually exclusive; failure code is non-empty.
@@ -189,9 +215,7 @@ impl Journal {
         error: &ExecutionError,
         timestamp_ms: u64,
     ) -> Result<(), JournalError> {
-        if error.code.is_empty() {
-            return Err(JournalError::InvalidExecutionError);
-        }
+        validate_execution_error(error)?;
         let changed = self.connection.execute(
             "UPDATE journal
              SET state = 'result', result = NULL, execution_error_code = ?2,
@@ -284,12 +308,17 @@ fn migrate_to_latest(connection: &mut Connection, from_version: u32) -> Result<(
         } else {
             "uncertain_reason"
         };
+        let execution_error = if from_version >= 3 {
+            "execution_error_code, execution_error_message"
+        } else {
+            "NULL, NULL"
+        };
         let insert = format!(
             "INSERT INTO journal
              (idempotency_key, state, intent, before_image, result, uncertain_reason,
               execution_error_code, execution_error_message, updated_at_ms)
              SELECT idempotency_key, state, intent, before_image, result, {uncertain_reason},
-                    NULL, NULL, updated_at_ms FROM journal_legacy"
+                    {execution_error}, updated_at_ms FROM journal_legacy"
         );
         transaction.execute(&insert, [])?;
         transaction.execute("DROP TABLE journal_legacy", [])?;
@@ -324,6 +353,8 @@ fn create_schema(connection: &Connection) -> Result<(), JournalError> {
                  (state = 'received' AND before_image IS NULL AND result IS NULL AND uncertain_reason IS NULL)
                  OR (state = 'before-image' AND before_image IS NOT NULL AND result IS NULL AND uncertain_reason IS NULL)
                  OR (state = 'executed' AND before_image IS NOT NULL AND result IS NULL AND uncertain_reason IS NULL)
+                 OR (state = 'result' AND before_image IS NULL AND result IS NULL
+                     AND execution_error_code IS NOT NULL AND uncertain_reason IS NULL)
                  OR (state = 'result' AND before_image IS NOT NULL AND uncertain_reason IS NULL
                      AND (result IS NOT NULL OR execution_error_code IS NOT NULL))
                  OR (state = 'uncertain' AND before_image IS NOT NULL AND result IS NULL
@@ -333,7 +364,9 @@ fn create_schema(connection: &Connection) -> Result<(), JournalError> {
          CREATE TRIGGER IF NOT EXISTS journal_forward_only
          BEFORE UPDATE OF state ON journal
          WHEN NOT (
-             (OLD.state = 'received' AND NEW.state = 'before-image')
+             (OLD.state = 'received' AND NEW.state = 'result' AND NEW.before_image IS NULL
+                 AND NEW.result IS NULL AND NEW.execution_error_code IS NOT NULL)
+             OR (OLD.state = 'received' AND NEW.state = 'before-image')
              OR (OLD.state = 'before-image' AND NEW.state = 'executed')
              OR (OLD.state = 'executed' AND NEW.state = 'result')
              OR (OLD.state = 'executed' AND NEW.state = 'uncertain')
@@ -384,6 +417,14 @@ fn sqlite_epoch(value: u64) -> Result<i64, JournalError> {
 
 fn stored_epoch(value: i64) -> Result<u64, JournalError> {
     u64::try_from(value).map_err(|_| JournalError::InvalidStoredFencingEpoch)
+}
+
+fn validate_execution_error(error: &ExecutionError) -> Result<(), JournalError> {
+    if error.code.is_empty() {
+        Err(JournalError::InvalidExecutionError)
+    } else {
+        Ok(())
+    }
 }
 
 fn require_transition(changed: usize) -> Result<(), JournalError> {
@@ -546,6 +587,7 @@ mod tests {
             fencing_token: 1,
             idempotency_key: key.to_owned(),
             idempotent: false,
+            touches_data: false,
             verb: "svc.stop".to_owned(),
             target: "/svc/web".to_owned(),
             args: vec![0xa0],
@@ -744,6 +786,44 @@ mod tests {
     }
 
     #[test]
+    fn journal_when_pre_execution_failure_is_persisted_reopens_without_an_image() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("agent.db");
+        let error = ExecutionError {
+            code: "snapshot_failed".to_owned(),
+            message: "snapshot could not be created".to_owned(),
+        };
+        {
+            let journal = Journal::open(&path).expect("create journal");
+            journal.insert_received(&intent("key"), 10).expect("insert");
+            journal
+                .record_pre_execution_failure("key", &error, 11)
+                .expect("pre-execution failure");
+        }
+        let journal = Journal::open(&path).expect("reopen");
+        let entry = journal.load("key").expect("load").expect("entry");
+        assert_eq!(entry.state, JournalState::Result);
+        assert_eq!(entry.before_image, None);
+        assert_eq!(entry.result, None);
+        assert_eq!(entry.execution_error, Some(error));
+    }
+
+    #[test]
+    fn journal_when_received_success_skips_before_image_rejects_update() {
+        let (_directory, journal) = open_journal();
+        journal.insert_received(&intent("key"), 10).expect("insert");
+        let result = journal.connection.execute(
+            "UPDATE journal SET state = 'result', result = x'a0' WHERE idempotency_key = 'key'",
+            [],
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            journal.load("key").expect("load").expect("entry").state,
+            JournalState::Received
+        );
+    }
+
+    #[test]
     fn journal_when_uncertain_is_persisted_reopens_without_a_clear_path() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("agent.db");
@@ -883,7 +963,40 @@ mod tests {
         assert_eq!(entry.result, Some(vec![0xa1, 0x61, 0x78, 0x01]));
         assert_eq!(entry.execution_error, None);
         assert_eq!(journal.fencing_epoch().expect("epoch"), 1);
-        assert_eq!(SCHEMA_VERSION, 3);
+        assert_eq!(SCHEMA_VERSION, 4);
+    }
+
+    #[test]
+    fn journal_when_v3_is_opened_migrates_existing_failure_and_fencing() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("agent.db");
+        let error = ExecutionError {
+            code: "injected_failure".to_owned(),
+            message: "injected failure".to_owned(),
+        };
+        {
+            let journal = Journal::open(&path).expect("create journal");
+            journal.insert_received(&intent("v3"), 10).expect("insert");
+            journal
+                .record_before_image("v3", &[0xa0], 11)
+                .expect("before-image");
+            journal.record_executed("v3", 12).expect("executed");
+            journal.record_failure("v3", &error, 13).expect("failure");
+            journal
+                .connection
+                .pragma_update(None, "user_version", 3)
+                .expect("simulate v3");
+        }
+        let journal = Journal::open(&path).expect("migrate v3");
+        let entry = journal.load("v3").expect("load").expect("entry");
+        assert_eq!(entry.state, JournalState::Result);
+        assert_eq!(entry.execution_error, Some(error));
+        assert_eq!(journal.fencing_epoch().expect("migrated fencing"), 1);
+        let version: u32 = journal
+            .connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("schema version");
+        assert_eq!(version, 4);
     }
 
     #[test]

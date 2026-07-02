@@ -22,7 +22,7 @@ for account in fouettes-agent fouettes-exec; do
 done
 
 install -d -m 0755 /etc/fouettes /var/lib/fouettes /var/lib/fouettes/executor /var/lib/fouettes/quarantine
-install -d -o fouettes-agent -g fouettes-agent -m 0700 /var/lib/fouettes/agent
+install -d -o fouettes-agent -g fouettes-agent -m 0700 /var/lib/fouettes/agent /var/lib/fouettes/quarantine/snapshots
 install -o root -g root -m 0755 "$repo_root/target/release/fouettes-agent" /usr/local/bin/fouettes-agent
 if test ! -e /etc/fouettes/agent.env; then
     install -o root -g fouettes-agent -m 0640 "$repo_root/config/agent.env.example" /etc/fouettes/agent.env

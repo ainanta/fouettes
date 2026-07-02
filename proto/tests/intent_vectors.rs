@@ -63,6 +63,7 @@ fn intent_from_json(document: &Json) -> Intent {
             .expect("idempotency key")
             .to_owned(),
         idempotent: decoded["idempotent"].as_bool().unwrap_or(false),
+        touches_data: decoded["touches_data"].as_bool().unwrap_or(false),
         verb: decoded["verb"].as_str().expect("verb").to_owned(),
         target: decoded["target"].as_str().expect("target").to_owned(),
         args: bytes_from_json(&decoded["args"]),
@@ -213,6 +214,7 @@ fn minimal_intent() -> Intent {
         fencing_token: 1,
         idempotency_key: "key".to_owned(),
         idempotent: true,
+        touches_data: false,
         verb: "deploy".to_owned(),
         target: "/svc/web".to_owned(),
         args: Vec::new(),
@@ -243,6 +245,20 @@ fn intent_decode_when_legacy_idempotent_is_absent_defaults_to_false() {
         .collect();
     let decoded = Intent::decode(&encode(&Value::Map(entries))).expect("legacy Intent");
     assert!(!decoded.idempotent);
+}
+
+#[test]
+fn intent_decode_when_legacy_touches_data_is_absent_defaults_to_false() {
+    let encoded = minimal_intent().encode().expect("valid Intent");
+    let Value::Map(entries) = decode(&encoded).expect("decode valid map") else {
+        panic!("Intent must encode as a map");
+    };
+    let entries = entries
+        .into_iter()
+        .filter(|(key, _)| key != &Value::Text("touches_data".to_owned()))
+        .collect();
+    let decoded = Intent::decode(&encode(&Value::Map(entries))).expect("legacy Intent");
+    assert!(!decoded.touches_data);
 }
 
 #[test]

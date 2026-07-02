@@ -1,7 +1,7 @@
 //! Central environment loading and defaults for deployed components.
 //! 部署组件的集中环境变量加载与默认值。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fmt;
 use std::path::PathBuf;
@@ -15,6 +15,7 @@ const DEFAULT_LEASE_RENEW_MS: u64 = 1_000;
 const DEFAULT_RECONNECT_INITIAL_MS: u64 = 200;
 const DEFAULT_RECONNECT_MAX_MS: u64 = 5_000;
 const DEFAULT_AGENT_JOURNAL_PATH: &str = "fouettes-agent.db";
+const DEFAULT_SQLITE_SOURCES_JSON: &str = "{}";
 const DEFAULT_SERVICE_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_EXECUTORS_JSON: &str = "[]";
 const DEFAULT_EXECUTOR_HANDSHAKE_TIMEOUT_MS: u64 = 2_000;
@@ -141,6 +142,9 @@ pub struct AgentConfig {
     /// Agent-local SQLite journal path, independent from Hub storage.
     /// Agent 本地 SQLite journal 路径，独立于 Hub 存储。
     pub journal_path: PathBuf,
+    /// Locally controlled service-name to absolute SQLite database mapping for data snapshots.
+    /// 数据快照使用的本地受控“服务名到 SQLite 绝对路径”映射。
+    pub sqlite_sources: BTreeMap<String, PathBuf>,
     /// Executor launch and supervision configuration. executor 启动与监管配置。
     pub executor: ExecutorConfig,
     /// Maximum time for one built-in systemd transition. 单次内置 systemd 迁移的最长耗时。
@@ -214,6 +218,7 @@ fn load_agent(read: impl Fn(&str) -> Option<String>) -> Result<AgentConfig, Conf
         "FOUETTES_AGENT_JOURNAL_PATH",
         DEFAULT_AGENT_JOURNAL_PATH,
     )?);
+    let sqlite_sources = load_sqlite_sources(&read)?;
     let executor = load_executor(&read)?;
     let service_timeout = duration(
         &read,
@@ -230,9 +235,45 @@ fn load_agent(read: impl Fn(&str) -> Option<String>) -> Result<AgentConfig, Conf
         reconnect_initial,
         reconnect_max,
         journal_path,
+        sqlite_sources,
         executor,
         service_timeout,
     })
+}
+
+fn load_sqlite_sources(
+    read: &impl Fn(&str) -> Option<String>,
+) -> Result<BTreeMap<String, PathBuf>, ConfigError> {
+    let encoded = optional(
+        read,
+        "FOUETTES_AGENT_SQLITE_SOURCES",
+        DEFAULT_SQLITE_SOURCES_JSON,
+    )?;
+    let sources: BTreeMap<String, String> = serde_json::from_str(&encoded).map_err(|_| {
+        ConfigError::new("FOUETTES_AGENT_SQLITE_SOURCES must be a service-to-path JSON object")
+    })?;
+    sources
+        .into_iter()
+        .map(|(service, path)| {
+            if !is_valid_snapshot_service(&service) {
+                return Err(ConfigError::new(
+                    "FOUETTES_AGENT_SQLITE_SOURCES contains an invalid service name",
+                ));
+            }
+            let path = absolute_path(path, "FOUETTES_AGENT_SQLITE_SOURCES")?;
+            Ok((service, path))
+        })
+        .collect()
+}
+
+fn is_valid_snapshot_service(service: &str) -> bool {
+    !service.is_empty()
+        && service.len() <= 64
+        && service != "."
+        && service != ".."
+        && service
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
 }
 
 fn load_executor(read: &impl Fn(&str) -> Option<String>) -> Result<ExecutorConfig, ConfigError> {
@@ -538,6 +579,7 @@ mod tests {
             PathBuf::from(DEFAULT_AGENT_JOURNAL_PATH)
         );
         assert!(config.executor.launches.is_empty());
+        assert!(config.sqlite_sources.is_empty());
         assert_eq!(config.service_timeout, Duration::from_millis(30_000));
         assert_eq!(config.executor.max_restarts, DEFAULT_EXECUTOR_MAX_RESTARTS);
         assert!(config.executor.restart_initial <= config.executor.restart_max);
@@ -546,6 +588,34 @@ mod tests {
             SandboxConfig::default(),
             "sandbox defaults must remain mandatory and stable"
         );
+    }
+
+    #[test]
+    fn agent_config_when_sqlite_sources_are_valid_preserves_local_mapping() {
+        let mut values = values();
+        values.insert(
+            "FOUETTES_AGENT_SQLITE_SOURCES",
+            r#"{"db":"/var/lib/fouettes/data/db.db"}"#,
+        );
+        let config = load(&values).expect("valid SQLite sources");
+        assert_eq!(
+            config.sqlite_sources.get("db"),
+            Some(&PathBuf::from("/var/lib/fouettes/data/db.db"))
+        );
+    }
+
+    #[test]
+    fn agent_config_when_sqlite_sources_are_invalid_rejects_without_echoing_contents() {
+        for sources in [
+            "not-json-private-material",
+            r#"{"../db":"/var/lib/fouettes/data/db.db"}"#,
+            r#"{"db":"relative/db.db"}"#,
+        ] {
+            let mut values = values();
+            values.insert("FOUETTES_AGENT_SQLITE_SOURCES", sources);
+            let error = load(&values).expect_err("invalid SQLite sources");
+            assert!(!error.to_string().contains("private-material"));
+        }
     }
 
     #[test]

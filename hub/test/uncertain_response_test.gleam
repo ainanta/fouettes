@@ -368,6 +368,7 @@ fn append_intent(
       fencing_token: 1,
       idempotency_key: key,
       idempotent: False,
+      touches_data: False,
       verb: "svc.stop",
       target: "/svc/web",
       args: <<0xa0>>,

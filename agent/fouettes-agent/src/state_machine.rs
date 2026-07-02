@@ -9,22 +9,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use fouettes_agent_core::journal::{JournalState, RecoveryAction};
 use fouettes_agent_core::partition::LinkMode;
-use fouettes_proto::{Intent, IntentError, IntentResponse, ResultOutcome, Ulid};
+use fouettes_proto::{ExecutionError, Intent, IntentError, IntentResponse, ResultOutcome, Ulid};
 use tracing::info;
 
 use crate::builtins::BuiltinDispatcher;
 use crate::crash_injection;
 use crate::journal::{Journal, JournalEntry, JournalError};
+use crate::snapshot::SqliteBeforeImage;
 const UNCERTAIN_REASON: &str = "non-idempotent execution outcome is unknown after interruption";
 
 /// Summary: captures deterministic before-image bytes before execution.
 /// 在执行前捕获确定性的 before-image 字节。
-/// Side effects: implementations may read current state; snapshot IO is delegated to the P23 hook.
-/// 副作用：实现可读取当前状态；快照 IO 委托给 P23 钩子。
+/// Side effects: implementations may read current state and create a required data snapshot.
+/// 副作用：实现可读取当前状态，并创建必需的数据快照。
 pub trait BeforeImageCapture {
     /// Summary: captures one Intent's before-image without executing it.
     /// 捕获一个 Intent 的 before-image，但不执行该 Intent。
-    fn capture(&self, intent: &Intent) -> Result<Vec<u8>, String>;
+    fn capture(&self, intent: &Intent) -> Result<Vec<u8>, ExecutionError>;
 }
 
 /// Summary: executes an Intent only after its executed state is durable.
@@ -62,10 +63,12 @@ impl Clock for SystemClock {
 
 /// Summary: deterministic before-image stub containing an empty CBOR map.
 /// 确定性 before-image 桩，内容为空 CBOR map。
+#[cfg(test)]
 pub struct EmptyMapBeforeImage;
 
+#[cfg(test)]
 impl BeforeImageCapture for EmptyMapBeforeImage {
-    fn capture(&self, _intent: &Intent) -> Result<Vec<u8>, String> {
+    fn capture(&self, _intent: &Intent) -> Result<Vec<u8>, ExecutionError> {
         Ok(vec![0xa0])
     }
 }
@@ -117,7 +120,7 @@ pub struct StateMachine<B, E, C> {
 
 /// Summary: concrete production state machine with compiled rollback and supervised execution.
 /// 使用编译回滚能力与受监管执行的具体生产状态机。
-pub type AgentStateMachine = StateMachine<EmptyMapBeforeImage, BuiltinDispatcher, SystemClock>;
+pub type AgentStateMachine = StateMachine<SqliteBeforeImage, BuiltinDispatcher, SystemClock>;
 
 impl<B, E, C> StateMachine<B, E, C>
 where
@@ -135,6 +138,16 @@ where
             clock,
             link_mode: Cell::new(LinkMode::Draining),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn journal_for_test(&self) -> &Journal {
+        &self.journal
+    }
+
+    #[cfg(test)]
+    pub(crate) fn executor_for_test(&self) -> &E {
+        &self.executor
     }
 
     /// Summary: calibrates fencing from a lease grant before admitting new work.
@@ -320,10 +333,10 @@ where
     ) -> Result<IntentResponse, StateMachineError> {
         let intent_id = entry.intent.intent_id;
         if entry.state == JournalState::Received {
-            let before_image = self
-                .before_images
-                .capture(&entry.intent)
-                .map_err(StateMachineError::BeforeImage)?;
+            let before_image = match self.before_images.capture(&entry.intent) {
+                Ok(image) => image,
+                Err(error) => return self.fail_before_execution(&entry, error),
+            };
             self.journal.record_before_image(
                 &entry.intent.idempotency_key,
                 &before_image,
@@ -342,6 +355,27 @@ where
         )?;
         entry.state = JournalState::Executed;
         self.execute_and_record_result(entry).await
+    }
+
+    fn fail_before_execution(
+        &self,
+        entry: &JournalEntry,
+        error: ExecutionError,
+    ) -> Result<IntentResponse, StateMachineError> {
+        if !entry.state.can_fail_before_execution() {
+            return Err(StateMachineError::InvalidEntry);
+        }
+        let timestamp = self.clock.now_ms().map_err(StateMachineError::Clock)?;
+        self.journal.record_pre_execution_failure(
+            &entry.intent.idempotency_key,
+            &error,
+            timestamp,
+        )?;
+        crash_injection::after_commit(JournalState::Result, entry.intent.intent_id);
+        Ok(IntentResponse::Failure {
+            intent_id: entry.intent.intent_id,
+            error,
+        })
     }
 
     async fn execute_and_record_result(
@@ -453,8 +487,6 @@ pub enum StateMachineError {
     DuplicateKeyConflict,
     /// A row does not satisfy its state invariant. 行不满足状态不变量。
     InvalidEntry,
-    /// Before-image capture failed before execution. 执行前 before-image 捕获失败。
-    BeforeImage(String),
     /// Injected clock failed. 注入时钟失败。
     Clock(String),
 }
@@ -469,7 +501,6 @@ impl fmt::Display for StateMachineError {
                 formatter.write_str("idempotency key already belongs to a different Intent")
             }
             Self::InvalidEntry => formatter.write_str("journal entry violates its state invariant"),
-            Self::BeforeImage(error) => write!(formatter, "before-image capture failed: {error}"),
             Self::Clock(error) => write!(formatter, "journal clock failed: {error}"),
         }
     }
@@ -545,6 +576,7 @@ mod tests {
             fencing_token: 1,
             idempotency_key: "key".to_owned(),
             idempotent: false,
+            touches_data: false,
             verb: "svc.stop".to_owned(),
             target: "/svc/web".to_owned(),
             args: vec![0xa0],

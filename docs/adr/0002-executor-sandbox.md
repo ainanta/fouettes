@@ -15,7 +15,7 @@ Executor 必须以独立低权限身份运行并受资源限制，但普通 Agen
 1. 普通 Agent 以 `fouettes-agent` 系统用户运行并拒绝有效 UID 0；Executor 固定以 `fouettes-exec` 运行。安装脚本创建两个无登录 shell 的系统账号、独立目录及 root 所有的二进制。
 2. 同一 root 所有二进制暴露固定 `--sandbox-helper` 与 `--sandbox-cleanup` 入口。sudoers 只允许 `fouettes-agent` 以非交互方式执行这两个入口；启动 helper 不接受任意 UID、服务管理命令或 shell 命令，只接收规范化目录、资源值和 Executor 的 literal program/args。它清除附加组，依次 setgid/setuid，并设置 `no_new_privs` 后 exec。清理 helper 仅接受编码后的 Executor 名称与 cgroup 根，写入 `cgroup.kill` 并等待清空；失败与正常关闭均清理整个 cgroup，防止后代逃逸或阻断重启。清理失败进入 `sandbox_cleanup_failed` 与既有重启预算路径，不按正常停止处理。
 3. 每 Executor 使用由名称十六进制编码得到的独立 cgroup v2，写入 `cpu.max`、`memory.max`、`memory.oom.group=1` 和 `pids.max`。Agent 比较进程生命周期前后的 `memory.events.oom_kill` 计数，记录 `agent.executor.oom_killed` 并上报封闭事件 `oom_killed`。
-4. helper 建立私有 mount namespace，通过 `mount_setattr(AT_RECURSIVE)` 将现有视图递归设为只读，再仅将本 Executor 的工作目录和 quarantine 区域 bind 为可写。这样保留系统库与证书等只读访问，同时拒绝 `/tmp` 和其他路径写入。
+4. helper 建立私有 mount namespace，通过 `mount_setattr(AT_RECURSIVE)` 将现有视图递归设为只读，再仅将本 Executor 的工作目录和 quarantine 区域 bind 为可写。这样保留系统库与证书等只读访问，同时拒绝 `/tmp` 和其他路径写入。Executor 可写区是 `quarantine/<executor-component>`；Agent 快照树固定为独立的 `quarantine/snapshots/`，目录为 `0700`，不进入 Executor 的可写 bind。
 5. 生产 supervisor 只构造上述 helper 启动命令。测试专用直启 launcher 仅在 `cfg(test)` 中编译，用于隔离验证既有帧协议和重启逻辑，不形成部署开关。
 6. seccomp 与 Landlock 不在本决策中实现；后续扩展必须叠加在现有强制沙箱上，不能替代 UID/cgroup/挂载约束。
 
