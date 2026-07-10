@@ -9,6 +9,9 @@ use tracing::{error, info};
 mod builtins;
 mod crash_injection;
 mod journal;
+// NOTE: the approval gate consumes this interface; rollback orchestration remains outside this module. 人工闸门消费此接口；回滚编排保持在本模块之外。
+#[allow(dead_code)]
+mod reconciliation;
 mod sandbox;
 mod snapshot;
 mod state_machine;

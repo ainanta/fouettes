@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use fouettes_agent_core::journal::{JournalState, RecoveryAction};
 use fouettes_agent_core::partition::LinkMode;
+use fouettes_agent_core::reconciliation::{DataState, SnapshotBaseline};
 use fouettes_proto::{ExecutionError, Intent, IntentError, IntentResponse, ResultOutcome, Ulid};
 use tracing::info;
 
@@ -18,6 +19,28 @@ use crate::journal::{Journal, JournalEntry, JournalError};
 use crate::snapshot::SqliteBeforeImage;
 const UNCERTAIN_REASON: &str = "non-idempotent execution outcome is unknown after interruption";
 
+/// Summary: captured before-image bytes and the optional structured data snapshot baseline.
+/// 捕获的 before-image 字节及可选结构化数据快照基线。
+#[derive(Debug)]
+pub struct CapturedBeforeImage {
+    /// Exact deterministic bytes persisted in the journal. 持久化到 journal 的精确确定性字节。
+    pub bytes: Vec<u8>,
+    /// Data baseline committed with the bytes; absent only for non-data work.
+    /// 与字节共同提交的数据基线；仅非数据工作为空。
+    pub snapshot: Option<SnapshotBaseline>,
+}
+
+impl CapturedBeforeImage {
+    /// Summary: constructs the empty-map image used by non-data work.
+    /// 构造非数据工作使用的空 map 镜像。
+    pub fn non_data() -> Self {
+        Self {
+            bytes: vec![0xa0],
+            snapshot: None,
+        }
+    }
+}
+
 /// Summary: captures deterministic before-image bytes before execution.
 /// 在执行前捕获确定性的 before-image 字节。
 /// Side effects: implementations may read current state and create a required data snapshot.
@@ -25,7 +48,17 @@ const UNCERTAIN_REASON: &str = "non-idempotent execution outcome is unknown afte
 pub trait BeforeImageCapture {
     /// Summary: captures one Intent's before-image without executing it.
     /// 捕获一个 Intent 的 before-image，但不执行该 Intent。
-    fn capture(&self, intent: &Intent) -> Result<Vec<u8>, ExecutionError>;
+    fn capture(&self, intent: &Intent) -> Result<CapturedBeforeImage, ExecutionError>;
+}
+
+/// Summary: measures the post-write state required to attribute successful data work.
+/// 测量成功数据工作归因所需的写后状态。
+/// Invariants: callers invoke this only after a successful `touches_data` execution.
+/// 调用方仅在 `touches_data` 执行成功后调用。
+pub trait WriteAttributionCapture {
+    /// Summary: checkpoints and measures the current data source without recording a result.
+    /// checkpoint 并测量当前数据源，但不记录结果。
+    fn capture_after(&self, intent: &Intent) -> Result<DataState, ExecutionError>;
 }
 
 /// Summary: executes an Intent only after its executed state is durable.
@@ -68,8 +101,18 @@ pub struct EmptyMapBeforeImage;
 
 #[cfg(test)]
 impl BeforeImageCapture for EmptyMapBeforeImage {
-    fn capture(&self, _intent: &Intent) -> Result<Vec<u8>, ExecutionError> {
-        Ok(vec![0xa0])
+    fn capture(&self, _intent: &Intent) -> Result<CapturedBeforeImage, ExecutionError> {
+        Ok(CapturedBeforeImage::non_data())
+    }
+}
+
+#[cfg(test)]
+impl WriteAttributionCapture for EmptyMapBeforeImage {
+    fn capture_after(&self, _intent: &Intent) -> Result<DataState, ExecutionError> {
+        Err(ExecutionError {
+            code: "write_attribution_unavailable".to_owned(),
+            message: "empty before-image capture has no data source".to_owned(),
+        })
     }
 }
 
@@ -124,7 +167,7 @@ pub type AgentStateMachine = StateMachine<SqliteBeforeImage, BuiltinDispatcher, 
 
 impl<B, E, C> StateMachine<B, E, C>
 where
-    B: BeforeImageCapture,
+    B: BeforeImageCapture + WriteAttributionCapture,
     E: IntentExecutor,
     C: Clock,
 {
@@ -333,15 +376,38 @@ where
     ) -> Result<IntentResponse, StateMachineError> {
         let intent_id = entry.intent.intent_id;
         if entry.state == JournalState::Received {
-            let before_image = match self.before_images.capture(&entry.intent) {
-                Ok(image) => image,
+            let captured = match self.before_images.capture(&entry.intent) {
+                Ok(captured) => captured,
                 Err(error) => return self.fail_before_execution(&entry, error),
             };
-            self.journal.record_before_image(
-                &entry.intent.idempotency_key,
-                &before_image,
-                self.clock.now_ms().map_err(StateMachineError::Clock)?,
-            )?;
+            let CapturedBeforeImage {
+                bytes: before_image,
+                snapshot,
+            } = captured;
+            let recorded = match (entry.intent.touches_data, snapshot) {
+                (true, Some(baseline)) => self.journal.record_snapshot_before_image(
+                    &entry.intent.idempotency_key,
+                    &before_image,
+                    &baseline,
+                    self.clock.now_ms().map_err(StateMachineError::Clock)?,
+                ),
+                (false, None) => self.journal.record_before_image(
+                    &entry.intent.idempotency_key,
+                    &before_image,
+                    self.clock.now_ms().map_err(StateMachineError::Clock)?,
+                ),
+                _ => {
+                    return self.fail_before_execution(
+                        &entry,
+                        ExecutionError {
+                            code: "invalid_before_image".to_owned(),
+                            message: "before-image data baseline does not match the Intent"
+                                .to_owned(),
+                        },
+                    )
+                }
+            };
+            recorded?;
             entry.before_image = Some(before_image);
             entry.state = JournalState::BeforeImage;
             crash_injection::after_commit(JournalState::BeforeImage, intent_id);
@@ -395,6 +461,30 @@ where
         crash_injection::after_commit(JournalState::Executed, intent_id);
         let timestamp = self.clock.now_ms().map_err(StateMachineError::Clock)?;
         let response = match outcome {
+            ResultOutcome::Success { output } if entry.intent.touches_data => {
+                match self.before_images.capture_after(&entry.intent) {
+                    Ok(state) => {
+                        self.journal.record_attributed_result(
+                            &entry.intent.idempotency_key,
+                            &output,
+                            state,
+                            timestamp,
+                        )?;
+                        IntentResponse::Result {
+                            intent_id,
+                            result: output,
+                        }
+                    }
+                    Err(error) => {
+                        self.journal.record_failure(
+                            &entry.intent.idempotency_key,
+                            &error,
+                            timestamp,
+                        )?;
+                        IntentResponse::Failure { intent_id, error }
+                    }
+                }
+            }
             ResultOutcome::Success { output } => {
                 self.journal
                     .record_result(&entry.intent.idempotency_key, &output, timestamp)?;

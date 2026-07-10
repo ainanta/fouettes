@@ -10,10 +10,13 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use fouettes_proto::{encode, ExecutionError, Intent, Ulid, Value};
+use fouettes_agent_core::reconciliation::{encode_snapshot_baseline, DataState, SnapshotBaseline};
+use fouettes_proto::{ExecutionError, Intent, Ulid};
 use rusqlite::{params, Connection, OpenFlags};
 
-use crate::state_machine::{BeforeImageCapture, Clock, SystemClock};
+use crate::state_machine::{
+    BeforeImageCapture, CapturedBeforeImage, Clock, SystemClock, WriteAttributionCapture,
+};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
@@ -101,9 +104,9 @@ impl<D> SqliteBeforeImage<D> {
 }
 
 impl<D: DiskSpaceProbe> BeforeImageCapture for SqliteBeforeImage<D> {
-    fn capture(&self, intent: &Intent) -> Result<Vec<u8>, ExecutionError> {
+    fn capture(&self, intent: &Intent) -> Result<CapturedBeforeImage, ExecutionError> {
         if !intent.touches_data {
-            return Ok(vec![0xa0]);
+            return Ok(CapturedBeforeImage::non_data());
         }
         let service = service_name(intent)?;
         let source = self.sources.get(service).ok_or_else(|| {
@@ -126,7 +129,20 @@ impl<D: DiskSpaceProbe> BeforeImageCapture for SqliteBeforeImage<D> {
                 "snapshot identifier timestamp is out of range",
             )
         })?;
-        create_snapshot(source, &directory, snapshot_id)
+        create_snapshot(source, &directory, snapshot_id, service)
+    }
+}
+
+impl<D: DiskSpaceProbe> WriteAttributionCapture for SqliteBeforeImage<D> {
+    fn capture_after(&self, intent: &Intent) -> Result<DataState, ExecutionError> {
+        let service = service_name(intent)?;
+        let source = self.sources.get(service).ok_or_else(|| {
+            failure(
+                "write_attribution_failed",
+                "data service has no locally configured SQLite source",
+            )
+        })?;
+        measure_source(source, "write_attribution_failed")
     }
 }
 
@@ -206,50 +222,18 @@ fn create_snapshot(
     source: &Path,
     directory: &Path,
     snapshot_id: Ulid,
-) -> Result<Vec<u8>, ExecutionError> {
-    let connection = Connection::open_with_flags(
-        source,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| {
-        failure(
-            "snapshot_checkpoint_failed",
-            "SQLite source could not be opened for checkpoint",
-        )
-    })?;
-    connection.busy_timeout(BUSY_TIMEOUT).map_err(|_| {
-        failure(
-            "snapshot_checkpoint_failed",
-            "SQLite checkpoint timeout could not be configured",
-        )
-    })?;
-    let (busy, wal_frames, checkpointed): (i64, i64, i64) = connection
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .map_err(|_| {
-            failure(
-                "snapshot_checkpoint_failed",
-                "SQLite checkpoint could not be completed",
-            )
-        })?;
-    if busy != 0 || wal_frames != 0 || checkpointed != 0 {
-        return Err(failure(
-            "snapshot_checkpoint_failed",
-            "SQLite checkpoint did not fully truncate the WAL",
-        ));
-    }
-
-    let final_path = directory.join(format!("{snapshot_id}.db"));
+    service: &str,
+) -> Result<CapturedBeforeImage, ExecutionError> {
+    let (connection, wal_frames) = checkpoint_source(source, "snapshot_checkpoint_failed")?;
     let temporary_path = directory.join(format!(".{snapshot_id}.tmp"));
     let result = vacuum_and_finalize(
         &connection,
         source,
         &temporary_path,
-        &final_path,
         directory,
         snapshot_id,
         wal_frames,
+        service,
     );
     if result.is_err() {
         let _ = fs::remove_file(&temporary_path);
@@ -257,15 +241,69 @@ fn create_snapshot(
     result
 }
 
+/// Summary: checkpoints one configured source completely and measures its resulting observable state.
+/// 对一份配置源完整执行 checkpoint，并测量其产生的可观测状态。
+/// Errors: any open, checkpoint, conversion or metadata failure uses the caller's stable error code.
+/// 打开、checkpoint、转换或元数据失败均使用调用方提供的稳定错误码。
+pub(crate) fn measure_source(source: &Path, error_code: &str) -> Result<DataState, ExecutionError> {
+    let (_connection, wal_frames) = checkpoint_source(source, error_code)?;
+    let size = fs::metadata(source)
+        .map_err(|_| {
+            failure(
+                error_code,
+                "SQLite source size is unavailable after checkpoint",
+            )
+        })?
+        .len();
+    Ok(DataState { size, wal_frames })
+}
+
+fn checkpoint_source(source: &Path, error_code: &str) -> Result<(Connection, u64), ExecutionError> {
+    let connection = Connection::open_with_flags(
+        source,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| {
+        failure(
+            error_code,
+            "SQLite source could not be opened for checkpoint",
+        )
+    })?;
+    connection.busy_timeout(BUSY_TIMEOUT).map_err(|_| {
+        failure(
+            error_code,
+            "SQLite checkpoint timeout could not be configured",
+        )
+    })?;
+    let (busy, wal_frames, checkpointed): (i64, i64, i64) = connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|_| failure(error_code, "SQLite checkpoint could not be completed"))?;
+    if busy != 0 || wal_frames != 0 || checkpointed != 0 {
+        return Err(failure(
+            error_code,
+            "SQLite checkpoint did not fully truncate the WAL",
+        ));
+    }
+    let wal_frames = u64::try_from(wal_frames).map_err(|_| {
+        failure(
+            error_code,
+            "SQLite WAL frame count is outside the supported range",
+        )
+    })?;
+    Ok((connection, wal_frames))
+}
+
 fn vacuum_and_finalize(
     connection: &Connection,
     source: &Path,
     temporary_path: &Path,
-    final_path: &Path,
     directory: &Path,
     snapshot_id: Ulid,
-    wal_frames: i64,
-) -> Result<Vec<u8>, ExecutionError> {
+    wal_frames: u64,
+    service: &str,
+) -> Result<CapturedBeforeImage, ExecutionError> {
     let temporary = temporary_path.to_str().ok_or_else(|| {
         failure(
             "snapshot_create_failed",
@@ -299,7 +337,8 @@ fn vacuum_and_finalize(
                 "completed snapshot could not be synchronized",
             )
         })?;
-    fs::hard_link(temporary_path, final_path).map_err(|_| {
+    let final_path = directory.join(format!("{snapshot_id}.db"));
+    fs::hard_link(temporary_path, &final_path).map_err(|_| {
         failure(
             "snapshot_finalize_failed",
             "snapshot identifier could not be published without replacement",
@@ -327,21 +366,15 @@ fn vacuum_and_finalize(
             )
         })?
         .len();
-    let wal_frames = u64::try_from(wal_frames).map_err(|_| {
-        failure(
-            "snapshot_baseline_failed",
-            "SQLite WAL frame count is outside the supported range",
-        )
-    })?;
-    Ok(encode(&Value::Map(vec![
-        text_entry("snapshot_id", Value::Text(snapshot_id.to_string())),
-        text_entry("size", Value::Uint(size)),
-        text_entry("wal_frames", Value::Uint(wal_frames)),
-    ])))
-}
-
-fn text_entry(name: &str, value: Value) -> (Value, Value) {
-    (Value::Text(name.to_owned()), value)
+    let baseline = SnapshotBaseline {
+        snapshot_id: snapshot_id.to_string(),
+        service: service.to_owned(),
+        state: DataState { size, wal_frames },
+    };
+    Ok(CapturedBeforeImage {
+        bytes: encode_snapshot_baseline(&baseline),
+        snapshot: Some(baseline),
+    })
 }
 
 fn failure(code: &str, message: &str) -> ExecutionError {
@@ -357,7 +390,7 @@ mod tests {
 
     use async_trait::async_trait;
     use fouettes_agent_core::journal::JournalState;
-    use fouettes_proto::{decode, IntentResponse, ResultOutcome, Saga};
+    use fouettes_proto::{decode, IntentResponse, ResultOutcome, Saga, Value};
     use tempfile::TempDir;
 
     use super::*;

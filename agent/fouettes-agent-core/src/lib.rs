@@ -5,6 +5,7 @@ use std::fmt;
 
 pub mod journal;
 pub mod partition;
+pub mod reconciliation;
 pub mod sandbox;
 pub mod supervisor;
 

@@ -7,11 +7,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use fouettes_agent_core::journal::JournalState;
+use fouettes_agent_core::reconciliation::{
+    decode_snapshot_baseline, AttributedWrite, DataState, SnapshotBaseline,
+};
 use fouettes_proto::{ExecutionError, Intent, IntentError};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
-const SCHEMA_VERSION: u32 = 4;
+const SCHEMA_VERSION: u32 = 5;
 
 /// Summary: one decoded journal row with all original payload bytes.
 /// 一条解码后的 journal 行，保留全部原始载荷字节。
@@ -33,6 +36,17 @@ pub struct JournalEntry {
     pub execution_error: Option<ExecutionError>,
     /// Human-review detail once uncertainty is reached. 到达 uncertain 后的人工审查详情。
     pub uncertain_reason: Option<String>,
+}
+
+/// Summary: selected snapshot baseline and all later successful writes in durable sequence order.
+/// 指定快照基线及按持久序号排列的全部后续成功写入。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReconciliationChain {
+    /// Baseline identified by service and snapshot ID. 由服务与快照 ID 标识的基线。
+    pub baseline: SnapshotBaseline,
+    /// Successful post-write states strictly after the baseline event.
+    /// 严格位于基线事件之后的成功写后状态。
+    pub attributed_writes: Vec<AttributedWrite>,
 }
 
 /// Summary: owns the Agent-local SQLite journal, independent from Hub storage.
@@ -58,7 +72,7 @@ impl Journal {
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
         let version = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
-            0..=3 => migrate_to_latest(&mut connection, version)?,
+            0..=4 => migrate_to_latest(&mut connection, version)?,
             SCHEMA_VERSION => {}
             _ => return Err(JournalError::UnsupportedSchema(version)),
         }
@@ -144,6 +158,50 @@ impl Journal {
         require_transition(changed)
     }
 
+    /// Summary: atomically stores a data before-image and its ordered snapshot baseline event.
+    /// 原子保存数据 before-image 及其有序快照基线事件。
+    /// Errors: rejects an invalid baseline, a missing state transition, or event persistence failure.
+    /// 基线非法、状态迁移不匹配或事件持久化失败时返回错误。
+    pub fn record_snapshot_before_image(
+        &self,
+        idempotency_key: &str,
+        before_image: &[u8],
+        baseline: &SnapshotBaseline,
+        timestamp_ms: u64,
+    ) -> Result<(), JournalError> {
+        if decode_snapshot_baseline(before_image, &baseline.service)
+            .ok()
+            .flatten()
+            .as_ref()
+            != Some(baseline)
+        {
+            return Err(JournalError::InvalidSnapshotBaseline);
+        }
+        let (size, wal_frames) = stored_data_state(baseline.state)?;
+        let transaction = self.connection.unchecked_transaction()?;
+        let changed = transaction.execute(
+            "UPDATE journal
+             SET state = 'before-image', before_image = ?2, updated_at_ms = ?3
+             WHERE idempotency_key = ?1 AND state = 'received'",
+            params![idempotency_key, before_image, timestamp(timestamp_ms)?],
+        )?;
+        require_transition(changed)?;
+        transaction.execute(
+            "INSERT INTO reconciliation_events
+             (idempotency_key, service, snapshot_id, event_kind, size, wal_frames)
+             VALUES (?1, ?2, ?3, 'snapshot', ?4, ?5)",
+            params![
+                idempotency_key,
+                baseline.service,
+                baseline.snapshot_id,
+                size,
+                wal_frames
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// Summary: atomically advances `before-image` to `executed` before executor invocation.
     /// 在调用 executor 前原子地从 `before-image` 推进到 `executed`。
     /// Errors: returns `TransitionRejected` unless the row is exactly in `before-image`.
@@ -177,6 +235,40 @@ impl Journal {
             params![idempotency_key, result, timestamp(timestamp_ms)?],
         )?;
         require_transition(changed)
+    }
+
+    /// Summary: atomically stores successful result bytes and the matching post-write attribution.
+    /// 原子保存成功结果字节及对应的写后归因。
+    /// Invariants: a data result cannot commit without its earlier snapshot baseline event.
+    /// 没有更早的快照基线事件时，数据结果不得提交。
+    pub fn record_attributed_result(
+        &self,
+        idempotency_key: &str,
+        result: &[u8],
+        state: DataState,
+        timestamp_ms: u64,
+    ) -> Result<(), JournalError> {
+        let (size, wal_frames) = stored_data_state(state)?;
+        let transaction = self.connection.unchecked_transaction()?;
+        let changed = transaction.execute(
+            "UPDATE journal SET state = 'result', result = ?2, updated_at_ms = ?3
+             WHERE idempotency_key = ?1 AND state = 'executed'",
+            params![idempotency_key, result, timestamp(timestamp_ms)?],
+        )?;
+        require_transition(changed)?;
+        let attributed = transaction.execute(
+            "INSERT INTO reconciliation_events
+             (idempotency_key, service, snapshot_id, event_kind, size, wal_frames)
+             SELECT ?1, service, snapshot_id, 'write', ?2, ?3
+             FROM reconciliation_events
+             WHERE idempotency_key = ?1 AND event_kind = 'snapshot'",
+            params![idempotency_key, size, wal_frames],
+        )?;
+        if attributed != 1 {
+            return Err(JournalError::MissingSnapshotBaseline);
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Summary: atomically terminates `received` work when before-image capture fails.
@@ -288,6 +380,63 @@ impl Journal {
         }
         Ok(entries)
     }
+
+    /// Summary: loads one baseline and every later successful write for the same service.
+    /// 加载一份基线及同一服务此后的全部成功写入。
+    /// Invariants: durable event sequence, not wall-clock timestamps, defines "after".
+    /// “此后”由持久事件序号而非墙上时钟时间戳定义。
+    pub fn load_reconciliation_chain(
+        &self,
+        service: &str,
+        snapshot_id: &str,
+    ) -> Result<Option<ReconciliationChain>, JournalError> {
+        let baseline = self
+            .connection
+            .query_row(
+                "SELECT sequence, size, wal_frames FROM reconciliation_events
+                 WHERE service = ?1 AND snapshot_id = ?2 AND event_kind = 'snapshot'",
+                params![service, snapshot_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((sequence, size, wal_frames)) = baseline else {
+            return Ok(None);
+        };
+        let mut statement = self.connection.prepare(
+            "SELECT idempotency_key, size, wal_frames FROM reconciliation_events
+             WHERE service = ?1 AND sequence > ?2 AND event_kind = 'write'
+             ORDER BY sequence",
+        )?;
+        let rows = statement.query_map(params![service, sequence], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut attributed_writes = Vec::new();
+        for row in rows {
+            let (idempotency_key, size, wal_frames) = row?;
+            attributed_writes.push(AttributedWrite {
+                idempotency_key,
+                state: data_state(size, wal_frames)?,
+            });
+        }
+        Ok(Some(ReconciliationChain {
+            baseline: SnapshotBaseline {
+                snapshot_id: snapshot_id.to_owned(),
+                service: service.to_owned(),
+                state: data_state(size, wal_frames)?,
+            },
+            attributed_writes,
+        }))
+    }
 }
 
 fn migrate_to_latest(connection: &mut Connection, from_version: u32) -> Result<(), JournalError> {
@@ -326,6 +475,8 @@ fn migrate_to_latest(connection: &mut Connection, from_version: u32) -> Result<(
         create_schema(&transaction)?;
     }
     create_fencing_schema(&transaction)?;
+    create_reconciliation_schema(&transaction)?;
+    backfill_snapshot_baselines(&transaction)?;
     initialize_fencing_from_journal(&transaction)?;
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     transaction.commit()?;
@@ -378,6 +529,62 @@ fn create_schema(connection: &Connection) -> Result<(), JournalError> {
     Ok(())
 }
 
+fn create_reconciliation_schema(connection: &Connection) -> Result<(), JournalError> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS reconciliation_events (
+             sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+             idempotency_key TEXT NOT NULL,
+             service TEXT NOT NULL,
+             snapshot_id TEXT NOT NULL,
+             event_kind TEXT NOT NULL CHECK (event_kind IN ('snapshot', 'write')),
+             size INTEGER NOT NULL CHECK (size >= 0),
+             wal_frames INTEGER NOT NULL CHECK (wal_frames >= 0),
+             UNIQUE (idempotency_key, event_kind),
+             UNIQUE (snapshot_id, event_kind)
+         );
+         CREATE INDEX IF NOT EXISTS reconciliation_chain
+         ON reconciliation_events (service, sequence);",
+    )?;
+    Ok(())
+}
+
+fn backfill_snapshot_baselines(connection: &Connection) -> Result<(), JournalError> {
+    let mut statement = connection.prepare(
+        "SELECT intent, before_image FROM journal
+         WHERE before_image IS NOT NULL ORDER BY updated_at_ms, idempotency_key",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+    })?;
+    for row in rows {
+        let (intent_bytes, before_image) = row?;
+        let intent = Intent::decode(&intent_bytes)?;
+        let service = intent.target.strip_prefix("/svc/").unwrap_or("");
+        let baseline = decode_snapshot_baseline(&before_image, service)
+            .map_err(|_| JournalError::InvalidSnapshotBaseline)?;
+        match (intent.touches_data, baseline) {
+            (false, None) => {}
+            (true, Some(baseline)) => {
+                let (size, wal_frames) = stored_data_state(baseline.state)?;
+                connection.execute(
+                    "INSERT INTO reconciliation_events
+                     (idempotency_key, service, snapshot_id, event_kind, size, wal_frames)
+                     VALUES (?1, ?2, ?3, 'snapshot', ?4, ?5)",
+                    params![
+                        intent.idempotency_key,
+                        baseline.service,
+                        baseline.snapshot_id,
+                        size,
+                        wal_frames
+                    ],
+                )?;
+            }
+            _ => return Err(JournalError::InvalidSnapshotBaseline),
+        }
+    }
+    Ok(())
+}
+
 fn create_fencing_schema(connection: &Connection) -> Result<(), JournalError> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS fencing (
@@ -405,6 +612,21 @@ fn initialize_fencing_from_journal(connection: &Connection) -> Result<(), Journa
         params![sqlite_epoch(epoch)?],
     )?;
     Ok(())
+}
+
+fn stored_data_state(state: DataState) -> Result<(i64, i64), JournalError> {
+    let size =
+        i64::try_from(state.size).map_err(|_| JournalError::ReconciliationValueOutOfRange)?;
+    let wal_frames =
+        i64::try_from(state.wal_frames).map_err(|_| JournalError::ReconciliationValueOutOfRange)?;
+    Ok((size, wal_frames))
+}
+
+fn data_state(size: i64, wal_frames: i64) -> Result<DataState, JournalError> {
+    let size = u64::try_from(size).map_err(|_| JournalError::InvalidReconciliationEvent)?;
+    let wal_frames =
+        u64::try_from(wal_frames).map_err(|_| JournalError::InvalidReconciliationEvent)?;
+    Ok(DataState { size, wal_frames })
 }
 
 fn timestamp(value: u64) -> Result<i64, JournalError> {
@@ -511,6 +733,18 @@ pub enum JournalError {
     /// The singleton fencing row is missing, negative, or otherwise invalid.
     /// fencing 单行缺失、为负数或存在其他非法状态。
     InvalidStoredFencingEpoch,
+    /// Snapshot before-image bytes or their service binding are invalid.
+    /// 快照 before-image 字节或其服务绑定非法。
+    InvalidSnapshotBaseline,
+    /// Successful data work has no durable snapshot baseline to attribute against.
+    /// 成功数据工作没有可归因的持久快照基线。
+    MissingSnapshotBaseline,
+    /// A persisted reconciliation value is negative or otherwise invalid.
+    /// 持久对账数值为负或存在其他非法情况。
+    InvalidReconciliationEvent,
+    /// An observable value exceeds SQLite's signed integer range.
+    /// 可观测数值超出 SQLite 有符号整数范围。
+    ReconciliationValueOutOfRange,
 }
 
 impl fmt::Display for JournalError {
@@ -548,6 +782,18 @@ impl fmt::Display for JournalError {
             Self::InvalidStoredFencingEpoch => {
                 formatter.write_str("fencing singleton row is missing or invalid")
             }
+            Self::InvalidSnapshotBaseline => {
+                formatter.write_str("snapshot before-image baseline is invalid")
+            }
+            Self::MissingSnapshotBaseline => {
+                formatter.write_str("data result has no snapshot baseline for attribution")
+            }
+            Self::InvalidReconciliationEvent => {
+                formatter.write_str("journal contains an invalid reconciliation event")
+            }
+            Self::ReconciliationValueOutOfRange => {
+                formatter.write_str("reconciliation value exceeds SQLite's signed integer range")
+            }
         }
     }
 }
@@ -577,6 +823,7 @@ impl From<IntentError> for JournalError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fouettes_agent_core::reconciliation::encode_snapshot_baseline;
     use fouettes_proto::{decode, encode, Saga, Ulid, Value};
     use tempfile::TempDir;
 
@@ -595,6 +842,29 @@ mod tests {
             saga: Saga {
                 step: 0,
                 compensation: vec!["svc.start".to_owned()],
+            },
+        }
+    }
+
+    fn data_intent(key: &str, token: u64) -> Intent {
+        Intent {
+            idempotency_key: key.to_owned(),
+            fencing_token: token,
+            idempotent: true,
+            touches_data: true,
+            verb: "db.write".to_owned(),
+            target: "/svc/db".to_owned(),
+            ..intent(key)
+        }
+    }
+
+    fn snapshot_baseline(byte: u8) -> SnapshotBaseline {
+        SnapshotBaseline {
+            snapshot_id: Ulid::from_bytes([byte; 16]).to_string(),
+            service: "db".to_owned(),
+            state: DataState {
+                size: 4096,
+                wal_frames: 0,
             },
         }
     }
@@ -920,7 +1190,8 @@ mod tests {
                 .connection
                 .execute_batch(
                     "PRAGMA user_version = 1;
-                     DROP TABLE fencing;",
+                     DROP TABLE fencing;
+                     DROP TABLE reconciliation_events;",
                 )
                 .expect("simulate v1");
         }
@@ -955,7 +1226,10 @@ mod tests {
                 .expect("result");
             journal
                 .connection
-                .pragma_update(None, "user_version", 2)
+                .execute_batch(
+                    "PRAGMA user_version = 2;
+                     DROP TABLE reconciliation_events;",
+                )
                 .expect("simulate v2");
         }
         let journal = Journal::open(&path).expect("migrate v2");
@@ -963,7 +1237,7 @@ mod tests {
         assert_eq!(entry.result, Some(vec![0xa1, 0x61, 0x78, 0x01]));
         assert_eq!(entry.execution_error, None);
         assert_eq!(journal.fencing_epoch().expect("epoch"), 1);
-        assert_eq!(SCHEMA_VERSION, 4);
+        assert_eq!(SCHEMA_VERSION, 5);
     }
 
     #[test]
@@ -984,7 +1258,10 @@ mod tests {
             journal.record_failure("v3", &error, 13).expect("failure");
             journal
                 .connection
-                .pragma_update(None, "user_version", 3)
+                .execute_batch(
+                    "PRAGMA user_version = 3;
+                     DROP TABLE reconciliation_events;",
+                )
                 .expect("simulate v3");
         }
         let journal = Journal::open(&path).expect("migrate v3");
@@ -996,7 +1273,144 @@ mod tests {
             .connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("schema version");
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
+    }
+
+    #[test]
+    fn reconciliation_chain_when_data_results_succeed_preserves_durable_write_order() {
+        let (_directory, journal) = open_journal();
+        let first_baseline = snapshot_baseline(9);
+        let second_baseline = snapshot_baseline(10);
+        for (key, token, baseline, size) in [
+            ("first", 1, &first_baseline, 8192),
+            ("second", 2, &second_baseline, 12288),
+        ] {
+            journal
+                .insert_received(&data_intent(key, token), 10)
+                .expect("insert data work");
+            journal
+                .record_snapshot_before_image(
+                    key,
+                    &encode_snapshot_baseline(baseline),
+                    baseline,
+                    11,
+                )
+                .expect("snapshot baseline");
+            journal.record_executed(key, 12).expect("executed");
+            journal
+                .record_attributed_result(
+                    key,
+                    &[0xa0],
+                    DataState {
+                        size,
+                        wal_frames: 0,
+                    },
+                    13,
+                )
+                .expect("attributed result");
+        }
+
+        let chain = journal
+            .load_reconciliation_chain("db", &first_baseline.snapshot_id)
+            .expect("load chain")
+            .expect("first baseline");
+        assert_eq!(chain.baseline, first_baseline);
+        assert_eq!(chain.attributed_writes.len(), 2);
+        assert_eq!(chain.attributed_writes[0].idempotency_key, "first");
+        assert_eq!(chain.attributed_writes[1].idempotency_key, "second");
+        assert_eq!(chain.attributed_writes[1].state.size, 12288);
+        let later = journal
+            .load_reconciliation_chain("db", &second_baseline.snapshot_id)
+            .expect("load later chain")
+            .expect("second baseline");
+        assert_eq!(later.attributed_writes.len(), 1);
+        assert_eq!(later.attributed_writes[0].idempotency_key, "second");
+        assert!(journal
+            .load_reconciliation_chain("db", &snapshot_baseline(11).snapshot_id)
+            .expect("missing chain")
+            .is_none());
+    }
+
+    #[test]
+    fn attributed_result_when_event_insert_fails_rolls_back_result_commit() {
+        let (_directory, journal) = open_journal();
+        let baseline = snapshot_baseline(9);
+        journal
+            .insert_received(&data_intent("key", 1), 10)
+            .expect("insert");
+        journal
+            .record_snapshot_before_image(
+                "key",
+                &encode_snapshot_baseline(&baseline),
+                &baseline,
+                11,
+            )
+            .expect("baseline");
+        journal.record_executed("key", 12).expect("executed");
+        journal
+            .connection
+            .execute(
+                "CREATE TRIGGER reject_attribution BEFORE INSERT ON reconciliation_events
+                 WHEN NEW.event_kind = 'write'
+                 BEGIN SELECT RAISE(ABORT, 'injected attribution failure'); END",
+                [],
+            )
+            .expect("failure trigger");
+        assert!(journal
+            .record_attributed_result("key", &[0xa0], baseline.state, 13)
+            .is_err());
+        let entry = journal.load("key").expect("load").expect("entry");
+        assert_eq!(entry.state, JournalState::Executed);
+        assert_eq!(entry.result, None);
+        let chain = journal
+            .load_reconciliation_chain("db", &baseline.snapshot_id)
+            .expect("chain")
+            .expect("baseline");
+        assert!(chain.attributed_writes.is_empty());
+    }
+
+    #[test]
+    fn reconciliation_when_v4_is_opened_backfills_only_known_snapshot_baselines() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("agent.db");
+        let baseline = snapshot_baseline(9);
+        {
+            let journal = Journal::open(&path).expect("create journal");
+            journal
+                .insert_received(&data_intent("key", 1), 10)
+                .expect("insert");
+            journal
+                .record_snapshot_before_image(
+                    "key",
+                    &encode_snapshot_baseline(&baseline),
+                    &baseline,
+                    11,
+                )
+                .expect("baseline");
+            journal.record_executed("key", 12).expect("executed");
+            journal
+                .record_attributed_result("key", &[0xa0], baseline.state, 13)
+                .expect("result");
+            journal
+                .connection
+                .execute_batch(
+                    "PRAGMA user_version = 4;
+                     DROP TABLE reconciliation_events;",
+                )
+                .expect("simulate v4 without write attribution");
+        }
+        let journal = Journal::open(&path).expect("migrate v4");
+        let chain = journal
+            .load_reconciliation_chain("db", &baseline.snapshot_id)
+            .expect("load migrated chain")
+            .expect("backfilled baseline");
+        assert_eq!(chain.baseline, baseline);
+        assert!(chain.attributed_writes.is_empty());
+        let version: u32 = journal
+            .connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("schema version");
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     #[test]

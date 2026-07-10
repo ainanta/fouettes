@@ -285,6 +285,8 @@ snapshot_id + 对账基线写 journal before-image 行
 
 **归因规则**：数据服务的所有写必须走 adapter 动词，journal 有账；**账外任何文件变化都算人工写入**。adapter 合同硬性条款：无 verb 之外的写路径，由合同 + 评审 + probe 周期性对账巡检三重 enforcement 保证。误报方向安全——宁可错误拦截，不可错误覆盖数据。
 
+数据类 before-image 与成功写后状态都写入带单调序号的 journal 对账事件；写后状态在成功执行后重新完成 `checkpoint(TRUNCATE)` 再测量，并与原始 result 字节在同一事务中提交。对账从指定快照事件之后选取同一服务的成功写，以最后一笔写后状态为预期，没有后续写时使用快照基线；执行失败、`uncertain` 及写后测量失败均不形成成功归因。写后测量失败不得缓存成功结果，对账证据缺失或当前状态测量失败不得判为 `clean`。基础版的 size/WAL 相等不证明字节一致，等长内容变化与 SQLite 页空闲列表布局属于其检测边界。
+
 ### 6.4 闸门形态
 
 - manifest `rollback.approval` 默认 `human-if-data-written`。

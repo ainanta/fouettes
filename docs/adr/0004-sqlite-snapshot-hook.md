@@ -20,7 +20,7 @@
 
 - 正面：复用现有 bundled SQLite，无新增本地库依赖；快照内容包含 checkpoint 前 WAL 中已提交数据；正式路径只出现完整文件，同名快照不会被覆盖；源路径不跨协议边界，Executor 无快照写权限。
 - 负面：`VACUUM INTO` 需要额外磁盘空间且耗时随库增长；崩溃产生的未引用快照要等待 retention 清理。低水位阈值未落地前，空间耗尽表现为快照确定失败。
-- 运维：部署必须为每个数据服务配置本地源路径，并安装 Agent 所有的 `quarantine/snapshots/`。回滚代码前需保留 Agent journal schema v4 的备份；源码回滚不能替代已迁移数据库的数据回滚。
+- 运维：部署必须为每个数据服务配置本地源路径，并安装 Agent 所有的 `quarantine/snapshots/`。回滚代码前需保留 Agent journal schema v5 的备份；源码回滚不能替代已迁移数据库的数据回滚。
 
 ## 参考
 
