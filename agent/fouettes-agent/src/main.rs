@@ -93,6 +93,7 @@ async fn main() -> ExitCode {
     let dispatcher = builtins::BuiltinDispatcher::new(
         builtin_journal,
         executor,
+        config.sqlite_sources.clone(),
         config.executor.sandbox.quarantine_root.clone(),
         config.executor.sandbox.sudo_path.clone(),
         config.executor.sandbox.helper_path.clone(),

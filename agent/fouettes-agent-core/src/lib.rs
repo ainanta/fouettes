@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+pub mod approval;
 pub mod journal;
 pub mod partition;
 pub mod reconciliation;

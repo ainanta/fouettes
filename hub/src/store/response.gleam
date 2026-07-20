@@ -9,6 +9,7 @@ import gleam/result
 import intent
 import qid
 import sqlight.{type Connection}
+import store/approval
 import store/audit
 import store/connection.{type Store}
 
@@ -171,6 +172,7 @@ fn record_terminal(
         terminal,
         received_at,
       ))
+      use _ <- result.try(record_gate(store, response, work_order, received_at))
       case response {
         intent.ResponseUncertain(_, reason) ->
           insert_uncertain_audit(
@@ -184,6 +186,34 @@ fn record_terminal(
         _ -> Ok(Nil)
       }
     }
+  }
+}
+
+fn is_data_rollback(work_order: intent.Intent) -> Bool {
+  work_order.verb == "snapshot-replace"
+  || work_order.verb == "quarantine-restore"
+}
+
+fn record_gate(
+  store: Store,
+  response: intent.IntentResponse,
+  work_order: intent.Intent,
+  received_at: Int,
+) -> Result(Nil, ResponseError) {
+  case response {
+    intent.ResponseFailure(_, intent.ExecutionError(code:, ..))
+      if code == "human_approval_required" && work_order.goal_id != ""
+    ->
+      case is_data_rollback(work_order) {
+        True ->
+          approval.open(store, work_order, received_at)
+          |> result.map_error(SqlError)
+        False -> Ok(Nil)
+      }
+    intent.ResponseResult(_, _) ->
+      approval.complete(store, work_order.intent_id, received_at)
+      |> result.map_error(SqlError)
+    _ -> Ok(Nil)
   }
 }
 
@@ -329,14 +359,45 @@ pub fn is_automatic_compensation_allowed(
   Ok(list.is_empty(details))
 }
 
-/// Summary: encodes the minimal goal-status projection with prominent uncertainty.
-/// 编码带有醒目 uncertain 字段的最小 goal-status 投影。
-/// Invariants: detail order is preserved and result payloads are never re-encoded here.
-/// 保持详情顺序；此处绝不重新编码 result 载荷。
-pub fn encode_goal_status(details: List(UncertainDetail)) -> BitArray {
+/// Summary: encodes goal status with prominent uncertainty and approval-gate fields.
+/// 编码带有醒目 uncertain 与人工闸门字段的 goal-status。
+/// Invariants: detail order is preserved; result payloads are never re-encoded here;
+/// gate state and deadline come only from durable Hub bookkeeping.
+/// 保持详情顺序；此处绝不重新编码 result 载荷；闸门状态与 deadline 仅来自 Hub 持久台账。
+pub fn encode_goal_status(
+  details: List(UncertainDetail),
+  gate: Option(approval.Gate),
+) -> BitArray {
+  let #(state, awaiting_approval, failed_unresolved, deadline) = case gate {
+    Some(approval.Gate(status:, deadline:, ..)) ->
+      case status {
+        approval.AwaitingApproval -> #(
+          "awaiting-approval",
+          True,
+          False,
+          cbor.Uint(deadline),
+        )
+        approval.Approved -> #("approved", False, False, cbor.Uint(deadline))
+        approval.FailedUnresolved -> #(
+          "failed-unresolved",
+          False,
+          True,
+          cbor.Uint(deadline),
+        )
+        approval.Completed -> #("completed", False, False, cbor.Uint(deadline))
+      }
+    None -> {
+      let state = case list.is_empty(details) {
+        True -> "running"
+        False -> "uncertain"
+      }
+      #(state, False, False, cbor.Null)
+    }
+  }
   cbor.encode(
     cbor.Map([
-      #(cbor.Text("uncertain"), cbor.Bool(!list.is_empty(details))),
+      #(cbor.Text("approval_deadline"), deadline),
+      #(cbor.Text("awaiting_approval"), cbor.Bool(awaiting_approval)),
       #(
         cbor.Text("details"),
         cbor.Array(
@@ -348,6 +409,9 @@ pub fn encode_goal_status(details: List(UncertainDetail)) -> BitArray {
           }),
         ),
       ),
+      #(cbor.Text("failed_unresolved"), cbor.Bool(failed_unresolved)),
+      #(cbor.Text("state"), cbor.Text(state)),
+      #(cbor.Text("uncertain"), cbor.Bool(!list.is_empty(details))),
     ]),
   )
 }

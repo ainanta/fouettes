@@ -109,8 +109,11 @@ pub fn serve_connection(
   name: String,
   encoded_key_class: String,
   node_class: String,
+  fingerprint: String,
 ) -> Nil {
-  case authenticated_identity(name, encoded_key_class, node_class) {
+  case
+    authenticated_identity(name, encoded_key_class, node_class, fingerprint)
+  {
     Error(Nil) -> close_socket(socket)
     Ok(connection_identity) ->
       case store_connection.open(database_path) {
@@ -136,16 +139,19 @@ fn authenticated_identity(
   name: String,
   encoded_key_class: String,
   node_class: String,
+  fingerprint: String,
 ) -> Result(identity.Identity, Nil) {
   let key_class = case encoded_key_class {
     "operations" -> Ok(identity.Operations)
     "development" -> Ok(identity.Development)
+    "emergency" -> Ok(identity.Emergency)
     _ -> Error(Nil)
   }
   case key_class {
     Error(Nil) -> Error(Nil)
     Ok(class) ->
-      identity.assign(name, class, node_class) |> result.replace_error(Nil)
+      identity.assign(name, class, node_class, fingerprint)
+      |> result.replace_error(Nil)
   }
 }
 

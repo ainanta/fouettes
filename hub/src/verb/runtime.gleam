@@ -44,5 +44,32 @@ pub fn standalone(verb: registry.Verb, _target: String) -> IntentContext {
   )
 }
 
+/// Summary: infrastructure metadata for one authorized rollback continuation.
+/// 一个已授权回滚续作的基础设施元数据。
+pub type ApprovalMetadata {
+  ApprovalMetadata(
+    intent_id: BitArray,
+    idempotency_key: String,
+    accepted_at: Int,
+    occurred_at: String,
+  )
+}
+
+/// Summary: fresh identifier and clock source for approval continuations.
+/// 批准续作使用的新标识与时钟来源。
+pub type ApprovalSource =
+  fn() -> ApprovalMetadata
+
+/// Summary: generates fresh continuation metadata without extending the original goal deadline.
+/// 生成新的续作元数据，但不延长原 goal deadline。
+pub fn approval_metadata() -> ApprovalMetadata {
+  let #(intent_id, idempotency_key, accepted_at, occurred_at) =
+    approval_metadata_io()
+  ApprovalMetadata(intent_id:, idempotency_key:, accepted_at:, occurred_at:)
+}
+
+@external(erlang, "verb_runtime_ffi", "approval_metadata")
+fn approval_metadata_io() -> #(BitArray, String, Int, String)
+
 @external(erlang, "verb_runtime_ffi", "execution_metadata")
 fn execution_metadata(timeout_ms: Int) -> #(BitArray, String, Int, Int)

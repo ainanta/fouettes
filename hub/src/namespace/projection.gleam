@@ -8,10 +8,12 @@
 import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/list
+import gleam/option
 import gleam/result
 import gleam/string
 import qid
 import sqlight
+import store/approval
 import store/connection.{type Store}
 import store/qid_versions
 import store/response
@@ -136,9 +138,12 @@ fn resolve_service_path(
         response.uncertain_details(store:, goal_id:)
         |> result.map_error(SqlError),
       )
-      case details {
-        [] -> Error(NotFound)
-        _ -> directory(store, path)
+      use gate <- result.try(
+        approval.get(store, goal_id) |> result.map_error(SqlError),
+      )
+      case details, gate {
+        [], option.None -> Error(NotFound)
+        _, _ -> directory(store, path)
       }
     }
     ["", "goal", goal_id, "status"] -> {
@@ -146,10 +151,21 @@ fn resolve_service_path(
         response.uncertain_details(store:, goal_id:)
         |> result.map_error(SqlError),
       )
-      case details {
-        [] -> Error(NotFound)
-        _ -> file(store, path, response.encode_goal_status(details))
+      use gate <- result.try(
+        approval.get(store, goal_id) |> result.map_error(SqlError),
+      )
+      case details, gate {
+        [], option.None -> Error(NotFound)
+        _, _ -> file(store, path, response.encode_goal_status(details, gate))
       }
+    }
+    ["", "goal", goal_id, "ctl"] -> {
+      use _ <- result.try(require_gate(store, goal_id))
+      directory(store, path)
+    }
+    ["", "goal", goal_id, "ctl", "approve-rollback"] -> {
+      use _ <- result.try(require_gate(store, goal_id))
+      file(store, path, <<>>)
     }
     ["", "svc", service_name] -> {
       use _service <- result.try(find_service(store, services, service_name))
@@ -188,6 +204,20 @@ fn list_children(
     "/node" | "/svc" -> identity_children(store, path, services)
     _ ->
       case string.split(path, "/") {
+        ["", "goal", goal_id] -> {
+          use gate <- result.try(
+            approval.get(store, goal_id) |> result.map_error(SqlError),
+          )
+          let names = case gate {
+            option.Some(_) -> ["ctl", "status"]
+            option.None -> ["status"]
+          }
+          static_children(store, path, names, services)
+        }
+        ["", "goal", goal_id, "ctl"] -> {
+          use _ <- result.try(require_gate(store, goal_id))
+          static_children(store, path, ["approve-rollback"], services)
+        }
         ["", "svc", service_name] -> {
           use _service <- result.try(find_service(store, services, service_name))
           static_children(store, path, ["ctl"], services)
@@ -211,13 +241,33 @@ fn goal_children(
   store: Store,
   path: String,
 ) -> Result(List(Child), ProjectionError) {
-  use goal_ids <- result.try(
+  use uncertain_goal_ids <- result.try(
     response.list_uncertain_goal_ids(store:) |> result.map_error(SqlError),
   )
+  use approval_goal_ids <- result.try(
+    approval.list_goal_ids(store) |> result.map_error(SqlError),
+  )
+  let goal_ids =
+    list.append(uncertain_goal_ids, approval_goal_ids)
+    |> list.unique
+    |> list.sort(string.compare)
   list.try_map(goal_ids, fn(goal_id) {
     use entry <- result.try(directory(store, child_path(path, goal_id)))
     Ok(Child(name: goal_id, entry:))
   })
+}
+
+fn require_gate(
+  store: Store,
+  goal_id: String,
+) -> Result(approval.Gate, ProjectionError) {
+  use gate <- result.try(
+    approval.get(store, goal_id) |> result.map_error(SqlError),
+  )
+  case gate {
+    option.Some(gate) -> Ok(gate)
+    option.None -> Error(NotFound)
+  }
 }
 
 fn identity_children(

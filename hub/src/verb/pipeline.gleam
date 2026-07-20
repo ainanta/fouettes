@@ -9,8 +9,10 @@ import authz/view.{type View}
 import cbor
 import gleam/bit_array
 import gleam/list
+import gleam/option
 import gleam/result
 import gleam/string
+import goal/approval as goal_approval
 import intent
 import namespace/projection
 import qid
@@ -68,6 +70,7 @@ pub type Accepted {
 pub type PipelineError {
   BodyTooLarge(size: Int, limit: Int)
   AuthorizationFailed(error: view.AuthError)
+  ApprovalFailed(error: goal_approval.ApprovalError)
   InvalidTarget(path: String)
   RegistryFailed(error: registry.LookupError)
   ProjectionFailed(error: projection.ProjectionError)
@@ -132,77 +135,106 @@ pub fn execute(
         view.authorize(request.visibility, request.path, view.Write)
         |> result.map_error(AuthorizationFailed),
       )
-      use route <- result.try(parse_route(request.path))
-      use registered <- result.try(
-        registry.lookup(store:, name: route.verb)
-        |> result.map_error(RegistryFailed),
-      )
-      use current <- result.try(
-        projection.resolve_from(store:, path: request.path, services:)
-        |> result.map_error(ProjectionFailed),
-      )
-      use _ <- result.try(require_applicable(registered))
-      use arguments <- result.try(
-        cbor.decode(request.body) |> result.map_error(ArgumentsMalformed),
-      )
-      use _ <- result.try(
-        schema.validate(
-          schema_bytes: registered.request_schema,
-          argument: arguments,
-        )
-        |> result.map_error(ArgumentsRejected),
-      )
-      use conditions <- result.try(
-        dependencies.conditions(store, services)
-        |> result.map_error(ConditionsUnavailable),
-      )
-      use expression <- result.try(
-        precondition.parse(registered.preconditions)
-        |> result.map_error(PreconditionMalformed),
-      )
-      use _ <- result.try(case precondition.evaluate(expression, conditions) {
-        True -> Ok(Nil)
-        False -> Error(PreconditionFailed(expression: registered.preconditions))
-      })
-      let context = dependencies.context(registered, route.target)
-      use _ <- result.try(
-        dependencies.target_lock(route.target, context.goal_id)
-        |> result.map_error(TargetLockFailed),
-      )
-      use fencing_token <- result.try(
-        dependencies.fencing_token(store, route.node_name, context.accepted_at)
-        |> result.map_error(FencingFailed),
-      )
-      let work_order =
-        to_intent(
-          registered,
-          route.target,
-          request.body,
-          context,
-          fencing_token,
-        )
-      let before_image = encode_before_image(current, route.target)
-      let entry =
-        journal.Entry(
-          actor: identity.name(request.connection_identity),
-          path: request.path,
-          before_image:,
-          intent: work_order,
-          accepted_at: context.accepted_at,
-        )
-      use _ <- result.try(
-        dependencies.journal(store, entry) |> result.map_error(JournalFailed),
-      )
-      use encoded <- result.try(
-        intent.encode(work_order) |> result.map_error(IntentEncodingFailed),
-      )
-      use _ <- result.try(
-        dependencies.sender(route.node_name, encoded)
-        |> result.map_error(SendFailed),
-      )
-      Ok(Accepted(intent: work_order, before_image:, body_size:))
+      case goal_approval.goal_id_from_path(request.path) {
+        option.Some(goal_id) -> {
+          use accepted <- result.try(
+            goal_approval.execute(
+              store,
+              goal_id,
+              request.connection_identity,
+              request.body,
+              goal_approval.dependencies(
+                dependencies.sender,
+                node_identity.next_fencing_token,
+              ),
+            )
+            |> result.map_error(ApprovalFailed),
+          )
+          Ok(Accepted(
+            intent: accepted.intent,
+            before_image: <<0xa0>>,
+            body_size: accepted.body_size,
+          ))
+        }
+        option.None -> execute_service(store, services, request, dependencies)
+      }
     }
   }
+}
+
+fn execute_service(
+  store: Store,
+  services: projection.ServiceSource,
+  request: Request,
+  dependencies: Dependencies,
+) -> Result(Accepted, PipelineError) {
+  use route <- result.try(parse_route(request.path))
+  use registered <- result.try(
+    registry.lookup(store:, name: route.verb)
+    |> result.map_error(RegistryFailed),
+  )
+  use current <- result.try(
+    projection.resolve_from(store:, path: request.path, services:)
+    |> result.map_error(ProjectionFailed),
+  )
+  use _ <- result.try(require_applicable(registered))
+  use arguments <- result.try(
+    cbor.decode(request.body) |> result.map_error(ArgumentsMalformed),
+  )
+  use _ <- result.try(
+    schema.validate(
+      schema_bytes: registered.request_schema,
+      argument: arguments,
+    )
+    |> result.map_error(ArgumentsRejected),
+  )
+  use conditions <- result.try(
+    dependencies.conditions(store, services)
+    |> result.map_error(ConditionsUnavailable),
+  )
+  use expression <- result.try(
+    precondition.parse(registered.preconditions)
+    |> result.map_error(PreconditionMalformed),
+  )
+  use _ <- result.try(case precondition.evaluate(expression, conditions) {
+    True -> Ok(Nil)
+    False -> Error(PreconditionFailed(expression: registered.preconditions))
+  })
+  let context = dependencies.context(registered, route.target)
+  use _ <- result.try(
+    dependencies.target_lock(route.target, context.goal_id)
+    |> result.map_error(TargetLockFailed),
+  )
+  use fencing_token <- result.try(
+    dependencies.fencing_token(store, route.node_name, context.accepted_at)
+    |> result.map_error(FencingFailed),
+  )
+  let work_order =
+    to_intent(registered, route.target, request.body, context, fencing_token)
+  let before_image = encode_before_image(current, route.target)
+  let entry =
+    journal.Entry(
+      actor: identity.name(request.connection_identity),
+      path: request.path,
+      before_image:,
+      intent: work_order,
+      accepted_at: context.accepted_at,
+    )
+  use _ <- result.try(
+    dependencies.journal(store, entry) |> result.map_error(JournalFailed),
+  )
+  use encoded <- result.try(
+    intent.encode(work_order) |> result.map_error(IntentEncodingFailed),
+  )
+  use _ <- result.try(
+    dependencies.sender(route.node_name, encoded)
+    |> result.map_error(SendFailed),
+  )
+  Ok(Accepted(
+    intent: work_order,
+    before_image:,
+    body_size: bit_array.byte_size(request.body),
+  ))
 }
 
 fn live_conditions(

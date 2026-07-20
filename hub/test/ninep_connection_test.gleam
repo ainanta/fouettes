@@ -178,7 +178,12 @@ pub fn malformed_frame_when_dispatched_returns_einval_with_tag_test() {
 
 fn test_identity() -> identity.Identity {
   let assert Ok(value) =
-    identity.assign("operations-key", identity.Operations, "people")
+    identity.assign(
+      "operations-key",
+      identity.Operations,
+      "people",
+      "operations-fingerprint",
+    )
   value
 }
 

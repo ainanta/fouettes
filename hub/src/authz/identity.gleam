@@ -13,7 +13,12 @@ pub type KeyClass {
 /// Summary: authenticated connection identity without key material.
 /// 不含密钥材料的已认证连接身份。
 pub opaque type Identity {
-  Identity(name: String, key_class: KeyClass, node_class: String)
+  Identity(
+    name: String,
+    key_class: KeyClass,
+    node_class: String,
+    fingerprint: String,
+  )
 }
 
 /// Summary: identity assignment failures.
@@ -22,18 +27,21 @@ pub type AssignmentError {
   KeyClassUnavailable(key_class: KeyClass)
 }
 
-/// Summary: assigns an identity only to key classes enabled in M0.
-/// 仅为 M0 启用的密钥类别分配身份。
-/// Errors: Audit and Emergency return KeyClassUnavailable.
-/// 审计与紧急类别返回 KeyClassUnavailable。
+/// Summary: assigns an authenticated identity and its public certificate fingerprint.
+/// 分配已认证身份及其公开证书指纹。
+/// Errors: Audit returns KeyClassUnavailable; Emergency remains a reserved approval path,
+/// but normal enrollment does not issue it. Audit 返回 KeyClassUnavailable；
+/// Emergency 保留批准路径，但正常 enrollment 不签发。
 pub fn assign(
   name: String,
   key_class: KeyClass,
   node_class: String,
+  fingerprint: String,
 ) -> Result(Identity, AssignmentError) {
   case key_class {
-    Operations | Development -> Ok(Identity(name:, key_class:, node_class:))
-    Audit | Emergency -> Error(KeyClassUnavailable(key_class:))
+    Operations | Development | Emergency ->
+      Ok(Identity(name:, key_class:, node_class:, fingerprint:))
+    Audit -> Error(KeyClassUnavailable(key_class:))
   }
 }
 
@@ -52,4 +60,10 @@ pub fn name(identity: Identity) -> String {
 /// 返回已认证证书中的节点类别。
 pub fn node_class(identity: Identity) -> String {
   identity.node_class
+}
+
+/// Summary: returns the authenticated certificate's public SHA-256 fingerprint.
+/// 返回已认证证书的公开 SHA-256 指纹。
+pub fn fingerprint(identity: Identity) -> String {
+  identity.fingerprint
 }

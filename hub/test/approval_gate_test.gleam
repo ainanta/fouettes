@@ -1,0 +1,521 @@
+//// Human approval state, authorization, audit and timeout integration tests.
+//// 人工批准状态、鉴权、审计与超时集成测试。
+
+import authz/identity
+import authz/view
+import cbor
+import gleam/dynamic/decode
+import gleam/int
+import gleam/list
+import gleam/option.{None, Some}
+import gleam/string
+import goal/approval
+import intent
+import namespace/projection
+import qid
+import sqlight
+import store/approval as approval_store
+import store/connection
+import store/journal
+import store/migrate
+import store/node_identity
+import store/response
+import verb/agent_channel
+import verb/pipeline
+import verb/runtime
+
+@external(erlang, "store_ffi", "make_temp_dir")
+fn make_temp_dir(prefix: String) -> String
+
+@external(erlang, "store_ffi", "remove_recursive")
+fn remove_recursive(path: String) -> Nil
+
+@external(erlang, "store_ffi", "priv_dir")
+fn priv_dir(app: String) -> Result(String, String)
+
+@external(erlang, "qid_versions_test_ffi", "run_concurrently")
+fn run_concurrently(
+  operations: List(fn() -> Result(approval.Accepted, approval.ApprovalError)),
+) -> Result(List(Result(approval.Accepted, approval.ApprovalError)), String)
+
+pub fn approval_when_operations_key_writes_ctl_resumes_once_and_completes_test() {
+  with_store(fn(store) {
+    register_node(store)
+    append_rollback(store, "goal-ops", 7, 4_000_000_000_000)
+    require_approval(store, 7, 10)
+    let assert Ok(Some(gate)) = approval_store.get(store, "goal-ops")
+    assert gate.status == approval_store.AwaitingApproval
+    assert gate.deadline == 4_000_000_000_000
+    assert_status(store, "goal-ops", "awaiting-approval", True, False)
+
+    let development = assigned(identity.Development, "development")
+    let development_request =
+      request("goal-ops", development, cbor.encode(cbor.Map([])))
+    let assert Error(pipeline.AuthorizationFailed(view.NotVisible)) =
+      pipeline.execute(
+        store:,
+        services: projection.list_services,
+        request: development_request,
+        dependencies: pipeline.default_dependencies(),
+      )
+
+    let operations = assigned(identity.Operations, "a")
+    let assert Ok(accepted) =
+      pipeline.execute(
+        store:,
+        services: projection.list_services,
+        request: request("goal-ops", operations, cbor.encode(cbor.Map([]))),
+        dependencies: pipeline.default_dependencies(),
+      )
+    assert accepted.intent.goal_id == "goal-ops"
+    assert accepted.intent.deadline == 4_000_000_000_000
+    assert accepted.intent.fencing_token > 1
+    assert accepted.intent.intent_id != <<7, 0:120>>
+    assert accepted.intent.idempotency_key != "rollback-7"
+    assert_approval_args(accepted.intent.args, "goal-ops")
+    let assert Ok(Some(approved)) = approval_store.get(store, "goal-ops")
+    assert approved.status == approval_store.Approved
+    assert approved.continuation_intent_id == Some(accepted.intent.intent_id)
+    assert_approval_audit(store, "goal-ops", "info", string.repeat("a", 64))
+
+    let assert Ok(replayed) =
+      pipeline.execute(
+        store:,
+        services: projection.list_services,
+        request: request("goal-ops", operations, cbor.encode(cbor.Map([]))),
+        dependencies: pipeline.default_dependencies(),
+      )
+    assert replayed.intent.intent_id == accepted.intent.intent_id
+    assert count_rows(store, "audit WHERE action = 'goal.rollback_approved'")
+      == 1
+    assert count_rows(store, "twrite_journal") == 2
+
+    let assert Ok(Nil) = approval_store.expire(store, 4_000_000_000_001)
+    let assert Ok(Some(still_approved)) = approval_store.get(store, "goal-ops")
+    assert still_approved.status == approval_store.Approved
+    let assert Ok(Nil) =
+      response.record(
+        store:,
+        response: intent.ResponseResult(accepted.intent.intent_id, <<0xa0>>),
+        node_name: "web",
+        actor: "node-fingerprint",
+        received_at: 300,
+        occurred_at: "2026-11-19T00:00:00.000Z",
+      )
+    let assert Ok(Some(completed)) = approval_store.get(store, "goal-ops")
+    assert completed.status == approval_store.Completed
+    assert_status(store, "goal-ops", "completed", False, False)
+    Nil
+  })
+}
+
+pub fn approval_when_deadline_arrives_commits_unresolved_and_rejects_late_write_test() {
+  with_store(fn(store) {
+    register_node(store)
+    append_rollback(store, "goal-timeout", 8, 100)
+    require_approval(store, 8, 10)
+    let assert Ok(Nil) = approval_store.expire(store, 99)
+    let assert Ok(Some(waiting)) = approval_store.get(store, "goal-timeout")
+    assert waiting.status == approval_store.AwaitingApproval
+
+    let operations = assigned(identity.Operations, "b")
+    let result =
+      approval.execute(
+        store,
+        "goal-timeout",
+        operations,
+        cbor.encode(cbor.Map([])),
+        fixed_dependencies(9, 100),
+      )
+    assert result == Error(approval.StoreError(approval_store.DeadlineExceeded))
+    let assert Ok(Some(expired)) = approval_store.get(store, "goal-timeout")
+    assert expired.status == approval_store.FailedUnresolved
+    assert_status(store, "goal-timeout", "failed-unresolved", False, True)
+    assert count_rows(store, "twrite_journal") == 1
+    assert count_rows(store, "audit WHERE action = 'goal.rollback_approved'")
+      == 0
+
+    let assert Error(approval.StoreError(approval_store.NotAwaiting)) =
+      approval.execute(
+        store,
+        "goal-timeout",
+        operations,
+        cbor.encode(cbor.Map([])),
+        fixed_dependencies(10, 101),
+      )
+    Nil
+  })
+}
+
+pub fn approval_when_emergency_key_acts_records_highest_audit_severity_test() {
+  with_store(fn(store) {
+    register_node(store)
+    append_rollback(store, "goal-emergency", 11, 1000)
+    require_approval(store, 11, 10)
+    let emergency = assigned(identity.Emergency, "e")
+    let assert Ok(accepted) =
+      approval.execute(
+        store,
+        "goal-emergency",
+        emergency,
+        cbor.encode(cbor.Map([])),
+        fixed_dependencies(12, 200),
+      )
+    assert accepted.intent.goal_id == "goal-emergency"
+    assert_approval_audit(
+      store,
+      "goal-emergency",
+      "emergency",
+      string.repeat("e", 64),
+    )
+    Nil
+  })
+}
+
+pub fn approval_when_connections_are_concurrent_serializes_one_goal_continuation_test() {
+  with_store(fn(store) {
+    register_node(store)
+    append_rollback(store, "goal-concurrent", 14, 1000)
+    require_approval(store, 14, 10)
+    let database_path = connection.path(store)
+    let operations = assigned(identity.Operations, "d")
+    let assert Ok(results) =
+      run_concurrently(
+        list.map([15, 16], fn(identifier) {
+          fn() {
+            let assert Ok(worker) = connection.open(database_path)
+            let result =
+              approval.execute(
+                worker,
+                "goal-concurrent",
+                operations,
+                cbor.encode(cbor.Map([])),
+                fixed_dependencies(identifier, 200),
+              )
+            let assert Ok(_) = connection.close(worker)
+            result
+          }
+        }),
+      )
+    let continuation_ids =
+      list.map(results, fn(result) {
+        let assert Ok(accepted) = result
+        accepted.intent.intent_id
+      })
+    assert list.length(list.unique(continuation_ids)) == 1
+    assert count_rows(store, "twrite_journal") == 2
+    assert count_rows(store, "audit WHERE action = 'goal.rollback_approved'")
+      == 1
+    let assert Ok(Some(gate)) = approval_store.get(store, "goal-concurrent")
+    assert gate.status == approval_store.Approved
+    let assert Ok(continuation_id) = list.first(continuation_ids)
+    assert gate.continuation_intent_id == Some(continuation_id)
+    Nil
+  })
+}
+
+pub fn approval_when_quarantine_restore_requires_review_uses_same_gate_test() {
+  with_store(fn(store) {
+    register_node(store)
+    append_quarantine(store, "goal-quarantine", 17, 1000)
+    require_approval(store, 17, 10)
+    let operations = assigned(identity.Operations, "c")
+    let assert Ok(accepted) =
+      approval.execute(
+        store,
+        "goal-quarantine",
+        operations,
+        cbor.encode(cbor.Map([])),
+        fixed_dependencies(18, 200),
+      )
+    assert accepted.intent.verb == "quarantine-restore"
+    assert_approval_args(accepted.intent.args, "goal-quarantine")
+    Nil
+  })
+}
+
+pub fn approval_when_body_or_goal_is_invalid_rejects_before_mutation_test() {
+  with_store(fn(store) {
+    let operations = assigned(identity.Operations, "c")
+    let assert Error(approval.InvalidBody) =
+      approval.execute(
+        store,
+        "missing",
+        operations,
+        cbor.encode(cbor.Map([#(cbor.Text("unexpected"), cbor.Bool(True))])),
+        fixed_dependencies(13, 200),
+      )
+    let assert Error(approval.GoalNotFound) =
+      approval.execute(
+        store,
+        "missing",
+        operations,
+        cbor.encode(cbor.Map([])),
+        fixed_dependencies(13, 200),
+      )
+    assert approval.goal_id_from_path("/goal/missing/ctl/approve-rollback")
+      == Some("missing")
+    assert approval.goal_id_from_path("/goal/missing/ctl/other") == None
+    Nil
+  })
+}
+
+fn require_approval(
+  store: connection.Store,
+  identifier: Int,
+  received_at: Int,
+) -> Nil {
+  let intent_id = <<identifier, 0:120>>
+  let assert Ok(Nil) =
+    response.record(
+      store:,
+      response: intent.ResponseFailure(
+        intent_id,
+        intent.ExecutionError(
+          code: "human_approval_required",
+          message: "snapshot rollback requires human approval",
+        ),
+      ),
+      node_name: "web",
+      actor: "node-fingerprint",
+      received_at:,
+      occurred_at: "2026-11-19T00:00:00.000Z",
+    )
+  Nil
+}
+
+fn append_rollback(
+  store: connection.Store,
+  goal_id: String,
+  identifier: Int,
+  deadline: Int,
+) -> Nil {
+  append_rollback_verb(store, goal_id, identifier, deadline, "snapshot-replace")
+}
+
+fn append_quarantine(
+  store: connection.Store,
+  goal_id: String,
+  identifier: Int,
+  deadline: Int,
+) -> Nil {
+  append_rollback_verb(
+    store,
+    goal_id,
+    identifier,
+    deadline,
+    "quarantine-restore",
+  )
+}
+
+fn append_rollback_verb(
+  store: connection.Store,
+  goal_id: String,
+  identifier: Int,
+  deadline: Int,
+  verb: String,
+) -> Nil {
+  let fields = case verb {
+    "quarantine-restore" -> [
+      #(cbor.Text("service"), cbor.Text("web")),
+      #(cbor.Text("snapshot_id"), cbor.Text("01ARZ3NDEKTSV4RRFFQ69G5FAV")),
+    ]
+    _ -> [
+      #(cbor.Text("service"), cbor.Text("web")),
+      #(cbor.Text("snapshot_id"), cbor.Text("01ARZ3NDEKTSV4RRFFQ69G5FAV")),
+      #(cbor.Text("unit"), cbor.Text("web.service")),
+    ]
+  }
+  let args = cbor.encode(cbor.Map(fields))
+  let work_order =
+    intent.Intent(
+      intent_id: <<identifier, 0:120>>,
+      goal_id:,
+      fencing_token: 1,
+      idempotency_key: "rollback-" <> int.to_string(identifier),
+      idempotent: True,
+      touches_data: False,
+      verb:,
+      target: "/svc/web",
+      args:,
+      deadline:,
+      saga: intent.Saga(step: 0, compensation: ["service-start"]),
+    )
+  let assert Ok(Nil) =
+    journal.append(
+      store:,
+      entry: journal.Entry(
+        actor: "operations-key",
+        path: "/svc/web/ctl/" <> verb,
+        before_image: <<0xa0>>,
+        intent: work_order,
+        accepted_at: 10,
+      ),
+    )
+  Nil
+}
+
+fn register_node(store: connection.Store) -> Nil {
+  let assert Ok(_) =
+    node_identity.register(
+      store:,
+      name: "web",
+      certificate_fingerprint: string.repeat("f", 64),
+      node_class: "prod",
+      now: 0,
+      ttl_ms: 10_000_000_000_000,
+    )
+  Nil
+}
+
+fn assigned(
+  class: identity.KeyClass,
+  fingerprint_character: String,
+) -> identity.Identity {
+  let assert Ok(identity) =
+    identity.assign(
+      "test-key",
+      class,
+      "people",
+      string.repeat(fingerprint_character, 64),
+    )
+  identity
+}
+
+fn request(
+  goal_id: String,
+  actor: identity.Identity,
+  body: BitArray,
+) -> pipeline.Request {
+  pipeline.Request(
+    path: approval_store.control_path(goal_id),
+    visibility: view.for_identity(actor),
+    connection_identity: actor,
+    body:,
+  )
+}
+
+fn fixed_dependencies(
+  identifier: Int,
+  accepted_at: Int,
+) -> approval.Dependencies {
+  approval.Dependencies(
+    metadata: fn() {
+      runtime.ApprovalMetadata(
+        intent_id: <<identifier, 0:120>>,
+        idempotency_key: "continuation-" <> int.to_string(identifier),
+        accepted_at:,
+        occurred_at: "2026-11-19T00:00:00.000Z",
+      )
+    },
+    fencing_token: node_identity.next_fencing_token,
+    sender: agent_channel.in_process_stub,
+  )
+}
+
+fn assert_approval_args(args: BitArray, goal_id: String) -> Nil {
+  let assert Ok(cbor.Map(entries)) = cbor.decode(args)
+  let assert Ok(cbor.Map(approval_fields)) =
+    list.key_find(entries, cbor.Text("approval"))
+  assert list.key_find(approval_fields, cbor.Text("goal_id"))
+    == Ok(cbor.Text(goal_id))
+  let assert Ok(cbor.Uint(qid_path)) =
+    list.key_find(approval_fields, cbor.Text("qid_path"))
+  let assert Ok(expected) = qid.hash_path(approval_store.control_path(goal_id))
+  assert qid_path == expected
+  Nil
+}
+
+fn assert_status(
+  store: connection.Store,
+  goal_id: String,
+  state: String,
+  awaiting: Bool,
+  unresolved: Bool,
+) -> Nil {
+  let assert Ok(entry) =
+    projection.resolve(store:, path: "/goal/" <> goal_id <> "/status")
+  let assert Ok(cbor.Map(fields)) = cbor.decode(entry.content)
+  assert list.key_find(fields, cbor.Text("state")) == Ok(cbor.Text(state))
+  assert list.key_find(fields, cbor.Text("awaiting_approval"))
+    == Ok(cbor.Bool(awaiting))
+  assert list.key_find(fields, cbor.Text("failed_unresolved"))
+    == Ok(cbor.Bool(unresolved))
+  let assert Ok(_) =
+    projection.resolve(
+      store:,
+      path: "/goal/" <> goal_id <> "/ctl/approve-rollback",
+    )
+  Nil
+}
+
+fn assert_approval_audit(
+  store: connection.Store,
+  goal_id: String,
+  severity: String,
+  fingerprint: String,
+) -> Nil {
+  let assert Ok([row]) =
+    sqlight.query(
+      "SELECT actor, severity, path, qid_path, detail FROM audit
+       WHERE action = 'goal.rollback_approved'",
+      on: connection.connection(store),
+      with: [],
+      expecting: audit_decoder(),
+    )
+  assert row.actor == fingerprint
+  assert row.severity == severity
+  assert row.path == approval_store.control_path(goal_id)
+  let assert Ok(cbor.Map(fields)) = cbor.decode(row.detail)
+  assert list.key_find(fields, cbor.Text("key_fingerprint"))
+    == Ok(cbor.Text(fingerprint))
+  let assert Ok(cbor.Map(qid_fields)) = list.key_find(fields, cbor.Text("qid"))
+  assert list.key_find(qid_fields, cbor.Text("type")) == Ok(cbor.Uint(0))
+  assert list.key_find(qid_fields, cbor.Text("version")) == Ok(cbor.Uint(1))
+  let assert Ok(cbor.Uint(path)) = list.key_find(qid_fields, cbor.Text("path"))
+  let assert Ok(expected) = qid.hash_path(row.path)
+  assert path == expected
+  assert row.qid_path == qid.path_hash_to_signed(expected)
+  Nil
+}
+
+type AuditRow {
+  AuditRow(
+    actor: String,
+    severity: String,
+    path: String,
+    qid_path: Int,
+    detail: BitArray,
+  )
+}
+
+fn audit_decoder() -> decode.Decoder(AuditRow) {
+  use actor <- decode.subfield([0], decode.string)
+  use severity <- decode.subfield([1], decode.string)
+  use path <- decode.subfield([2], decode.string)
+  use qid_path <- decode.subfield([3], decode.int)
+  use detail <- decode.subfield([4], decode.bit_array)
+  decode.success(AuditRow(actor:, severity:, path:, qid_path:, detail:))
+}
+
+fn count_rows(store: connection.Store, table_and_filter: String) -> Int {
+  let assert Ok([count]) =
+    sqlight.query(
+      "SELECT count(*) FROM " <> table_and_filter,
+      on: connection.connection(store),
+      with: [],
+      expecting: decode.at([0], decode.int),
+    )
+  count
+}
+
+fn with_store(run: fn(connection.Store) -> Nil) -> Nil {
+  let dir = make_temp_dir("hub-approval-gate-test")
+  let assert Ok(store) = connection.open(dir <> "/hub.db")
+  let assert Ok(priv) = priv_dir("hub")
+  let assert Ok(_) =
+    migrate.migrate(store:, migrations_dir: priv <> "/migrations")
+  run(store)
+  let assert Ok(_) = connection.close(store)
+  remove_recursive(dir)
+}

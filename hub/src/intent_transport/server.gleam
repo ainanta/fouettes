@@ -1,9 +1,12 @@
 //// TLS transport, lease lifecycle and delivery wiring for Agent connections.
 //// Agent 连接的 TLS 传输、租约生命周期与投递接线。
 
+import gleam/option.{Some}
 import gleam/result
+import goal/approval_notifier
 import intent
 import security/tls
+import store/approval as approval_store
 import store/connection as store_connection
 import store/node_identity
 import store/response as response_store
@@ -236,11 +239,37 @@ fn handle_response(
         Error(_) ->
           close_with_transport(state, "Agent response persistence was rejected")
         Ok(Nil) -> {
+          notify_approval(state.store, response)
           log_response(status)
           connection_loop(state)
         }
       }
     }
+  }
+}
+
+fn notify_approval(
+  store: store_connection.Store,
+  response: intent.IntentResponse,
+) -> Nil {
+  case response {
+    intent.ResponseFailure(intent_id, intent.ExecutionError(code:, ..))
+      if code == "human_approval_required"
+    ->
+      case approval_store.get_by_original(store, intent_id) {
+        Ok(Some(gate)) ->
+          case gate.status {
+            approval_store.AwaitingApproval ->
+              approval_notifier.default(approval_notifier.ApprovalNotice(
+                goal_id: gate.goal_id,
+                intent_id:,
+                deadline: gate.deadline,
+              ))
+            _ -> Nil
+          }
+        _ -> Nil
+      }
+    _ -> Nil
   }
 }
 
@@ -279,10 +308,10 @@ fn close_connection(state: ConnectionState) -> Nil {
   Nil
 }
 
-/// Summary: expires durable leases using only the injected system clock at this IO boundary.
-/// 在此 IO 边界使用注入系统时钟过期持久租约。
-/// Invariants: disconnect is not an input; expiry depends only on expires_at <= now.
-/// 不变量：断连不是输入；过期仅取决于 expires_at <= now。
+/// Summary: expires durable leases and unapproved rollback gates using one IO-boundary clock reading.
+/// 使用 IO 边界的一次时钟读取过期持久租约与未批准回滚闸门。
+/// Invariants: disconnect is not an input; lease and approval expiry depend only on deadline <= now.
+/// 不变量：断连不是输入；租约与批准过期仅取决于 deadline <= now。
 pub fn run_reaper(database_path: String) -> Nil {
   case store_connection.open(database_path) {
     Error(_) -> log_transport("could not open lease reaper store")
@@ -292,9 +321,14 @@ pub fn run_reaper(database_path: String) -> Nil {
 
 fn reaper_loop(store: store_connection.Store) -> Nil {
   sleep(lease_reaper_interval_ms)
-  case node_identity.expire_leases(store:, now: unix_time_ms()) {
+  let now = unix_time_ms()
+  case node_identity.expire_leases(store:, now:) {
     Ok(_) -> Nil
     Error(_) -> log_transport("lease expiry pass failed")
+  }
+  case approval_store.expire(store, now) {
+    Ok(Nil) -> Nil
+    Error(_) -> log_transport("approval expiry pass failed")
   }
   reaper_loop(store)
 }

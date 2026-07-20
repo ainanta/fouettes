@@ -97,10 +97,11 @@ handshake(Socket, DatabasePath, Sender) ->
         {ok, TlsSocket} ->
             case ssl:peercert(TlsSocket) of
                 {ok, Der} ->
-                    case certificate_ffi:identity_from_der(Der) of
+                    case certificate_ffi:approval_identity_from_der(Der) of
                         {ok, {Name, KeyClass, NodeClass}} ->
+                            Fingerprint = certificate_ffi:fingerprint_from_der(Der),
                             'ninep@server':serve_connection(
-                                TlsSocket, DatabasePath, Sender, Name, KeyClass, NodeClass
+                                TlsSocket, DatabasePath, Sender, Name, KeyClass, NodeClass, Fingerprint
                             );
                         {error, Message} ->
                             log_transport(Message),
@@ -121,7 +122,7 @@ verify_peer_certificate(Certificate, valid_peer, Revoked) ->
     case certificate_ffi:is_revoked(Certificate, Revoked) of
         true -> {fail, <<"certificate revoked">>};
         false ->
-            case certificate_ffi:identity_from_der(Certificate) of
+            case certificate_ffi:approval_identity_from_der(Certificate) of
                 {ok, _} -> {valid, Revoked};
                 {error, Reason} -> {fail, Reason}
             end

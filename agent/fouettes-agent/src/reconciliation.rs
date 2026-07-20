@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use fouettes_agent_core::reconciliation::{Reconciler, Reconciliation, SizeWalReconciler};
 use fouettes_proto::ExecutionError;
@@ -30,12 +30,15 @@ impl<'a> SqliteReconciler<'a> {
 
     /// Summary: returns only clean or suspected-human-write; missing evidence and measurement failures are errors.
     /// 只返回 clean 或 suspected-human-write；证据缺失与测量失败均返回错误。
-    /// Errors: unknown baselines or services and SQLite/journal failures never degrade to clean.
-    /// 未知基线或服务以及 SQLite/journal 故障绝不降级为 clean。
+    /// Params: target must be the same absolute path as the configured service source.
+    /// 参数 target 必须与配置的服务源绝对路径一致。
+    /// Errors: unknown baselines or services, target mismatches and SQLite/journal failures never degrade to clean.
+    /// 未知基线或服务、目标不匹配以及 SQLite/journal 故障绝不降级为 clean。
     pub(crate) fn reconcile(
         &self,
         service: &str,
         snapshot_id: &str,
+        target: &Path,
     ) -> Result<Reconciliation, ReconciliationError> {
         let chain = self
             .journal
@@ -45,6 +48,9 @@ impl<'a> SqliteReconciler<'a> {
             .sources
             .get(service)
             .ok_or(ReconciliationError::MissingSource)?;
+        if source != target {
+            return Err(ReconciliationError::TargetMismatch);
+        }
         let actual = measure_source(source, "reconciliation_measurement_failed")
             .map_err(ReconciliationError::Measurement)?;
         Ok(SizeWalReconciler.reconcile(&chain.baseline, &chain.attributed_writes, actual))
@@ -61,6 +67,8 @@ pub(crate) enum ReconciliationError {
     MissingBaseline,
     /// Service has no locally configured SQLite source. 服务没有本地配置的 SQLite 源。
     MissingSource,
+    /// Rollback target differs from the reconciled source. 回滚目标与被对账的数据源不一致。
+    TargetMismatch,
     /// Current SQLite state could not be measured completely. 当前 SQLite 状态无法完整测量。
     Measurement(ExecutionError),
 }
@@ -76,6 +84,9 @@ impl fmt::Display for ReconciliationError {
             }
             Self::MissingSource => {
                 formatter.write_str("reconciliation SQLite source is not configured")
+            }
+            Self::TargetMismatch => {
+                formatter.write_str("rollback target differs from the configured SQLite source")
             }
             Self::Measurement(error) => {
                 write!(
@@ -240,7 +251,7 @@ mod tests {
         assert!(matches!(response, IntentResponse::Result { .. }));
         let snapshot_id = persisted_snapshot_id(&machine);
         let result = SqliteReconciler::new(machine.journal_for_test(), &sources)
-            .reconcile("db", &snapshot_id)
+            .reconcile("db", &snapshot_id, &source)
             .expect("reconciliation");
         assert_eq!(result.status, ReconciliationStatus::Clean);
         assert_eq!(result.evidence.attributed_writes, 1);
@@ -268,7 +279,7 @@ mod tests {
             )
             .expect("manual write");
         let result = SqliteReconciler::new(machine.journal_for_test(), &sources)
-            .reconcile("db", &snapshot_id)
+            .reconcile("db", &snapshot_id, &source)
             .expect("reconciliation");
         assert_eq!(result.status, ReconciliationStatus::SuspectedHumanWrite);
         assert_ne!(result.evidence.expected, result.evidence.actual);
@@ -284,7 +295,7 @@ mod tests {
         machine.advance("key").await.expect("execution");
         let snapshot_id = persisted_snapshot_id(&machine);
         let result = SqliteReconciler::new(machine.journal_for_test(), &sources)
-            .reconcile("db", &snapshot_id)
+            .reconcile("db", &snapshot_id, &source)
             .expect("reconciliation");
         assert_eq!(result.status, ReconciliationStatus::Clean);
         assert_eq!(result.evidence.attributed_writes, 1);
@@ -347,7 +358,7 @@ mod tests {
             .expect("baseline");
         assert!(chain.attributed_writes.is_empty());
         assert!(SqliteReconciler::new(machine.journal_for_test(), &sources)
-            .reconcile("db", &snapshot_id)
+            .reconcile("db", &snapshot_id, &source)
             .is_err());
     }
 

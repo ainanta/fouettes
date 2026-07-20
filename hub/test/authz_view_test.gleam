@@ -9,25 +9,45 @@ import namespace/projection
 import qid
 
 pub fn key_class_when_reserved_is_not_assignable_test() {
-  list.each([identity.Audit, identity.Emergency], fn(key_class) {
+  list.each([identity.Audit], fn(key_class) {
     let assert Error(identity.KeyClassUnavailable(key_class: actual)) =
-      identity.assign("reserved", key_class, "people")
+      identity.assign("reserved", key_class, "people", "reserved-fingerprint")
     assert actual == key_class
   })
 
   let assert Ok(operations) =
-    identity.assign("operations", identity.Operations, "people")
+    identity.assign(
+      "operations",
+      identity.Operations,
+      "people",
+      "operations-fingerprint",
+    )
   let assert Ok(development) =
-    identity.assign("development", identity.Development, "people")
+    identity.assign(
+      "development",
+      identity.Development,
+      "people",
+      "development-fingerprint",
+    )
   assert identity.key_class(operations) == identity.Operations
   assert identity.key_class(development) == identity.Development
 }
 
 pub fn view_when_identity_differs_isolates_node_without_prefix_leaks_test() {
   let assert Ok(operations) =
-    identity.assign("operations", identity.Operations, "people")
+    identity.assign(
+      "operations",
+      identity.Operations,
+      "people",
+      "operations-fingerprint",
+    )
   let assert Ok(development) =
-    identity.assign("development", identity.Development, "people")
+    identity.assign(
+      "development",
+      identity.Development,
+      "people",
+      "development-fingerprint",
+    )
   let operations_view = view.for_identity(operations)
   let development_view = view.for_identity(development)
 
@@ -43,7 +63,12 @@ pub fn view_when_identity_differs_isolates_node_without_prefix_leaks_test() {
 
 pub fn authorize_when_mode_differs_enforces_read_and_write_independently_test() {
   let assert Ok(development) =
-    identity.assign("development", identity.Development, "people")
+    identity.assign(
+      "development",
+      identity.Development,
+      "people",
+      "development-fingerprint",
+    )
   let current = view.for_identity(development)
 
   assert view.authorize(current, "/sys/status", view.Read) == Ok(Nil)
@@ -55,6 +80,38 @@ pub fn authorize_when_mode_differs_enforces_read_and_write_independently_test() 
     == Error(view.OperationDenied)
   assert view.authorize(current, "/svc/web/ctl", view.Read) == Ok(Nil)
   assert view.authorize(current, "/node", view.Stat) == Error(view.NotVisible)
+}
+
+pub fn approve_rollback_when_key_class_differs_exposes_only_operations_and_emergency_test() {
+  let assert Ok(operations) =
+    identity.assign(
+      "operations",
+      identity.Operations,
+      "people",
+      "operations-fingerprint",
+    )
+  let assert Ok(development) =
+    identity.assign(
+      "development",
+      identity.Development,
+      "people",
+      "development-fingerprint",
+    )
+  let assert Ok(emergency) =
+    identity.assign(
+      "emergency",
+      identity.Emergency,
+      "people",
+      "emergency-fingerprint",
+    )
+  let path = "/goal/goal-1/ctl/approve-rollback"
+  assert view.authorize(view.for_identity(operations), path, view.Write)
+    == Ok(Nil)
+  assert view.authorize(view.for_identity(emergency), path, view.Write)
+    == Ok(Nil)
+  assert view.authorize(view.for_identity(development), path, view.Write)
+    == Error(view.NotVisible)
+  assert !view.is_visible(view.for_identity(development), path)
 }
 
 pub fn mode_when_entry_kind_differs_returns_only_synthetic_permissions_test() {

@@ -32,14 +32,15 @@ pub opaque type View {
 
 /// Summary: computes the M0 view for an assigned identity.
 /// 为已分配身份计算 M0 视图。
-/// Invariants: reserved key classes receive no visible paths; visibility never
-/// grants verb-level privileges. 不变量：预留密钥类别没有可见路径；
-/// 可见性不授予动词级权限。
+/// Invariants: audit identities receive no visible paths; emergency identities retain only
+/// the goal approval channel. Visibility never grants other verb-level privileges.
+/// 不变量：审计身份没有可见路径；紧急身份仅保留 goal 批准通道；可见性不授予其他动词权限。
 pub fn for_identity(value: Identity) -> View {
   let visible_paths = case identity.key_class(value) {
     identity.Operations -> ["/", "/config", "/goal", "/node", "/svc", "/sys"]
     identity.Development -> ["/", "/goal", "/svc", "/sys"]
-    identity.Audit | identity.Emergency -> []
+    identity.Emergency -> ["/", "/goal"]
+    identity.Audit -> []
   }
   View(identity: value, visible_paths:)
 }
@@ -47,12 +48,18 @@ pub fn for_identity(value: Identity) -> View {
 /// Summary: checks whether a canonical path belongs to the view.
 /// 检查规范路径是否属于视图。
 pub fn is_visible(view: View, path: String) -> Bool {
-  list.any(view.visible_paths, fn(visible_path) {
-    case visible_path {
-      "/" -> path == "/"
-      _ -> path == visible_path || string.starts_with(path, visible_path <> "/")
-    }
-  })
+  case is_approval_path(path) && !can_approve(view.identity) {
+    True -> False
+    False ->
+      list.any(view.visible_paths, fn(visible_path) {
+        case visible_path {
+          "/" -> path == "/"
+          _ ->
+            path == visible_path
+            || string.starts_with(path, visible_path <> "/")
+        }
+      })
+  }
 }
 
 /// Summary: authorizes an operation independently of synthetic mode bits.
@@ -81,6 +88,20 @@ pub fn authorize(
             False -> Error(OperationDenied)
           }
       }
+  }
+}
+
+fn can_approve(value: Identity) -> Bool {
+  case identity.key_class(value) {
+    identity.Operations | identity.Emergency -> True
+    identity.Audit | identity.Development -> False
+  }
+}
+
+fn is_approval_path(path: String) -> Bool {
+  case string.split(path, "/") {
+    ["", "goal", goal_id, "ctl", "approve-rollback"] -> goal_id != ""
+    _ -> False
   }
 }
 

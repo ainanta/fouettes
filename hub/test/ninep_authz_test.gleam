@@ -224,7 +224,7 @@ fn attached_state(
   key_class: identity.KeyClass,
 ) -> connection.State {
   let assert Ok(connection_identity) =
-    identity.assign("test-key", key_class, "people")
+    identity.assign("test-key", key_class, "people", "test-fingerprint")
   let initial =
     connection.new_state_with_dependencies(
       store,

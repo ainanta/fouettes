@@ -6,6 +6,7 @@
 
 -export([
     identity_from_der/1,
+    approval_identity_from_der/1,
     fingerprint_from_der/1,
     is_revoked/2,
     load_revocations/1,
@@ -19,6 +20,14 @@
 %% Summary: extract a non-secret M0 identity from a DER certificate.
 %% 从 DER 证书提取非机密的 M0 身份。
 identity_from_der(Certificate) ->
+    identity_from_der(Certificate, false).
+
+%% Summary: the 9P approval channel additionally accepts the reserved emergency class.
+%% 仅 9P 批准通道额外接受预留的 emergency 类别。
+approval_identity_from_der(Certificate) ->
+    identity_from_der(Certificate, true).
+
+identity_from_der(Certificate, AllowEmergency) ->
     try decode_certificate(Certificate) of
         #'OTPCertificate'{tbsCertificate = Tbs} ->
             case identity_from_tbs(Tbs) of
@@ -26,6 +35,8 @@ identity_from_der(Certificate) ->
                     KeyClass =:= <<"operations">>; KeyClass =:= <<"development">>
                 ->
                     {ok, {Name, KeyClass, NodeClass}};
+                {ok, Name, <<"emergency">>, NodeClass} when AllowEmergency =:= true ->
+                    {ok, {Name, <<"emergency">>, NodeClass}};
                 {ok, _, _, _} ->
                     {error, <<"certificate key class is unavailable during M0">>};
                 error ->

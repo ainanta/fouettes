@@ -46,17 +46,11 @@ pub fn append(
   store store: Store,
   entry entry: Entry,
 ) -> Result(Nil, JournalError) {
-  use encoded <- result.try(
-    intent.encode(entry.intent) |> result.map_error(IntentEncoding),
-  )
   let conn = connection.connection(store)
   use _ <- result.try(exec(conn, "BEGIN IMMEDIATE"))
   let outcome = {
-    use _ <- result.try(
-      qid_versions.bump_on_write_in_transaction(store:, path: entry.path)
-      |> result.map_error(Version),
-    )
-    insert(conn, entry, encoded)
+    use _version <- result.try(append_in_transaction(store, entry))
+    Ok(Nil)
   }
   case outcome {
     Ok(Nil) ->
@@ -72,6 +66,27 @@ pub fn append(
       Error(error)
     }
   }
+}
+
+/// Summary: appends one Intent and returns its new QID version inside the caller's transaction.
+/// 在调用方事务内追加一个 Intent 并返回新的 QID 版本。
+/// Concurrency: caller must hold BEGIN IMMEDIATE; this function never commits or rolls back.
+/// 调用方必须持有 BEGIN IMMEDIATE；本函数不提交或回滚事务。
+/// Side effects: one journal INSERT and one QID version increment.
+/// 副作用：一次 journal INSERT 与一次 QID 版本递增。
+pub fn append_in_transaction(
+  store: Store,
+  entry: Entry,
+) -> Result(Int, JournalError) {
+  use encoded <- result.try(
+    intent.encode(entry.intent) |> result.map_error(IntentEncoding),
+  )
+  use version <- result.try(
+    qid_versions.bump_on_write_in_transaction(store:, path: entry.path)
+    |> result.map_error(Version),
+  )
+  use _ <- result.try(insert(connection.connection(store), entry, encoded))
+  Ok(version)
 }
 
 fn insert(

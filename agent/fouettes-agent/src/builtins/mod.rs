@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use fouettes_proto::{decode, encode, ExecutionError, Intent, ResultOutcome, Value};
 
 use crate::journal::Journal;
+use crate::reconciliation::SqliteReconciler;
 use crate::state_machine::{Clock, IntentExecutor, SystemClock};
 use crate::supervisor::ExecutorSupervisor;
 
@@ -78,6 +79,7 @@ pub(crate) struct BuiltinDispatcher<R = SystemdRunner> {
     journal: Journal,
     executor: ExecutorSupervisor,
     runner: R,
+    sqlite_sources: BTreeMap<String, PathBuf>,
     quarantine_root: PathBuf,
     clock: Arc<dyn Clock>,
 }
@@ -88,6 +90,7 @@ impl BuiltinDispatcher<SystemdRunner> {
     pub(crate) fn new(
         journal: Journal,
         executor: ExecutorSupervisor,
+        sqlite_sources: BTreeMap<String, PathBuf>,
         quarantine_root: PathBuf,
         sudo_path: PathBuf,
         helper_path: PathBuf,
@@ -97,6 +100,7 @@ impl BuiltinDispatcher<SystemdRunner> {
             journal,
             executor,
             runner: SystemdRunner::new(sudo_path, helper_path, service_timeout),
+            sqlite_sources,
             quarantine_root,
             clock: Arc::new(SystemClock),
         }
@@ -109,6 +113,7 @@ impl<R> BuiltinDispatcher<R> {
         journal: Journal,
         executor: ExecutorSupervisor,
         runner: R,
+        sqlite_sources: BTreeMap<String, PathBuf>,
         quarantine_root: PathBuf,
         clock: Arc<dyn Clock>,
     ) -> Self {
@@ -116,6 +121,7 @@ impl<R> BuiltinDispatcher<R> {
             journal,
             executor,
             runner,
+            sqlite_sources,
             quarantine_root,
             clock,
         }
@@ -132,11 +138,16 @@ where
             "config-restore" => config_restore::execute(&self.journal, intent),
             "service-stop" => service_stop::execute(&self.runner, intent).await,
             "service-start" => service_start::execute(&self.runner, intent).await,
-            "quarantine-restore" => quarantine_restore::execute(&self.quarantine_root, intent),
+            "quarantine-restore" => {
+                let reconciler = SqliteReconciler::new(&self.journal, &self.sqlite_sources);
+                quarantine_restore::execute(&self.quarantine_root, &reconciler, intent)
+            }
             "snapshot-replace" => {
+                let reconciler = SqliteReconciler::new(&self.journal, &self.sqlite_sources);
                 snapshot_replace::execute(
                     &self.quarantine_root,
                     &self.runner,
+                    &reconciler,
                     self.clock.as_ref(),
                     intent,
                 )
@@ -148,6 +159,22 @@ where
 }
 
 fn decode_args(bytes: &[u8], expected: &[&str]) -> Result<BTreeMap<String, Value>, ExecutionError> {
+    decode_args_inner(bytes, expected, &[])
+}
+
+fn decode_args_with_optional(
+    bytes: &[u8],
+    required: &[&str],
+    optional: &[&str],
+) -> Result<BTreeMap<String, Value>, ExecutionError> {
+    decode_args_inner(bytes, required, optional)
+}
+
+fn decode_args_inner(
+    bytes: &[u8],
+    required: &[&str],
+    optional: &[&str],
+) -> Result<BTreeMap<String, Value>, ExecutionError> {
     let value = decode(bytes)
         .map_err(|_| failure("invalid_arguments", "arguments must be deterministic CBOR"))?;
     let Value::Map(entries) = value else {
@@ -156,7 +183,7 @@ fn decode_args(bytes: &[u8], expected: &[&str]) -> Result<BTreeMap<String, Value
             "arguments must be a closed map",
         ));
     };
-    if entries.len() != expected.len() {
+    if entries.len() < required.len() || entries.len() > required.len() + optional.len() {
         return Err(failure(
             "invalid_arguments",
             "argument fields do not match the contract",
@@ -167,12 +194,19 @@ fn decode_args(bytes: &[u8], expected: &[&str]) -> Result<BTreeMap<String, Value
         let Value::Text(name) = key else {
             return Err(failure("invalid_arguments", "argument names must be text"));
         };
-        if !expected.contains(&name.as_str()) || fields.insert(name, value).is_some() {
+        let is_allowed = required.contains(&name.as_str()) || optional.contains(&name.as_str());
+        if !is_allowed || fields.insert(name, value).is_some() {
             return Err(failure(
                 "invalid_arguments",
                 "argument fields do not match the contract",
             ));
         }
+    }
+    if required.iter().any(|name| !fields.contains_key(*name)) {
+        return Err(failure(
+            "invalid_arguments",
+            "argument fields do not match the contract",
+        ));
     }
     Ok(fields)
 }

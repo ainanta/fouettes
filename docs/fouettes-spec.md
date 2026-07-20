@@ -39,7 +39,7 @@
 - **Twrite = 一次完整的动词消息**，body 上限 64KiB，超限返回 Rerror。
 - 认证在连接层完成：mTLS，证书即密钥（由 enrollment CA 签发）。Tattach 仅选择视图，无会话状态。
   - 9P 监听仅接受 TLS 1.3，强制 `verify_peer + fail_if_no_peer_cert`；无证书、错 CA、被吊销证书及 TLS 1.2 均在进入 9P 分派前拒绝，不提供跳过证书校验的开关。
-  - 证书通用名与 DNS SAN 表示身份；扩展 `1.3.6.1.4.1.57264.1.1`、`1.3.6.1.4.1.57264.1.2` 分别以原始 UTF-8 字节编码 `key_class`、`node_class`。M0 只接受 `operations`、`development`。
+  - 证书通用名与 DNS SAN 表示身份；扩展 `1.3.6.1.4.1.57264.1.1`、`1.3.6.1.4.1.57264.1.2` 分别以原始 UTF-8 字节编码 `key_class`、`node_class`。M0 正常只接受 `operations`、`development`；预留的 `emergency` 仅在 9P 人工批准通道接受，不获得注册评审或 Agent 身份权限，正常 enrollment 不签发该类别。
   - 服务端必须通过 `FOUETTES_HUB_TLS_CA_CERT`、`FOUETTES_HUB_TLS_SERVER_CERT`、`FOUETTES_HUB_TLS_SERVER_KEY`、`FOUETTES_HUB_TLS_REVOCATIONS` 提供全部文件，缺失或空值均拒绝启动。
   - M0 吊销列表为十六进制证书序列号的静态文本，启动时加载；修改后重启 Hub 生效。密钥材料目录 `config/` 必须为 `0700`，私钥文件由 CA 工具以 `0600` 排他创建；仅 `pki/testdata/` 可提交明确标注的测试私钥。
 - 内核挂载仅支持 Linux；Windows 上的人员访问走自带 CLI（内部为 9P client）。
@@ -194,7 +194,7 @@ rollback: { scope: failed-stage, approval: human-if-data-written }  # 默认人�
 
 - 目录成员：`spec`（manifest 只读副本）、`status`、`result`、`events`、`audit-trail`、`ctl/`（含 `approve-rollback`）。
   - `events` 是可读 offset 的流，Tread 带 offset 天然分页。
-  - `status` 使用确定性 CBOR；存在不确定结果时顶层必须包含 `uncertain: true` 与 `details` 数组，每项包含 `intent_id` 和供人工审查的 `reason`，不得以一般完成状态掩盖。
+  - `status` 使用确定性 CBOR；存在不确定结果时顶层必须包含 `uncertain: true` 与 `details` 数组，每项包含 `intent_id` 和供人工审查的 `reason`，不得以一般完成状态掩盖。人工闸门另外包含 `state`、`awaiting_approval`、`failed_unresolved` 与 `approval_deadline`，醒目展示 `awaiting-approval` 和 `failed-unresolved`。
   - `audit-trail` 是 audit 表在本 goal 范围的**投影视图**（只读），不是第二份存储：审计的唯一事实源在 SQLite，命名空间只放投影，两边不存在同步问题。
 - **目标锁**：goal 期间锁定目标服务/节点集合，同目标 ctl 串行。
 - **完成 7 天后转冷**：移出命名空间（热视图 = `finished_at > now()-7d`），audit 永久保留，`fouettes goal show <id>` 从 audit 渲染。
@@ -238,7 +238,7 @@ agent 持久化单行表 `fencing(epoch)`，记录最近准入的新 Intent toke
 
 这些能力的依赖只有 agent 二进制 + journal + quarantine；代码量控制在单次审计可逐行审查的规模。代价是它们不经过签名注册表，以“规模小 + 版本审计”作为兜底——hub 断链时仍具备回滚能力，该代价可接受。五个名称是编译期封闭表，全部按幂等能力声明；Agent 拒绝把同名 verb 路由给 executor，Hub 拒绝同名注册，Intent 携带的幂等标志与表不一致时拒绝准入。
 
-内置参数采用封闭确定性 CBOR map：service-stop/start 的 target 是 `.service` 单元名且 args 为空 map；config-restore 的 target 是绝对配置路径，args 为 `{"source_key": text}`，来源 journal 行必须已有 before-image 且 target 相同；quarantine-restore 的 target 是绝对恢复路径，args 为 `{"service": text, "snapshot_id": text}`；snapshot-replace 在此基础上增加 `unit` 字段。快照路径固定为 `quarantine/snapshots/<svc>/<ULID>.db`，ULID 必须为规范大写形式，来源必须是普通非符号链接文件。配置与快照恢复均通过同目录临时文件、同步、rename 与父目录同步完成原子替换。
+内置参数采用封闭确定性 CBOR map：service-stop/start 的 target 是 `.service` 单元名且 args 为空 map；config-restore 的 target 是绝对配置路径，args 为 `{"source_key": text}`，来源 journal 行必须已有 before-image 且 target 相同；quarantine-restore 的 target 是绝对恢复路径，args 为 `{"service": text, "snapshot_id": text}`；snapshot-replace 在此基础上增加 `unit` 字段。两种 SQLite 恢复快照均接受仅由 Hub 批准 continuation 添加的可选 `approval: {"goal_id": text, "qid_path": uint}`；`qid_path` 必须等于该 goal 的 `/goal/<id>/ctl/approve-rollback` 路径哈希。初始执行不得携带该字段，Agent 对匹配证据也仍须重新对账。快照路径固定为 `quarantine/snapshots/<svc>/<ULID>.db`，ULID 必须为规范大写形式，来源必须是普通非符号链接文件。配置与快照恢复均通过同目录临时文件、同步、rename 与父目录同步完成原子替换。
 
 服务控制采用无 shell 的 systemctl 子进程。普通 Agent 通过非交互 sudo 调用同二进制固定 `--service-control` 入口，helper 仅接受 stop/start、严格服务单元名和超时，不接收任意程序或参数；具体权限与超时边界见 `docs/adr/0003-builtin-rollback.md`。snapshot-replace 在快照预检通过后执行停止、替换、启动，替换失败后仍尝试启动，result 记录实际停机毫秒数。
 
@@ -275,7 +275,7 @@ snapshot_id + 对账基线写 journal before-image 行
 
 ### 6.2 回滚
 
-停止服务 → 快照原子替换 → 启动服务。停机时长如实记入 result。逆操作已在注册表声明（§3.2 `inverse` NOT NULL）。
+回滚执行前必须先完成 §6.3 对账；目标必须与服务对应的本地 SQLite 源一致。`snapshot-replace` 在闸门放行后依次停止服务 → 快照原子替换 → 启动服务；`quarantine-restore` 使用同一闸门，任何其他恢复路径不得绕开对账。停机时长如实记入 result。逆操作已在注册表声明（§3.2 `inverse` NOT NULL）。
 
 ### 6.3 人工写入检测（MVP 基础版）
 
@@ -291,9 +291,11 @@ snapshot_id + 对账基线写 journal before-image 行
 
 - manifest `rollback.approval` 默认 `human-if-data-written`。
 - 触发 → goal 进入 `awaiting-approval`。
-- 批准 = 运维密钥 Twrite `/goal/<id>/ctl/approve-rollback`（紧急通道密钥亦可执行，记审计最高级标记）。
+- 批准 = 运维密钥 Twrite `/goal/<id>/ctl/approve-rollback`，body 为空确定性 CBOR map（紧急通道密钥亦可执行，记审计最高级标记）。批准审计记录公开证书指纹、注入时间和完整 QID。
 - 通知双通道：MCP MRTR（`input_required`）+ CLI/9P 常态可达。MRTR 只是通知载体，批准动作始终是同一把密钥对同一个 qid 的同一次鉴权。
 - 人员到 deadline 未批 → goal 标记为 `failed-unresolved`，**永不自动回滚滚过人工数据**。
+
+Agent 以既有 `failure` 响应的 `human_approval_required` 稳定错误码打开闸门，不新增协议消息。批准后 Hub 在同一 `BEGIN IMMEDIATE` goal 事务中完成状态迁移、批准审计、QID 递增和 continuation journal；continuation 使用新的 `intent_id`、幂等键与严格递增的 fencing token，保留原 deadline，并经现有 Intent 通道异步发送。重复批准复用同一 continuation；已批准或已完成状态不会被 deadline 扫描改判。原失败 Intent 永远重报缓存失败，不得借批准重放原工作。
 
 ### 6.5 快照 retention
 

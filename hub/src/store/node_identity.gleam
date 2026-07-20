@@ -271,6 +271,60 @@ pub fn fencing_token(
   }
 }
 
+/// Summary: atomically verifies a live lease and allocates the next token for a continuation.
+/// 原子核验有效租约并为续作分配下一个 token。
+/// Invariants: token allocation is strictly increasing and shares one transaction with lease expiry.
+/// token 分配严格递增，并与租约过期处理共用一个事务。
+/// Errors: missing or expired leases return NodeUnavailable without allocating a token.
+/// 缺失或过期租约返回 NodeUnavailable，不分配 token。
+pub fn next_fencing_token(
+  store store: Store,
+  name name: String,
+  now now: Int,
+) -> Result(Int, IdentityError) {
+  use _ <- result.try(validate_now(now))
+  let conn = connection.connection(store)
+  use _ <- result.try(exec(conn, "BEGIN IMMEDIATE"))
+  let outcome = {
+    use _ <- result.try(expire_node(conn, name, now))
+    use _ <- result.try(delete_expired_lease(conn, name, now))
+    use rows <- result.try(
+      sqlight.query(
+        "UPDATE nodes SET fencing_epoch = fencing_epoch + 1
+         WHERE name = ? AND EXISTS (
+           SELECT 1 FROM leases WHERE leases.node_name = nodes.name AND leases.expires_at > ?
+         ) RETURNING fencing_epoch",
+        on: conn,
+        with: [sqlight.text(name), sqlight.int(now)],
+        expecting: decode.at([0], decode.int),
+      )
+      |> result.map_error(SqlError),
+    )
+    Ok(case rows {
+      [epoch] -> Ok(epoch)
+      [] -> Error(NodeUnavailable(name:))
+      _ ->
+        Error(unexpected_rows(
+          "continuation token allocation returned multiple rows",
+        ))
+    })
+  }
+  case outcome {
+    Ok(answer) ->
+      case exec(conn, "COMMIT") {
+        Ok(Nil) -> answer
+        Error(error) -> {
+          let _ = sqlight.exec("ROLLBACK", on: conn)
+          Error(error)
+        }
+      }
+    Error(error) -> {
+      let _ = sqlight.exec("ROLLBACK", on: conn)
+      Error(error)
+    }
+  }
+}
+
 fn validate_registration(
   name: String,
   certificate_fingerprint: String,

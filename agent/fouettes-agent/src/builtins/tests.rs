@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use fouettes_agent_core::journal::JournalState;
+use fouettes_agent_core::reconciliation::{encode_snapshot_baseline, SnapshotBaseline};
 use fouettes_config::{ExecutorConfig, ExecutorLaunch, SandboxConfig};
 use fouettes_proto::{decode, encode, ExecutionError, Intent, IntentResponse, Saga, Ulid, Value};
+use rusqlite::Connection;
 use tempfile::TempDir;
 
 use super::service_stop::ServiceRunner;
@@ -29,6 +31,7 @@ impl Clock for FixedClock {
 struct FakeServices {
     calls: Rc<RefCell<Vec<String>>>,
     fail_start: Rc<Cell<bool>>,
+    rename_source_parent_on_stop: Rc<RefCell<Option<PathBuf>>>,
 }
 
 impl FakeServices {
@@ -36,6 +39,7 @@ impl FakeServices {
         Self {
             calls: Rc::new(RefCell::new(Vec::new())),
             fail_start: Rc::new(Cell::new(false)),
+            rename_source_parent_on_stop: Rc::new(RefCell::new(None)),
         }
     }
 }
@@ -44,6 +48,11 @@ impl FakeServices {
 impl ServiceRunner for FakeServices {
     async fn run(&self, action: &'static str, unit: &str) -> Result<(), ExecutionError> {
         self.calls.borrow_mut().push(format!("{action}:{unit}"));
+        if action == "stop" {
+            if let Some(parent) = self.rename_source_parent_on_stop.borrow_mut().take() {
+                fs::rename(&parent, parent.with_extension("offline")).expect("inject storage loss");
+            }
+        }
         if unit == "missing.service" {
             return Err(failure("service_not_found", "injected missing service"));
         }
@@ -70,10 +79,13 @@ fn harness() -> Harness {
     let journal = Journal::open(&journal_path).expect("state journal");
     let builtin_journal = Journal::open(&journal_path).expect("builtin journal");
     let services = FakeServices::new();
+    let sqlite_sources =
+        BTreeMap::from([("web".to_owned(), directory.path().join("data/service.db"))]);
     let dispatcher = BuiltinDispatcher::with_runner(
         builtin_journal,
         ExecutorSupervisor::idle(),
         services.clone(),
+        sqlite_sources,
         directory.path().join("quarantine"),
         Arc::new(FixedClock),
     );
@@ -154,10 +166,13 @@ fn assert_success(harness: &Harness, work: &Intent, response: &IntentResponse) {
 }
 
 fn assert_failure(harness: &Harness, work: &Intent, response: &IntentResponse, code: &str) {
-    assert!(matches!(
-        response,
-        IntentResponse::Failure { error: ExecutionError { code: actual, .. }, .. } if actual == code
-    ));
+    assert!(
+        matches!(
+            response,
+            IntentResponse::Failure { error: ExecutionError { code: actual, .. }, .. } if actual == code
+        ),
+        "unexpected response: {response:?}"
+    );
     let entry = journal_entry(harness, &work.idempotency_key);
     assert_eq!(entry.state, JournalState::Result);
     assert_eq!(
@@ -171,12 +186,6 @@ fn assert_failure(harness: &Harness, work: &Intent, response: &IntentResponse, c
     assert_eq!(&duplicate.response, response);
 }
 
-fn write_snapshot(harness: &Harness, contents: &[u8]) {
-    let directory = harness.directory.path().join("quarantine/snapshots/web");
-    fs::create_dir_all(&directory).expect("snapshot directory");
-    fs::write(directory.join(format!("{SNAPSHOT_ID}.db")), contents).expect("snapshot");
-}
-
 fn snapshot_args() -> Vec<u8> {
     args(&[("service", "web"), ("snapshot_id", SNAPSHOT_ID)])
 }
@@ -187,6 +196,106 @@ fn replace_args() -> Vec<u8> {
         ("service", "web"),
         ("snapshot_id", SNAPSHOT_ID),
     ])
+}
+
+fn prepare_snapshot_rollback(harness: &Harness, target: &Path) {
+    fs::create_dir_all(target.parent().expect("target parent")).expect("source directory");
+    let connection = Connection::open(target).expect("source database");
+    connection
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO items (value) VALUES ('snapshot');",
+        )
+        .expect("source schema");
+    drop(connection);
+    let state = crate::snapshot::measure_source(target, "test_measurement").expect("source state");
+    let baseline = SnapshotBaseline {
+        snapshot_id: SNAPSHOT_ID.to_owned(),
+        service: "web".to_owned(),
+        state,
+    };
+    let source = intent("db.write", "snapshot-source", 1, "/svc/web", empty_args());
+    let journal = Journal::open(&harness.journal_path).expect("baseline journal");
+    journal.insert_received(&source, 1).expect("baseline work");
+    journal
+        .record_snapshot_before_image(
+            "snapshot-source",
+            &encode_snapshot_baseline(&baseline),
+            &baseline,
+            2,
+        )
+        .expect("snapshot baseline");
+    let directory = harness.directory.path().join("quarantine/snapshots/web");
+    fs::create_dir_all(&directory).expect("snapshot directory");
+    fs::copy(target, directory.join(format!("{SNAPSHOT_ID}.db"))).expect("snapshot copy");
+}
+
+fn approved_replace_args(goal_id: &str) -> Vec<u8> {
+    let path = fouettes_agent_core::approval::approval_path(goal_id);
+    let qid_path = fouettes_proto::hash_path(&path).expect("approval path hash");
+    encode(&Value::Map(vec![
+        (
+            Value::Text("approval".to_owned()),
+            Value::Map(vec![
+                (
+                    Value::Text("goal_id".to_owned()),
+                    Value::Text(goal_id.to_owned()),
+                ),
+                (Value::Text("qid_path".to_owned()), Value::Uint(qid_path)),
+            ]),
+        ),
+        (
+            Value::Text("service".to_owned()),
+            Value::Text("web".to_owned()),
+        ),
+        (
+            Value::Text("snapshot_id".to_owned()),
+            Value::Text(SNAPSHOT_ID.to_owned()),
+        ),
+        (
+            Value::Text("unit".to_owned()),
+            Value::Text("web.service".to_owned()),
+        ),
+    ]))
+}
+
+fn approved_quarantine_args(goal_id: &str) -> Vec<u8> {
+    let path = fouettes_agent_core::approval::approval_path(goal_id);
+    let qid_path = fouettes_proto::hash_path(&path).expect("approval path hash");
+    encode(&Value::Map(vec![
+        (
+            Value::Text("approval".to_owned()),
+            Value::Map(vec![
+                (
+                    Value::Text("goal_id".to_owned()),
+                    Value::Text(goal_id.to_owned()),
+                ),
+                (Value::Text("qid_path".to_owned()), Value::Uint(qid_path)),
+            ]),
+        ),
+        (
+            Value::Text("service".to_owned()),
+            Value::Text("web".to_owned()),
+        ),
+        (
+            Value::Text("snapshot_id".to_owned()),
+            Value::Text(SNAPSHOT_ID.to_owned()),
+        ),
+    ]))
+}
+
+fn database_values(path: &Path) -> Vec<String> {
+    let connection = Connection::open(path).expect("database");
+    let mut statement = connection
+        .prepare("SELECT value FROM items ORDER BY id")
+        .expect("values query");
+    statement
+        .query_map([], |row| row.get(0))
+        .expect("values rows")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("values")
 }
 
 #[test]
@@ -303,19 +412,18 @@ async fn service_start_when_service_is_missing_records_failure() {
 #[tokio::test]
 async fn quarantine_restore_when_snapshot_exists_replaces_target_and_journals() {
     let harness = harness();
-    write_snapshot(&harness, b"database");
-    let target = harness.directory.path().join("service.db");
-    fs::write(&target, b"current").expect("current database");
+    let target = harness.directory.path().join("data/service.db");
+    prepare_snapshot_rollback(&harness, &target);
     let work = intent(
         "quarantine-restore",
         "restore",
-        1,
+        2,
         target.to_str().expect("UTF-8"),
         snapshot_args(),
     );
     let response = execute(&harness, &work).await;
     assert_success(&harness, &work, &response);
-    assert_eq!(fs::read(target).expect("restored database"), b"database");
+    assert_eq!(database_values(&target), ["snapshot"]);
 }
 
 #[tokio::test]
@@ -336,15 +444,57 @@ async fn quarantine_restore_when_snapshot_is_missing_preserves_target() {
 }
 
 #[tokio::test]
+async fn quarantine_restore_when_human_write_occurs_cannot_bypass_approval_gate() {
+    let harness = harness();
+    let target = harness.directory.path().join("data/service.db");
+    prepare_snapshot_rollback(&harness, &target);
+    let connection = Connection::open(&target).expect("manual connection");
+    connection
+        .execute(
+            "WITH RECURSIVE sequence(value) AS (
+                 VALUES (1) UNION ALL SELECT value + 1 FROM sequence WHERE value < 1000
+             )
+             INSERT INTO items (value)
+             SELECT printf('manual-%d', value) FROM sequence",
+            [],
+        )
+        .expect("manual write");
+    drop(connection);
+    let mut gated = intent(
+        "quarantine-restore",
+        "quarantine-gated",
+        2,
+        target.to_str().expect("UTF-8"),
+        snapshot_args(),
+    );
+    gated.goal_id = "goal-1".to_owned();
+    let response = execute(&harness, &gated).await;
+    assert_failure(&harness, &gated, &response, "human_approval_required");
+    assert_eq!(database_values(&target).len(), 1001);
+
+    let mut approved = intent(
+        "quarantine-restore",
+        "quarantine-approved",
+        3,
+        target.to_str().expect("UTF-8"),
+        approved_quarantine_args("goal-1"),
+    );
+    approved.intent_id = Ulid::from_bytes([8; 16]);
+    approved.goal_id = "goal-1".to_owned();
+    let response = execute(&harness, &approved).await;
+    assert_success(&harness, &approved, &response);
+    assert_eq!(database_values(&target), ["snapshot"]);
+}
+
+#[tokio::test]
 async fn snapshot_replace_when_snapshot_exists_stops_replaces_starts_and_journals() {
     let harness = harness();
-    write_snapshot(&harness, b"database");
-    let target = harness.directory.path().join("service.db");
-    fs::write(&target, b"current").expect("current database");
+    let target = harness.directory.path().join("data/service.db");
+    prepare_snapshot_rollback(&harness, &target);
     let work = intent(
         "snapshot-replace",
         "replace",
-        1,
+        2,
         target.to_str().expect("UTF-8"),
         replace_args(),
     );
@@ -360,7 +510,7 @@ async fn snapshot_replace_when_snapshot_exists_stops_replaces_starts_and_journal
             Value::Uint(0),
         )])
     );
-    assert_eq!(fs::read(target).expect("restored database"), b"database");
+    assert_eq!(database_values(&target), ["snapshot"]);
     assert_eq!(
         harness.services.calls.borrow().as_slice(),
         ["stop:web.service", "start:web.service"]
@@ -386,12 +536,14 @@ async fn snapshot_replace_when_snapshot_is_missing_never_stops_service() {
 #[tokio::test]
 async fn snapshot_replace_when_replacement_fails_attempts_start_and_records_failure() {
     let harness = harness();
-    write_snapshot(&harness, b"database");
-    let target = harness.directory.path().join("missing/service.db");
+    let target = harness.directory.path().join("data/service.db");
+    prepare_snapshot_rollback(&harness, &target);
+    let parent = target.parent().expect("target parent");
+    *harness.services.rename_source_parent_on_stop.borrow_mut() = Some(parent.to_path_buf());
     let work = intent(
         "snapshot-replace",
         "replace",
-        1,
+        2,
         target.to_str().expect("UTF-8"),
         replace_args(),
     );
@@ -401,6 +553,86 @@ async fn snapshot_replace_when_replacement_fails_attempts_start_and_records_fail
         harness.services.calls.borrow().as_slice(),
         ["stop:web.service", "start:web.service"]
     );
+}
+
+#[tokio::test]
+async fn snapshot_replace_when_human_write_occurs_gates_then_approved_continuation_restores() {
+    let harness = harness();
+    let target = harness.directory.path().join("data/service.db");
+    prepare_snapshot_rollback(&harness, &target);
+    let connection = Connection::open(&target).expect("manual connection");
+    connection
+        .execute(
+            "WITH RECURSIVE sequence(value) AS (
+                 VALUES (1) UNION ALL SELECT value + 1 FROM sequence WHERE value < 1000
+             )
+             INSERT INTO items (value)
+             SELECT printf('manual-%d', value) FROM sequence",
+            [],
+        )
+        .expect("manual write");
+    drop(connection);
+    let mut initial = intent(
+        "snapshot-replace",
+        "replace-gated",
+        2,
+        target.to_str().expect("UTF-8"),
+        replace_args(),
+    );
+    initial.goal_id = "goal-1".to_owned();
+    let gated = execute(&harness, &initial).await;
+    assert_failure(&harness, &initial, &gated, "human_approval_required");
+    assert!(harness.services.calls.borrow().is_empty());
+    assert_eq!(database_values(&target).len(), 1001);
+
+    let mut wrong_goal = intent(
+        "snapshot-replace",
+        "replace-wrong-approval",
+        3,
+        target.to_str().expect("UTF-8"),
+        approved_replace_args("goal-2"),
+    );
+    wrong_goal.intent_id = Ulid::from_bytes([8; 16]);
+    wrong_goal.goal_id = "goal-1".to_owned();
+    let rejected = execute(&harness, &wrong_goal).await;
+    assert_failure(&harness, &wrong_goal, &rejected, "invalid_approval");
+    assert!(harness.services.calls.borrow().is_empty());
+    assert_eq!(database_values(&target).len(), 1001);
+
+    let mut approved = intent(
+        "snapshot-replace",
+        "replace-approved",
+        4,
+        target.to_str().expect("UTF-8"),
+        approved_replace_args("goal-1"),
+    );
+    approved.intent_id = Ulid::from_bytes([9; 16]);
+    approved.goal_id = "goal-1".to_owned();
+    let completed = execute(&harness, &approved).await;
+    assert_success(&harness, &approved, &completed);
+    assert_eq!(database_values(&target), ["snapshot"]);
+    assert_eq!(
+        harness.services.calls.borrow().as_slice(),
+        ["stop:web.service", "start:web.service"]
+    );
+}
+
+#[tokio::test]
+async fn snapshot_replace_when_target_differs_from_reconciled_source_never_stops_service() {
+    let harness = harness();
+    let source = harness.directory.path().join("data/service.db");
+    prepare_snapshot_rollback(&harness, &source);
+    let other = harness.directory.path().join("other.db");
+    let work = intent(
+        "snapshot-replace",
+        "replace-other",
+        2,
+        other.to_str().expect("UTF-8"),
+        replace_args(),
+    );
+    let response = execute(&harness, &work).await;
+    assert_failure(&harness, &work, &response, "reconciliation_failed");
+    assert!(harness.services.calls.borrow().is_empty());
 }
 
 #[tokio::test]

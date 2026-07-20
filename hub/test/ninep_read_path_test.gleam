@@ -310,7 +310,12 @@ pub fn qid_when_version_advances_is_consistent_across_operations_test() {
 
 fn attached_state(store: store_connection.Store) -> connection.State {
   let assert Ok(connection_identity) =
-    identity.assign("operations-key", identity.Operations, "people")
+    identity.assign(
+      "operations-key",
+      identity.Operations,
+      "people",
+      "operations-fingerprint",
+    )
   let initial =
     connection.new_state_with_services(
       store,

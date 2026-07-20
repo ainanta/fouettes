@@ -10,9 +10,11 @@ import gleam/int
 import gleam/list
 import gleam/option.{type Option, None}
 import gleam/string
+import goal/approval as goal_approval
 import namespace/projection
 import ninep/wire
 import qid
+import store/approval as approval_store
 import store/connection as store_connection
 import store/node_identity
 import store/registry
@@ -629,6 +631,7 @@ fn pipeline_errno(error: pipeline.PipelineError) -> Int {
   case error {
     pipeline.BodyTooLarge(..) -> e_too_big
     pipeline.AuthorizationFailed(error:) -> authz_errno(error)
+    pipeline.ApprovalFailed(error:) -> approval_errno(error)
     pipeline.InvalidTarget(..) -> e_noent
     pipeline.RegistryFailed(registry.VerbNotFound(..)) -> e_noent
     pipeline.RegistryFailed(registry.LookupSqlError(..)) -> e_io
@@ -651,6 +654,20 @@ fn pipeline_errno(error: pipeline.PipelineError) -> Int {
     pipeline.JournalFailed(..)
     | pipeline.IntentEncodingFailed(..)
     | pipeline.SendFailed(..) -> e_io
+  }
+}
+
+fn approval_errno(error: goal_approval.ApprovalError) -> Int {
+  case error {
+    goal_approval.NotAuthorized | goal_approval.GoalNotFound -> e_noent
+    goal_approval.InvalidBody
+    | goal_approval.InvalidArguments
+    | goal_approval.InvalidControlPath
+    | goal_approval.IntentEncodingFailed(..) -> e_inval
+    goal_approval.StoreError(approval_store.NotAwaiting)
+    | goal_approval.StoreError(approval_store.DeadlineExceeded) -> e_perm
+    goal_approval.StoreError(..) | goal_approval.SendFailed(..) -> e_io
+    goal_approval.FencingFailed(..) -> e_noent
   }
 }
 

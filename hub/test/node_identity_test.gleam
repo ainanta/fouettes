@@ -48,6 +48,19 @@ pub fn fencing_token_when_lease_expires_fences_exactly_once_test() {
   cleanup(store, dir)
 }
 
+pub fn next_fencing_token_when_lease_is_live_increases_and_expiry_blocks_test() {
+  let #(store, dir) = migrated_store()
+  let assert Ok(1) = register(store, "web", "a", 100, 100)
+  assert node_identity.next_fencing_token(store:, name: "web", now: 150)
+    == Ok(2)
+  assert node_identity.next_fencing_token(store:, name: "web", now: 151)
+    == Ok(3)
+  assert node_identity.next_fencing_token(store:, name: "web", now: 200)
+    == Error(node_identity.NodeUnavailable("web"))
+  assert stored_epoch(store, "web") == 4
+  cleanup(store, dir)
+}
+
 pub fn expire_leases_when_multiple_nodes_expire_returns_new_epochs_once_test() {
   let #(store, dir) = migrated_store()
   let assert Ok(1) = register(store, "web", "a", 100, 100)

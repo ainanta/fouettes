@@ -72,6 +72,20 @@ pub fn mtls_when_operations_and_development_attach_derives_distinct_views_test()
   })
 }
 
+pub fn mtls_when_emergency_test_certificate_attaches_retains_goal_channel_test() {
+  with_server(fn(port) {
+    let assert Ok(emergency) =
+      attach(
+        port,
+        fixtures <> "/ca-cert.pem",
+        fixtures <> "/emergency-key-cert.pem",
+        fixtures <> "/emergency-key-key.pem",
+      )
+    assert walk_node(emergency) == Ok("enoent")
+    close(emergency)
+  })
+}
+
 pub fn mtls_when_peer_is_unauthenticated_or_untrusted_rejects_connection_test() {
   with_server(fn(port) {
     let assert Error(Nil) =

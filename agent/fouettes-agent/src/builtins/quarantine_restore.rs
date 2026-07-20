@@ -8,7 +8,11 @@ use std::path::{Path, PathBuf};
 use fouettes_proto::{Intent, ResultOutcome, Ulid};
 use std::os::unix::fs::OpenOptionsExt;
 
-use super::{boolean_field, decode_args, failure, required_text, success, target_path};
+use super::snapshot_replace::{parse_approval, require_allowed};
+use super::{
+    boolean_field, decode_args_with_optional, failure, required_text, success, target_path,
+};
+use crate::reconciliation::SqliteReconciler;
 
 /// Summary: validated destination and immutable snapshot source for one restore.
 /// 一次恢复所需的已校验目标与不可变快照来源。
@@ -19,29 +23,40 @@ pub(crate) struct SnapshotRequest<'a> {
     pub(crate) snapshot: PathBuf,
 }
 
-/// Summary: restores a quarantine snapshot without stopping or starting a service.
-/// 恢复 quarantine 快照，不停止或启动服务。
-pub(crate) fn execute(quarantine_root: &Path, intent: &Intent) -> ResultOutcome {
-    match request(quarantine_root, intent)
-        .and_then(|request| restore(&request, "quarantine_restore_failed"))
-    {
+/// Summary: restores a quarantine snapshot only after reconciliation and any required approval.
+/// 仅在对账并取得必要批准后恢复 quarantine 快照。
+/// Invariants: a missing snapshot or unapproved human write leaves the destination untouched.
+/// 不变量：快照缺失或人工写入未获批准时，目标保持不变。
+pub(crate) fn execute(
+    quarantine_root: &Path,
+    reconciler: &SqliteReconciler<'_>,
+    intent: &Intent,
+) -> ResultOutcome {
+    let result = (|| {
+        let mut fields =
+            decode_args_with_optional(&intent.args, &["service", "snapshot_id"], &["approval"])?;
+        let approval = parse_approval(fields.remove("approval"))?;
+        let service = required_text(&fields, "service")?;
+        let snapshot_id = required_text(&fields, "snapshot_id")?;
+        let request =
+            validated_request(quarantine_root, target_path(intent)?, service, snapshot_id)?;
+        validate_snapshot(&request)?;
+        require_allowed(
+            reconciler,
+            intent,
+            service,
+            snapshot_id,
+            request.target,
+            approval.as_ref(),
+        )?;
+        restore(&request, "quarantine_restore_failed")
+    })();
+    match result {
         Ok(()) => success(fouettes_proto::Value::Map(vec![boolean_field(
             "restored", true,
         )])),
         Err(error) => ResultOutcome::Failure { error },
     }
-}
-
-/// Summary: validates the closed snapshot arguments and canonical ULID directory contract.
-/// 校验封闭快照参数与规范化 ULID 目录契约。
-pub(crate) fn request<'a>(
-    quarantine_root: &Path,
-    intent: &'a Intent,
-) -> Result<SnapshotRequest<'a>, fouettes_proto::ExecutionError> {
-    let fields = decode_args(&intent.args, &["service", "snapshot_id"])?;
-    let service = required_text(&fields, "service")?;
-    let snapshot_id = required_text(&fields, "snapshot_id")?;
-    validated_request(quarantine_root, target_path(intent)?, service, snapshot_id)
 }
 
 pub(crate) fn validated_request<'a>(

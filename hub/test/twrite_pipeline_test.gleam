@@ -377,7 +377,12 @@ fn execute(
   dependencies: pipeline.Dependencies,
 ) -> Result(pipeline.Accepted, pipeline.PipelineError) {
   let assert Ok(connection_identity) =
-    identity.assign("test-key", identity.Operations, "people")
+    identity.assign(
+      "test-key",
+      identity.Operations,
+      "people",
+      "test-fingerprint",
+    )
   pipeline.execute(
     store:,
     services:,
