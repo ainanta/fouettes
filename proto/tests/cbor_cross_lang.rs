@@ -52,7 +52,7 @@ fn gen_value(rng: &mut Rng, depth: u32) -> Value {
         2 => gen_bytes(rng),
         3 => gen_text(rng),
         4 => gen_float(rng),
-        5 => Value::Bool(rng.next() % 2 == 0),
+        5 => Value::Bool(rng.next().is_multiple_of(2)),
         6 => Value::Null,
         7 => Value::Undefined,
         8 => {

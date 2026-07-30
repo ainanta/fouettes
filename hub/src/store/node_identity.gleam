@@ -282,46 +282,57 @@ pub fn next_fencing_token(
   name name: String,
   now now: Int,
 ) -> Result(Int, IdentityError) {
-  use _ <- result.try(validate_now(now))
   let conn = connection.connection(store)
   use _ <- result.try(exec(conn, "BEGIN IMMEDIATE"))
-  let outcome = {
-    use _ <- result.try(expire_node(conn, name, now))
-    use _ <- result.try(delete_expired_lease(conn, name, now))
-    use rows <- result.try(
-      sqlight.query(
-        "UPDATE nodes SET fencing_epoch = fencing_epoch + 1
-         WHERE name = ? AND EXISTS (
-           SELECT 1 FROM leases WHERE leases.node_name = nodes.name AND leases.expires_at > ?
-         ) RETURNING fencing_epoch",
-        on: conn,
-        with: [sqlight.text(name), sqlight.int(now)],
-        expecting: decode.at([0], decode.int),
-      )
-      |> result.map_error(SqlError),
-    )
-    Ok(case rows {
-      [epoch] -> Ok(epoch)
-      [] -> Error(NodeUnavailable(name:))
-      _ ->
-        Error(unexpected_rows(
-          "continuation token allocation returned multiple rows",
-        ))
-    })
-  }
+  let outcome = next_fencing_token_in_transaction(store, name, now)
   case outcome {
-    Ok(answer) ->
+    Error(NodeUnavailable(_)) ->
       case exec(conn, "COMMIT") {
-        Ok(Nil) -> answer
+        Ok(Nil) -> outcome
         Error(error) -> {
           let _ = sqlight.exec("ROLLBACK", on: conn)
           Error(error)
         }
       }
-    Error(error) -> {
-      let _ = sqlight.exec("ROLLBACK", on: conn)
-      Error(error)
-    }
+    _ -> finish(conn, outcome)
+  }
+}
+
+/// Summary: allocates the next token inside a transaction owned by the caller.
+/// 在调用方持有的事务内分配下一个 token。
+/// Invariants: the caller must provide BEGIN IMMEDIATE and finish the transaction;
+/// this function never begins, commits or rolls back a transaction.
+/// 不变量：调用方必须提供 BEGIN IMMEDIATE 并结束事务；本函数绝不开启、提交或回滚事务。
+/// Side effects: lease expiry and token allocation remain atomic with the caller's writes.
+/// 副作用：租约过期与 token 分配和调用方写入保持原子性。
+pub fn next_fencing_token_in_transaction(
+  store store: Store,
+  name name: String,
+  now now: Int,
+) -> Result(Int, IdentityError) {
+  use _ <- result.try(validate_now(now))
+  let conn = connection.connection(store)
+  use _ <- result.try(expire_node(conn, name, now))
+  use _ <- result.try(delete_expired_lease(conn, name, now))
+  use rows <- result.try(
+    sqlight.query(
+      "UPDATE nodes SET fencing_epoch = fencing_epoch + 1
+       WHERE name = ? AND EXISTS (
+         SELECT 1 FROM leases WHERE leases.node_name = nodes.name AND leases.expires_at > ?
+       ) RETURNING fencing_epoch",
+      on: conn,
+      with: [sqlight.text(name), sqlight.int(now)],
+      expecting: decode.at([0], decode.int),
+    )
+    |> result.map_error(SqlError),
+  )
+  case rows {
+    [epoch] -> Ok(epoch)
+    [] -> Error(NodeUnavailable(name:))
+    _ ->
+      Error(unexpected_rows(
+        "continuation token allocation returned multiple rows",
+      ))
   }
 }
 

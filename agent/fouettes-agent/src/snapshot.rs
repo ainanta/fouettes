@@ -4,21 +4,23 @@
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use fouettes_agent_core::reconciliation::{encode_snapshot_baseline, DataState, SnapshotBaseline};
-use fouettes_proto::{ExecutionError, Intent, Ulid};
-use rusqlite::{params, Connection, OpenFlags};
+use fouettes_agent_core::reconciliation::{
+    decode_snapshot_baseline, encode_snapshot_baseline, DataState, SnapshotBaseline,
+};
+use fouettes_proto::{DataWriteProof, ExecutionError, Intent, Ulid};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::state_machine::{
     BeforeImageCapture, CapturedBeforeImage, Clock, SystemClock, WriteAttributionCapture,
 };
 
-const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
 const SNAPSHOT_FILE_MODE: u32 = 0o600;
 
@@ -106,7 +108,7 @@ impl<D> SqliteBeforeImage<D> {
 impl<D: DiskSpaceProbe> BeforeImageCapture for SqliteBeforeImage<D> {
     fn capture(&self, intent: &Intent) -> Result<CapturedBeforeImage, ExecutionError> {
         if !intent.touches_data {
-            return Ok(CapturedBeforeImage::non_data());
+            return capture_non_data(intent);
         }
         let service = service_name(intent)?;
         let source = self.sources.get(service).ok_or_else(|| {
@@ -129,12 +131,18 @@ impl<D: DiskSpaceProbe> BeforeImageCapture for SqliteBeforeImage<D> {
                 "snapshot identifier timestamp is out of range",
             )
         })?;
+        prepare_attribution_table(source)?;
         create_snapshot(source, &directory, snapshot_id, service)
     }
 }
 
 impl<D: DiskSpaceProbe> WriteAttributionCapture for SqliteBeforeImage<D> {
-    fn capture_after(&self, intent: &Intent) -> Result<DataState, ExecutionError> {
+    fn capture_after(
+        &self,
+        intent: &Intent,
+        before_image: &[u8],
+        proof: Option<&DataWriteProof>,
+    ) -> Result<DataState, ExecutionError> {
         let service = service_name(intent)?;
         let source = self.sources.get(service).ok_or_else(|| {
             failure(
@@ -142,8 +150,186 @@ impl<D: DiskSpaceProbe> WriteAttributionCapture for SqliteBeforeImage<D> {
                 "data service has no locally configured SQLite source",
             )
         })?;
-        measure_source(source, "write_attribution_failed")
+        let baseline = decode_snapshot_baseline(before_image, service)
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                failure(
+                    "write_attribution_missing",
+                    "durable snapshot baseline is unavailable for data attribution",
+                )
+            })?;
+        let proof = proof.ok_or_else(|| {
+            failure(
+                "write_attribution_missing",
+                "successful data adapter returned no transaction proof",
+            )
+        })?;
+        if proof.before_data_version != proof.after_data_version {
+            return Err(failure(
+                "write_attribution_conflict",
+                "another connection committed during the adapter transaction window",
+            ));
+        }
+        let before = DataState {
+            size: proof.before_size,
+            wal_frames: proof.before_wal_frames,
+        };
+        if before != baseline.state {
+            return Err(failure(
+                "write_attribution_conflict",
+                "adapter pre-write state differs from the durable snapshot baseline",
+            ));
+        }
+        let actual = measure_source(source, "write_attribution_failed")?;
+        let after = DataState {
+            size: proof.after_size,
+            wal_frames: proof.after_wal_frames,
+        };
+        if actual != after {
+            return Err(failure(
+                "write_attribution_conflict",
+                "Agent post-write measurement differs from the adapter proof",
+            ));
+        }
+        verify_attribution_marker(source, intent)?;
+        Ok(actual)
     }
+}
+
+fn prepare_attribution_table(source: &Path) -> Result<(), ExecutionError> {
+    let connection = Connection::open_with_flags(
+        source,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| {
+        failure(
+            "snapshot_checkpoint_failed",
+            "SQLite attribution source could not be opened",
+        )
+    })?;
+    connection.busy_timeout(BUSY_TIMEOUT).map_err(|_| {
+        failure(
+            "snapshot_checkpoint_failed",
+            "SQLite attribution timeout could not be configured",
+        )
+    })?;
+    let transaction = connection.unchecked_transaction().map_err(|_| {
+        failure(
+            "snapshot_checkpoint_failed",
+            "SQLite attribution setup could not begin",
+        )
+    })?;
+    transaction
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS _fouettes_write_attribution (
+                 intent_id BLOB PRIMARY KEY CHECK(length(intent_id) = 16)
+             ) STRICT;",
+        )
+        .map_err(|_| {
+            failure(
+                "snapshot_checkpoint_failed",
+                "SQLite attribution table could not be prepared",
+            )
+        })?;
+    transaction
+        .execute("DELETE FROM _fouettes_write_attribution", [])
+        .map_err(|_| {
+            failure(
+                "snapshot_checkpoint_failed",
+                "stale SQLite attribution could not be reset",
+            )
+        })?;
+    transaction.commit().map_err(|_| {
+        failure(
+            "snapshot_checkpoint_failed",
+            "SQLite attribution setup could not commit",
+        )
+    })
+}
+
+fn verify_attribution_marker(source: &Path, intent: &Intent) -> Result<(), ExecutionError> {
+    let connection = Connection::open_with_flags(
+        source,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| {
+        failure(
+            "write_attribution_failed",
+            "SQLite attribution source could not be reopened",
+        )
+    })?;
+    let marker = connection
+        .query_row(
+            "SELECT intent_id FROM _fouettes_write_attribution WHERE intent_id = ?1",
+            params![intent.intent_id.as_bytes().as_slice()],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()
+        .map_err(|_| {
+            failure(
+                "write_attribution_failed",
+                "SQLite attribution marker could not be read",
+            )
+        })?;
+    if marker.as_deref() != Some(intent.intent_id.as_bytes().as_slice()) {
+        return Err(failure(
+            "write_attribution_missing",
+            "adapter did not commit the Intent marker with its data write",
+        ));
+    }
+    Ok(())
+}
+
+fn capture_non_data(intent: &Intent) -> Result<CapturedBeforeImage, ExecutionError> {
+    let target = Path::new(&intent.target);
+    if matches!(
+        intent.verb.as_str(),
+        "snapshot-replace" | "quarantine-restore"
+    ) || intent.target.starts_with("/svc/")
+        || !target.is_absolute()
+    {
+        return Ok(CapturedBeforeImage::non_data());
+    }
+    let mut source = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(target)
+    {
+        Ok(source) => source,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(CapturedBeforeImage::config_missing());
+        }
+        Err(_) => {
+            return Err(failure(
+                "config_before_image_failed",
+                "configuration source could not be opened without following links",
+            ));
+        }
+    };
+    if !source
+        .metadata()
+        .map_err(|_| {
+            failure(
+                "config_before_image_failed",
+                "configuration metadata is unavailable",
+            )
+        })?
+        .is_file()
+    {
+        return Err(failure(
+            "config_before_image_failed",
+            "configuration before-image source must be a regular file",
+        ));
+    }
+    let mut contents = Vec::new();
+    source.read_to_end(&mut contents).map_err(|_| {
+        failure(
+            "config_before_image_failed",
+            "configuration before-image could not be read",
+        )
+    })?;
+    Ok(CapturedBeforeImage::config(&contents))
 }
 
 fn service_name(intent: &Intent) -> Result<&str, ExecutionError> {
@@ -318,6 +504,22 @@ fn vacuum_and_finalize(
                 "SQLite VACUUM INTO could not create a snapshot",
             )
         })?;
+    let (busy, remaining_wal, checkpointed): (i64, i64, i64) = connection
+        .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|_| {
+            failure(
+                "snapshot_source_changed",
+                "source stability could not be verified after VACUUM INTO",
+            )
+        })?;
+    if busy != 0 || remaining_wal != 0 || checkpointed != 0 {
+        return Err(failure(
+            "snapshot_source_changed",
+            "source received a concurrent write while its snapshot was generated",
+        ));
+    }
     let snapshot = OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -405,15 +607,72 @@ mod tests {
         }
     }
 
+    fn prove_data_write(source: &Path, intent: &Intent) -> DataWriteProof {
+        let connection = Connection::open(source).expect("adapter connection");
+        let before_data_version = connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .expect("before data version");
+        let checkpoint: (i64, i64, i64) = connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .expect("adapter before checkpoint");
+        assert_eq!(checkpoint, (0, 0, 0));
+        let before_size = fs::metadata(source).expect("before metadata").len();
+        let transaction = connection
+            .unchecked_transaction()
+            .expect("adapter transaction");
+        transaction
+            .execute("INSERT INTO items(value) VALUES ('adapter')", [])
+            .expect("adapter data write");
+        transaction
+            .execute(
+                "INSERT OR REPLACE INTO _fouettes_write_attribution(intent_id) VALUES (?1)",
+                params![intent.intent_id.as_bytes().as_slice()],
+            )
+            .expect("adapter attribution marker");
+        transaction.commit().expect("adapter commit");
+        let checkpoint: (i64, i64, i64) = connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .expect("adapter after checkpoint");
+        assert_eq!(checkpoint, (0, 0, 0));
+        let after_size = fs::metadata(source).expect("after metadata").len();
+        let after_data_version = connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .expect("after data version");
+        DataWriteProof {
+            before_size,
+            before_wal_frames: 0,
+            before_data_version,
+            after_size,
+            after_wal_frames: 0,
+            after_data_version,
+        }
+    }
+
     struct CountingExecutor {
         calls: Cell<usize>,
+        source: Option<PathBuf>,
     }
 
     #[async_trait(?Send)]
     impl IntentExecutor for CountingExecutor {
-        async fn execute(&self, _intent: &Intent, _before_image: &[u8]) -> ResultOutcome {
+        async fn execute(&self, intent: &Intent, _before_image: &[u8]) -> ResultOutcome {
             self.calls.set(self.calls.get() + 1);
-            ResultOutcome::Success { output: vec![0xa0] }
+            let data_write_proof = if intent.touches_data {
+                Some(prove_data_write(
+                    self.source.as_ref().expect("data executor source"),
+                    intent,
+                ))
+            } else {
+                None
+            };
+            ResultOutcome::Success {
+                output: vec![0xa0],
+                data_write_proof,
+            }
         }
     }
 
@@ -440,12 +699,14 @@ mod tests {
 
     fn machine(directory: &Path, sources: BTreeMap<String, PathBuf>) -> TestMachine {
         let journal = Journal::open(&directory.join("agent.db")).expect("journal");
+        let source = sources.get("db").cloned();
         let capture = SqliteBeforeImage::new(sources, directory.join("quarantine"));
         let machine = StateMachine::new(
             journal,
             capture,
             CountingExecutor {
                 calls: Cell::new(0),
+                source,
             },
             FixedClock,
         );
@@ -510,7 +771,10 @@ mod tests {
         let work = intent(true);
         receive(&machine, &work);
         let response = machine.advance("key").await.expect("snapshot result");
-        assert!(matches!(response, IntentResponse::Result { .. }));
+        assert!(
+            matches!(response, IntentResponse::Result { .. }),
+            "{response:?}"
+        );
         assert_eq!(machine.executor_for_test().calls.get(), 1);
 
         let entry = machine
@@ -561,7 +825,11 @@ mod tests {
             0o600
         );
         let snapshot = Connection::open(snapshot_path).expect("open snapshot");
-        assert_eq!(rows(&snapshot), rows(&source));
+        assert_eq!(
+            rows(&snapshot),
+            vec![(1, "before".to_owned()), (2, "snapshot".to_owned())]
+        );
+        assert_eq!(rows(&source).len(), 3);
     }
 
     #[tokio::test]
@@ -591,6 +859,58 @@ mod tests {
         assert_eq!(duplicate.disposition, ReceiveDisposition::Complete);
         assert_eq!(duplicate.response, response);
         assert_eq!(machine.executor_for_test().calls.get(), 0);
+    }
+
+    #[test]
+    fn snapshot_when_config_intent_has_file_target_captures_typed_original_bytes() {
+        let directory = TempDir::new().expect("temporary directory");
+        let target = directory.path().join("service.conf");
+        fs::write(&target, b"original\0bytes").expect("config fixture");
+        let capture = SqliteBeforeImage::new(BTreeMap::new(), directory.path().join("quarantine"));
+        let mut work = intent(false);
+        work.target = target.to_string_lossy().into_owned();
+        let captured = capture.capture(&work).expect("config before-image");
+        assert_eq!(captured.snapshot, None);
+        let Value::Map(entries) = decode(&captured.bytes).expect("typed config image") else {
+            panic!("config image must be a map");
+        };
+        assert_eq!(
+            entries,
+            [(
+                Value::Text("config".to_owned()),
+                Value::Bytes(b"original\0bytes".to_vec())
+            )]
+        );
+    }
+
+    #[test]
+    fn snapshot_when_config_target_is_missing_captures_typed_absence() {
+        let directory = TempDir::new().expect("temporary directory");
+        let target = directory.path().join("missing.conf");
+        let capture = SqliteBeforeImage::new(BTreeMap::new(), directory.path().join("quarantine"));
+        let mut work = intent(false);
+        work.target = target.to_string_lossy().into_owned();
+        let captured = capture.capture(&work).expect("missing config image");
+        let Value::Map(entries) = decode(&captured.bytes).expect("missing config CBOR") else {
+            panic!("missing config image must be a map");
+        };
+        assert_eq!(entries, [(Value::Text("config".to_owned()), Value::Null)]);
+    }
+
+    #[test]
+    fn snapshot_when_absolute_target_is_sqlite_rollback_keeps_empty_non_data_image() {
+        let directory = TempDir::new().expect("temporary directory");
+        let target = directory.path().join("source.db");
+        create_source(&target);
+        let capture = SqliteBeforeImage::new(BTreeMap::new(), directory.path().join("quarantine"));
+        for verb in ["snapshot-replace", "quarantine-restore"] {
+            let mut work = intent(false);
+            work.verb = verb.to_owned();
+            work.target = target.to_string_lossy().into_owned();
+            let captured = capture.capture(&work).expect("rollback non-data image");
+            assert_eq!(captured.bytes, vec![0xa0]);
+            assert_eq!(captured.snapshot, None);
+        }
     }
 
     #[tokio::test]

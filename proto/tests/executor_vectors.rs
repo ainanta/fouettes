@@ -6,9 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use fouettes_proto::{
-    decode, encode, validate_registration, ExecutionError, ExecutorError, ExecutorMessage, Frame,
-    HealthMessage, HealthStatus, InvokeMessage, ProgressMessage, RegisterMessage, ResultMessage,
-    ResultOutcome, Ulid, Value, EXECUTOR_PROTOCOL_VERSION,
+    decode, encode, validate_registration, DataWriteProof, ExecutionError, ExecutorError,
+    ExecutorMessage, Frame, HealthMessage, HealthStatus, InvokeMessage, ProgressMessage,
+    RegisterMessage, ResultMessage, ResultOutcome, Ulid, Value, EXECUTOR_PROTOCOL_VERSION,
 };
 use serde_json::Value as Json;
 
@@ -95,6 +95,22 @@ fn message_from_json(document: &Json) -> ExecutorMessage {
             let outcome = match decoded["status"].as_str().expect("result status") {
                 "success" => ResultOutcome::Success {
                     output: bytes_from_json(&decoded["output"]),
+                    data_write_proof: decoded.get("data_write_proof").map(|proof| DataWriteProof {
+                        before_size: proof["before_size"].as_u64().expect("before size"),
+                        before_wal_frames: proof["before_wal_frames"]
+                            .as_u64()
+                            .expect("before WAL frames"),
+                        before_data_version: proof["before_data_version"]
+                            .as_u64()
+                            .expect("before data version"),
+                        after_size: proof["after_size"].as_u64().expect("after size"),
+                        after_wal_frames: proof["after_wal_frames"]
+                            .as_u64()
+                            .expect("after WAL frames"),
+                        after_data_version: proof["after_data_version"]
+                            .as_u64()
+                            .expect("after data version"),
+                    }),
                 },
                 "failure" => ResultOutcome::Failure {
                     error: ExecutionError {
@@ -142,7 +158,10 @@ fn sample_success() -> ExecutorMessage {
     ExecutorMessage::Result(ResultMessage {
         protocol_version: EXECUTOR_PROTOCOL_VERSION,
         intent_id: Ulid::from_bytes([7; 16]),
-        outcome: ResultOutcome::Success { output: vec![0xa0] },
+        outcome: ResultOutcome::Success {
+            output: vec![0xa0],
+            data_write_proof: None,
+        },
     })
 }
 
@@ -180,8 +199,8 @@ fn executor_shared_vectors_when_encoded_match_hex_and_round_trip() {
     }
     assert_eq!(
         documents.len(),
-        6,
-        "five messages plus both result branches"
+        7,
+        "five messages, both result branches and a data-write proof"
     );
     assert_eq!(
         message_types,
@@ -275,6 +294,43 @@ fn message_decode_when_field_is_unknown_rejects() {
     assert_eq!(
         ExecutorMessage::decode(&body),
         Err(ExecutorError::InvalidField("unknown field"))
+    );
+}
+
+#[test]
+fn result_with_data_write_proof_when_contract_is_valid_round_trips() {
+    let proof = DataWriteProof {
+        before_size: 4096,
+        before_wal_frames: 0,
+        before_data_version: 7,
+        after_size: 8192,
+        after_wal_frames: 0,
+        after_data_version: 7,
+    };
+    let message = ExecutorMessage::Result(ResultMessage {
+        protocol_version: EXECUTOR_PROTOCOL_VERSION,
+        intent_id: Ulid::from_bytes([7; 16]),
+        outcome: ResultOutcome::Success {
+            output: vec![0xa0],
+            data_write_proof: Some(proof),
+        },
+    });
+    let encoded = message.encode().expect("encode data proof");
+    assert_eq!(ExecutorMessage::decode(&encoded), Ok(message));
+
+    let mut invalid = proof;
+    invalid.after_wal_frames = 1;
+    let message = ExecutorMessage::Result(ResultMessage {
+        protocol_version: EXECUTOR_PROTOCOL_VERSION,
+        intent_id: Ulid::from_bytes([7; 16]),
+        outcome: ResultOutcome::Success {
+            output: vec![0xa0],
+            data_write_proof: Some(invalid),
+        },
+    });
+    assert_eq!(
+        message.encode(),
+        Err(ExecutorError::InvalidField("data_write_proof.wal_frames"))
     );
 }
 

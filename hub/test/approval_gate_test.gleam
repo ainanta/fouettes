@@ -70,6 +70,7 @@ pub fn approval_when_operations_key_writes_ctl_resumes_once_and_completes_test()
     assert accepted.intent.goal_id == "goal-ops"
     assert accepted.intent.deadline == 4_000_000_000_000
     assert accepted.intent.fencing_token > 1
+    assert stored_epoch(store, "web") == accepted.intent.fencing_token
     assert accepted.intent.intent_id != <<7, 0:120>>
     assert accepted.intent.idempotency_key != "rollback-7"
     assert_approval_args(accepted.intent.args, "goal-ops")
@@ -86,6 +87,8 @@ pub fn approval_when_operations_key_writes_ctl_resumes_once_and_completes_test()
         dependencies: pipeline.default_dependencies(),
       )
     assert replayed.intent.intent_id == accepted.intent.intent_id
+    assert replayed.intent.fencing_token == accepted.intent.fencing_token
+    assert stored_epoch(store, "web") == accepted.intent.fencing_token
     assert count_rows(store, "audit WHERE action = 'goal.rollback_approved'")
       == 1
     assert count_rows(store, "twrite_journal") == 2
@@ -105,6 +108,15 @@ pub fn approval_when_operations_key_writes_ctl_resumes_once_and_completes_test()
     let assert Ok(Some(completed)) = approval_store.get(store, "goal-ops")
     assert completed.status == approval_store.Completed
     assert_status(store, "goal-ops", "completed", False, False)
+    let assert Error(approval.StoreError(approval_store.NotAwaiting)) =
+      approval.execute(
+        store,
+        "goal-ops",
+        operations,
+        cbor.encode(cbor.Map([])),
+        fixed_dependencies(19, 400),
+      )
+    assert stored_epoch(store, "web") == accepted.intent.fencing_token
     Nil
   })
 }
@@ -119,6 +131,7 @@ pub fn approval_when_deadline_arrives_commits_unresolved_and_rejects_late_write_
     assert waiting.status == approval_store.AwaitingApproval
 
     let operations = assigned(identity.Operations, "b")
+    let epoch_before_approval = stored_epoch(store, "web")
     let result =
       approval.execute(
         store,
@@ -130,6 +143,7 @@ pub fn approval_when_deadline_arrives_commits_unresolved_and_rejects_late_write_
     assert result == Error(approval.StoreError(approval_store.DeadlineExceeded))
     let assert Ok(Some(expired)) = approval_store.get(store, "goal-timeout")
     assert expired.status == approval_store.FailedUnresolved
+    assert stored_epoch(store, "web") == epoch_before_approval
     assert_status(store, "goal-timeout", "failed-unresolved", False, True)
     assert count_rows(store, "twrite_journal") == 1
     assert count_rows(store, "audit WHERE action = 'goal.rollback_approved'")
@@ -143,6 +157,7 @@ pub fn approval_when_deadline_arrives_commits_unresolved_and_rejects_late_write_
         cbor.encode(cbor.Map([])),
         fixed_dependencies(10, 101),
       )
+    assert stored_epoch(store, "web") == epoch_before_approval
     Nil
   })
 }
@@ -197,19 +212,105 @@ pub fn approval_when_connections_are_concurrent_serializes_one_goal_continuation
           }
         }),
       )
-    let continuation_ids =
+    let continuations =
       list.map(results, fn(result) {
         let assert Ok(accepted) = result
-        accepted.intent.intent_id
+        accepted.intent
       })
+    let continuation_ids =
+      list.map(continuations, fn(continuation) { continuation.intent_id })
     assert list.length(list.unique(continuation_ids)) == 1
     assert count_rows(store, "twrite_journal") == 2
     assert count_rows(store, "audit WHERE action = 'goal.rollback_approved'")
       == 1
     let assert Ok(Some(gate)) = approval_store.get(store, "goal-concurrent")
     assert gate.status == approval_store.Approved
+    let assert Ok(continuation) = list.first(continuations)
     let assert Ok(continuation_id) = list.first(continuation_ids)
     assert gate.continuation_intent_id == Some(continuation_id)
+    assert stored_epoch(store, "web") == continuation.fencing_token
+    assert list.all(continuations, fn(candidate) {
+      candidate.fencing_token == continuation.fencing_token
+    })
+    Nil
+  })
+}
+
+pub fn response_when_second_rollback_requests_gate_preserves_original_and_persists_failure_test() {
+  with_store(fn(store) {
+    register_node(store)
+    append_rollback(store, "goal-shared-gate", 20, 1000)
+    append_rollback(store, "goal-shared-gate", 21, 1000)
+    require_approval(store, 20, 10)
+    let operations = assigned(identity.Operations, "g")
+    let assert Ok(accepted) =
+      approval.execute(
+        store,
+        "goal-shared-gate",
+        operations,
+        cbor.encode(cbor.Map([])),
+        fixed_dependencies(22, 200),
+      )
+    let assert Ok(Some(original_gate)) =
+      approval_store.get(store, "goal-shared-gate")
+
+    require_approval(store, 21, 11)
+    require_approval(store, 20, 12)
+
+    let assert Ok(Some(unchanged_gate)) =
+      approval_store.get(store, "goal-shared-gate")
+    assert unchanged_gate == original_gate
+    assert unchanged_gate.continuation_intent_id
+      == Some(accepted.intent.intent_id)
+    assert count_rows(store, "twrite_journal") == 3
+    assert count_rows(store, "intent_responses") == 2
+    assert count_rows(store, "audit WHERE action = 'goal.rollback_approved'")
+      == 1
+    assert stored_epoch(store, "web") == accepted.intent.fencing_token
+    assert_terminal_failure(store, 21)
+    Nil
+  })
+}
+
+pub fn approval_when_approved_continuation_races_new_write_reopens_same_gate_test() {
+  with_store(fn(store) {
+    register_node(store)
+    append_rollback(store, "goal-reapprove", 30, 1000)
+    require_approval(store, 30, 10)
+    let operations = assigned(identity.Operations, "r")
+    let assert Ok(first) =
+      approval.execute(
+        store,
+        "goal-reapprove",
+        operations,
+        cbor.encode(cbor.Map([])),
+        fixed_dependencies(31, 200),
+      )
+
+    require_approval(store, 31, 300)
+    let assert Ok(Some(reopened)) = approval_store.get(store, "goal-reapprove")
+    assert reopened.status == approval_store.AwaitingApproval
+    assert reopened.original_intent_id == first.intent.intent_id
+    assert reopened.continuation_intent_id == None
+
+    let assert Ok(second) =
+      approval.execute(
+        store,
+        "goal-reapprove",
+        operations,
+        cbor.encode(cbor.Map([])),
+        fixed_dependencies(32, 400),
+      )
+    assert second.intent.intent_id != first.intent.intent_id
+    assert second.intent.fencing_token > first.intent.fencing_token
+    let assert Ok(Some(approved)) = approval_store.get(store, "goal-reapprove")
+    assert approved.original_intent_id == first.intent.intent_id
+    assert approved.continuation_intent_id == Some(second.intent.intent_id)
+    assert stored_epoch(store, "web") == second.intent.fencing_token
+    assert count_rows(store, "twrite_journal") == 3
+    assert count_rows(store, "intent_responses") == 2
+    assert count_rows(store, "audit WHERE action = 'goal.rollback_approved'")
+      == 2
     Nil
   })
 }
@@ -408,7 +509,7 @@ fn fixed_dependencies(
         occurred_at: "2026-11-19T00:00:00.000Z",
       )
     },
-    fencing_token: node_identity.next_fencing_token,
+    fencing_token: node_identity.next_fencing_token_in_transaction,
     sender: agent_channel.in_process_stub,
   )
 }
@@ -496,6 +597,28 @@ fn audit_decoder() -> decode.Decoder(AuditRow) {
   use qid_path <- decode.subfield([3], decode.int)
   use detail <- decode.subfield([4], decode.bit_array)
   decode.success(AuditRow(actor:, severity:, path:, qid_path:, detail:))
+}
+
+fn stored_epoch(store: connection.Store, name: String) -> Int {
+  let assert Ok([epoch]) =
+    sqlight.query(
+      "SELECT fencing_epoch FROM nodes WHERE name = ?",
+      on: connection.connection(store),
+      with: [sqlight.text(name)],
+      expecting: decode.at([0], decode.int),
+    )
+  epoch
+}
+
+fn assert_terminal_failure(store: connection.Store, identifier: Int) -> Nil {
+  let assert Ok(["failure"]) =
+    sqlight.query(
+      "SELECT status FROM intent_responses WHERE intent_id = ?",
+      on: connection.connection(store),
+      with: [sqlight.blob(<<identifier, 0:120>>)],
+      expecting: decode.at([0], decode.string),
+    )
+  Nil
 }
 
 fn count_rows(store: connection.Store, table_and_filter: String) -> Int {

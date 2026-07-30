@@ -8,7 +8,7 @@ mod message;
 pub use frame::{read_frame, write_frame};
 pub use frame::{Frame, FrameError, MAX_FRAME_BODY_LEN};
 pub use message::{
-    validate_registration, ExecutionError, ExecutorError, ExecutorMessage, HealthMessage,
-    HealthStatus, InvokeMessage, ProgressMessage, RegisterMessage, ResultMessage, ResultOutcome,
-    PROTOCOL_VERSION,
+    validate_registration, DataWriteProof, ExecutionError, ExecutorError, ExecutorMessage,
+    HealthMessage, HealthStatus, InvokeMessage, ProgressMessage, RegisterMessage, ResultMessage,
+    ResultOutcome, PROTOCOL_VERSION,
 };

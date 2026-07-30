@@ -1,0 +1,20 @@
+{
+  "description": "Successful data result carries checkpointed before/after states and matching adapter data versions",
+  "message": "result",
+  "decoded": {
+    "protocol_version": 1,
+    "type": "result",
+    "intent_id": "070W3GE1R70W3GE1R70W3GE1R7",
+    "status": "success",
+    "output": {"$bytes": "a0"},
+    "data_write_proof": {
+      "before_size": 4096,
+      "before_wal_frames": 0,
+      "before_data_version": 7,
+      "after_size": 8192,
+      "after_wal_frames": 0,
+      "after_data_version": 7
+    }
+  },
+  "hex": "a6647479706566726573756c74666f757470757441a066737461747573677375636365737369696e74656e745f6964500707070707070707070707070707070770646174615f77726974655f70726f6f66a66a61667465725f73697a651920006b6265666f72655f73697a651910007061667465725f77616c5f6672616d657300716265666f72655f77616c5f6672616d6573007261667465725f646174615f76657273696f6e07736265666f72655f646174615f76657273696f6e077070726f746f636f6c5f76657273696f6e01"
+}

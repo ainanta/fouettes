@@ -101,7 +101,7 @@ pub fn default_dependencies() -> Dependencies {
     conditions: live_conditions,
     context: runtime.standalone,
     target_lock: target_lock.allow,
-    fencing_token: node_identity.fencing_token,
+    fencing_token: node_identity.next_fencing_token,
     journal: journal.append,
     sender: agent_channel.in_process_stub,
   )
@@ -145,7 +145,7 @@ pub fn execute(
               request.body,
               goal_approval.dependencies(
                 dependencies.sender,
-                node_identity.next_fencing_token,
+                node_identity.next_fencing_token_in_transaction,
               ),
             )
             |> result.map_error(ApprovalFailed),

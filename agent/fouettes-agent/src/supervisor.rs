@@ -115,6 +115,19 @@ impl ExecutorSupervisor {
         Ok(Self { routes, workers })
     }
 
+    /// Summary: closes all invocation channels and waits for every worker's cleanup path.
+    /// 关闭全部调用通道并等待每个 worker 完成清理。
+    /// Side effects: drains queued work, terminates children and removes their cgroups.
+    /// 副作用：排空排队工作、终止子进程并移除其 cgroup。
+    pub async fn shutdown(&mut self) {
+        self.routes.clear();
+        for worker in &mut self.workers {
+            if let Err(error) = worker.await {
+                error!(event = "agent.executor.worker.join_failed", %error);
+            }
+        }
+    }
+
     /// Summary: queues one invocation on its configured executor kind.
     /// 将一次调用排入其配置的 executor 种类。
     /// Returns: exactly one definitive outcome; transport and supervision failures become failure outcomes.
@@ -182,6 +195,17 @@ struct ChildProcess {
     messages: mpsc::Receiver<ChildMessage>,
     reader: JoinHandle<()>,
     sandbox: Option<CgroupObservation>,
+    sandbox_config: SandboxConfig,
+}
+
+impl Drop for ChildProcess {
+    fn drop(&mut self) {
+        if let Some(sandbox) = &self.sandbox {
+            if let Err(reason) = sandbox.cleanup_blocking(&self.sandbox_config) {
+                error!(event = "agent.executor.sandbox_cleanup_failed", %reason);
+            }
+        }
+    }
 }
 
 struct SessionFailure {
@@ -612,6 +636,7 @@ async fn spawn_child(
         messages,
         reader,
         sandbox,
+        sandbox_config: sandbox_config.clone(),
     })
 }
 
@@ -816,22 +841,24 @@ mod tests {
         let record = directory.path().join("calls.log");
         let launch = fixture("normal", &record.to_string_lossy(), "fake", "svc.stop");
         let (events, _receiver) = mpsc::unbounded_channel();
-        let supervisor = ExecutorSupervisor::start_test(&settings(vec![launch], 0), events)
+        let mut supervisor = ExecutorSupervisor::start_test(&settings(vec![launch], 0), events)
             .expect("start supervisor");
         let output = vec![0xa1, 0x61, 0x78, 0x01];
         let outcome = invoke(&supervisor, intent(1, "svc.stop", output.clone(), 1_000)).await;
         assert!(matches!(
             outcome,
-            ResultOutcome::Success { output: actual } if actual == output
+            ResultOutcome::Success { output: actual, .. } if actual == output
         ));
         assert_eq!(
-            std::fs::read_to_string(record)
+            std::fs::read_to_string(&record)
                 .expect("invocation record")
                 .lines()
                 .count(),
             1
         );
-        drop(supervisor);
+        supervisor.shutdown().await;
+        let stopped = invoke(&supervisor, intent(100, "svc.stop", vec![0xa0], 1_000)).await;
+        assert_eq!(error_code(stopped), "verb_not_registered");
     }
 
     #[tokio::test]
@@ -870,7 +897,7 @@ mod tests {
         let recovered = invoke(&supervisor, intent(4, "svc.stop", output.clone(), 1_000)).await;
         assert!(matches!(
             recovered,
-            ResultOutcome::Success { output: actual } if actual == output
+            ResultOutcome::Success { output: actual, .. } if actual == output
         ));
         drop(supervisor);
     }

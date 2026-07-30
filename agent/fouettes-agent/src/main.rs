@@ -99,7 +99,7 @@ async fn main() -> ExitCode {
         config.executor.sandbox.helper_path.clone(),
         config.service_timeout,
     );
-    let state_machine = state_machine::StateMachine::new(
+    let mut state_machine = state_machine::StateMachine::new(
         journal,
         snapshot::SqliteBeforeImage::new(
             config.sqlite_sources.clone(),
@@ -133,15 +133,16 @@ async fn main() -> ExitCode {
         }
     };
     info!(event = "agent.started", version = env!("CARGO_PKG_VERSION"));
-    match uplink::run(
+    let runtime_result = uplink::run(
         config,
         tls_config,
         server_name,
         &state_machine,
         event_receiver,
     )
-    .await
-    {
+    .await;
+    state_machine.shutdown().await;
+    match runtime_result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             error!(event = "agent.runtime.failed", error);

@@ -78,6 +78,8 @@ intent = {
 
 每种 executor 只有一个子进程并串行处理 invoke，不同种类各自独立。首帧必须是有界的合法 `register`，其 executor 名称和 verb 列表必须与启动清单完全一致，否则终止实例且绝不发送 invoke。stdout 由独立异步读取任务解码，监管循环不取消半帧读取；stdin/stdout 全部使用非阻塞异步 IO。注册成功后按 verb 白名单路由；健康窗口内未收到合法 `health`、收到 `unhealthy`、非法帧、子进程退出均使当前实例不可用。invoke 使用 Intent 绝对 deadline，超时或实例不可用先发送 TERM，宽限后 KILL，迟到结果不得改判。进行中的调用形成确定失败终态；实例按注册配置退避拉起，预算耗尽后停止该种类并上报 Hub，agent 本身保持运行。
 
+成功 result 的 `data_write_proof` 是 touches_data 工作必需的封闭可选字段，非数据成功不得携带。字段包含写前/写后 `size`、`wal_frames` 与同连接 `data_version`；数据 adapter 还须把当前 `intent_id` 与数据修改同事务写入 `_fouettes_write_attribution`。缺失证明、版本变化、基线或写后实测不匹配均形成确定失败，不生成成功归因。
+
 ---
 
 ## 3. Hub 设计
@@ -216,7 +218,7 @@ received → before-image → executed → result
 
 - `received` 落盘成功才 ACK hub。Agent journal 使用 WAL 与 `synchronous=FULL`；插入提交失败时不返回 ACK，也不执行 Intent。
 - `before-image`：config 类读取当前状态；碰数据类先调快照钩子（见 §6）。进入 `executed` 的提交必须先于 executor 调用，使执行期间崩溃也能被恢复扫描识别。快照或 before-image 捕获失败时不得调用 executor；Agent 以仅有的失败例外边 `received → result(failure)` 持久化确定失败，不伪造 before-image，重复投递与恢复只重报该失败。正常成功路径不允许跳级。
-- 崩溃恢复 = 扫描 journal 寻找断头行。`received` 补 ACK 后继续，`before-image` 从执行前阶段继续；`executed` 无 result 时按 Intent 中持久化的注册表幂等元数据判定：幂等动词安全重放并保存结果，非幂等动词原子迁移到 `uncertain` 终态，之后只能重报、只能由人工动作解除，代码不存在自动清除路径。`result` 与 `uncertain` 均直接重报持久化内容，不再次调用 executor。
+- 崩溃恢复 = 扫描 journal 寻找断头行。`received` 补 ACK 后继续，`before-image` 从执行前阶段继续；`executed` 无 result 时按 Intent 中持久化的注册表幂等元数据判定：非数据幂等动词安全重放并保存结果；数据幂等动词若 `executed` 后中断，因缺少原执行窗口的持久事务证明而进入 `uncertain`，不得自动重放或补造归因；非幂等动词原子迁移到 `uncertain` 终态，之后只能重报、只能由人工动作解除，代码不存在自动清除路径。`result` 与 `uncertain` 均直接重报持久化内容，不再次调用 executor。
 - 恢复扫描写 Agent 本地结构化日志；待 Hub 租约建立后，通过现有 Intent 响应通道上报 ACK/result/failure/uncertain。恢复扫描本身不产生 `rejected`；后者只用于实时准入拒收，不参与崩溃恢复。
 - **有效恰好一次**：`idempotency_key` 唯一约束；相同键必须对应完全相同的规范化 Intent 语义，旧记录缺少可选字段与其显式默认值等价，冲突工作单直接拒绝。重复 Intent 在 `received`/`before-image` 时继续原流程；若 `executed` 的原调用仍在执行则只 ACK 并等待，当前串行 uplink 不会并发进入接收路径，因此实际收到 `executed` 重复即表示原流程已中断，ACK 后走幂等/uncertain 恢复决策而非无限等待。`result` 返回缓存的原始 CBOR 字节，`uncertain` 返回同一终态。除中断恢复明确允许的幂等重放外，这些路径均不额外调用 executor。完全相同的重复投递优先按本节去重；fencing 与 draining 的 `rejected` 仅用于此前未落盘的新工作，不覆盖已持久工作的恢复响应。
 - **执行失败终态**：executor 返回的 `result.status = "failure"`、invoke 超时、子进程异常退出、health 失败及不可用实例都形成带稳定 `error.code` 和非机密 `error.message` 的确定失败；执行前快照失败使用同一 failure 响应，但不进入 `executed`。Agent journal 仍以 `result` 表示已形成确定终态，并通过独立错误字段区分成功与失败；成功保留原始输出字节，失败不伪造输出。失败缓存按原响应重报且不自动重试，Hub 以 `status = "failure"` 持久化，既不当作成功，也不触发 `uncertain` 的 emergency 审计。Agent 自身在 `executed` 后崩溃的恢复规则不变：幂等工作安全重放，非幂等工作进入 `uncertain`。
@@ -224,7 +226,7 @@ received → before-image → executed → result
 
 ### 5.2 Fencing
 
-agent 持久化单行表 `fencing(epoch)`，记录最近准入的新 Intent token；收到的 token ≤ 持久化值即拒收并原路返回 `rejected(reason)`，不落盘也不执行。token > 持久化值时，epoch 提升与 `journal received` 插入必须在同一 SQLite 事务提交，任一步失败两者都不得生效。旧库升级时从既有 Intent 的最大 token 初始化该值，避免升级后重新准入延迟工作。hub 判定节点死亡后，身份层下发新 epoch 基线；旧积压 intent 延迟到达视为来自已失效会话的 intent。严格 `<=` 意味着同一 epoch 只准入一个新幂等键，完全重复投递仍按 §5.1 去重。
+agent 持久化单行表 `fencing(epoch)`，记录最近准入的新 Intent token；收到的 token ≤ 持久化值即拒收并原路返回 `rejected(reason)`，不落盘也不执行。token > 持久化值时，epoch 提升与 `journal received` 插入必须在同一 SQLite 事务提交，任一步失败两者都不得生效。旧库升级时从既有 Intent 的最大 token 初始化该值，避免升级后重新准入延迟工作。Hub 为每个新 Intent 分配并持久化严格递增的 fencing token，不得把当前 epoch 重复用于多个新工作；分配后即使后续失败留下空洞也保持安全。hub 判定节点死亡后，身份层下发新 epoch 基线；旧积压 intent 延迟到达视为来自已失效会话的 intent。严格 `<=` 意味着同一 epoch 只准入一个新幂等键，完全重复投递仍按 §5.1 去重。
 
 重连收到 lease grant 后，以 `max(local, hub_epoch - 1)` 校准本地下界且绝不回退：Hub epoch 是当前首个可准入 token，其前驱是兼容严格 `<=` 的最大安全持久值。校准持久化成功后才离开 draining 并接收新工作。
 
@@ -238,7 +240,7 @@ agent 持久化单行表 `fencing(epoch)`，记录最近准入的新 Intent toke
 
 这些能力的依赖只有 agent 二进制 + journal + quarantine；代码量控制在单次审计可逐行审查的规模。代价是它们不经过签名注册表，以“规模小 + 版本审计”作为兜底——hub 断链时仍具备回滚能力，该代价可接受。五个名称是编译期封闭表，全部按幂等能力声明；Agent 拒绝把同名 verb 路由给 executor，Hub 拒绝同名注册，Intent 携带的幂等标志与表不一致时拒绝准入。
 
-内置参数采用封闭确定性 CBOR map：service-stop/start 的 target 是 `.service` 单元名且 args 为空 map；config-restore 的 target 是绝对配置路径，args 为 `{"source_key": text}`，来源 journal 行必须已有 before-image 且 target 相同；quarantine-restore 的 target 是绝对恢复路径，args 为 `{"service": text, "snapshot_id": text}`；snapshot-replace 在此基础上增加 `unit` 字段。两种 SQLite 恢复快照均接受仅由 Hub 批准 continuation 添加的可选 `approval: {"goal_id": text, "qid_path": uint}`；`qid_path` 必须等于该 goal 的 `/goal/<id>/ctl/approve-rollback` 路径哈希。初始执行不得携带该字段，Agent 对匹配证据也仍须重新对账。快照路径固定为 `quarantine/snapshots/<svc>/<ULID>.db`，ULID 必须为规范大写形式，来源必须是普通非符号链接文件。配置与快照恢复均通过同目录临时文件、同步、rename 与父目录同步完成原子替换。
+内置参数采用封闭确定性 CBOR map：service-stop/start 的 target 是 `.service` 单元名且 args 为空 map；config-restore 的 target 是绝对配置路径，args 为 `{"source_key": text}`，来源 journal 行必须已有 before-image 且 target 相同，配置镜像固定为 `{"config": bytes}`，目标原本不存在时使用 `{"config": null}`，旧空 map 不予解释；quarantine-restore 的 target 是绝对恢复路径或与服务相同的 `/svc/<svc>` 路由，args 为 `{"service": text, "snapshot_id": text}`；snapshot-replace 在此基础上增加 `unit` 字段。路由形式由 Agent 从本地配置解析实际源路径，不下发宿主机源路径；绝对路径也必须与该配置一致。两种 SQLite 恢复快照均接受仅由 Hub 批准 continuation 添加的可选 `approval: {"goal_id": text, "qid_path": uint}`；`qid_path` 必须等于该 goal 的 `/goal/<id>/ctl/approve-rollback` 路径哈希。初始执行不得携带该字段，Agent 对匹配证据也仍须重新对账。快照路径固定为 `quarantine/snapshots/<svc>/<ULID>.db`，ULID 必须为规范大写形式，来源必须是普通非符号链接文件。配置与快照恢复均通过同目录临时文件、同步、rename 与父目录同步完成原子替换；替换前保留 uid/gid 和权限位，无法保留属主时失败而非返回不可访问的成功结果。
 
 服务控制采用无 shell 的 systemctl 子进程。普通 Agent 通过非交互 sudo 调用同二进制固定 `--service-control` 入口，helper 仅接受 stop/start、严格服务单元名和超时，不接收任意程序或参数；具体权限与超时边界见 `docs/adr/0003-builtin-rollback.md`。snapshot-replace 在快照预检通过后执行停止、替换、启动，替换失败后仍尝试启动，result 记录实际停机毫秒数。
 
@@ -248,7 +250,7 @@ agent 持久化单行表 `fencing(epoch)`，记录最近准入的新 Intent toke
 
 MVP：专用低权限用户 + cgroup v2，第一行代码起非 root。seccomp/Landlock 进 M2；Windows Job Objects 进 M3（Windows 节点本身 M0 不进，Job Objects 是 Windows 执行面加固，随 Windows 一起走）。
 
-普通 Agent 固定以 `fouettes-agent` 非 root 系统用户运行，有效 UID 为 0 时拒绝进入配置与 journal 路径。Executor 固定以独立的 `fouettes-exec` 用户运行，账号 UID/GID 为 0 时 helper 拒绝启动；生产启动只能经过 root 所有的同二进制 `--sandbox-helper` 固定入口，由最小 sudoers 规则授权。helper 仅接收沙箱参数与 literal program/args，不提供通用特权命令，清除附加组后完成 setgid/setuid 与 `no_new_privs`。固定 `--sandbox-cleanup` 入口只负责向该 Executor 的 `cgroup.kill` 写入并等待清空；失败与正常关闭都执行整体清理，确保后代不能脱离监管或阻断重启。清理失败形成 `sandbox_cleanup_failed` 并进入既有失败与重启预算路径，不得当作正常停止。安装与权限模型见 `docs/adr/0002-executor-sandbox.md`。
+普通 Agent 固定以 `fouettes-agent` 非 root 系统用户运行，有效 UID 为 0 时拒绝进入配置与 journal 路径。Executor 固定以独立的 `fouettes-exec` 用户运行，账号 UID/GID 为 0 时 helper 拒绝启动；生产启动只能经过 root 所有的同二进制 `--sandbox-helper` 固定入口，由最小 sudoers 规则授权。helper 仅接收沙箱参数与 literal program/args，不提供通用特权命令，清除附加组后完成 setgid/setuid 与 `no_new_privs`。固定 `--sandbox-cleanup` 入口只负责向该 Executor 的 `cgroup.kill` 写入并等待清空；正常退出显式关闭并等待 worker 清理，异常中止由子进程 guard 同步调用同一固定入口兜底；失败与正常关闭都执行整体清理，确保后代不能脱离监管或阻断重启。清理失败形成 `sandbox_cleanup_failed` 并进入既有失败与重启预算路径，不得当作正常停止。安装与权限模型见 `docs/adr/0002-executor-sandbox.md`。
 
 每种 Executor 使用独立 cgroup v2，CPU、内存、PID 限额均有集中默认值且必须为正。`memory.oom.group=1` 使内存超限由内核终止；Agent 观测 `memory.events.oom_kill` 增量，将调用形成 `executor_oom_killed` 确定失败，记录结构化日志并通过既有 uplink 上报 `oom_killed` 事件，重启预算仍按原规则生效。
 
@@ -269,13 +271,13 @@ snapshot_id + 对账基线写 journal before-image 行
 
 快照由 Agent 直接使用 rusqlite 的 `VACUUM INTO` 生成，选型与崩溃边界见 `docs/adr/0004-sqlite-snapshot-hook.md`。checkpoint 返回的 busy、WAL 帧数与已 checkpoint 帧数必须全部为零，否则不得开始 `VACUUM INTO`。目标服务名从 `/svc/<svc>` 取得，源文件仅从 Agent 本地 `FOUETTES_AGENT_SQLITE_SOURCES` 映射读取，并以 no-follow 方式打开。
 
-`VACUUM INTO` 只写服务目录内的隐藏临时文件；完成后设置 `0600`、同步文件，再以不覆盖既有文件的硬链接发布为 `<ULID>.db`，删除临时名并同步目录。`snapshots/` 与服务目录必须为 `0700`；quarantine 根目录保留供两个独立系统身份定位各自子目录的遍历权限，但快照树只对 Agent 可写。快照 ID 使用注入时钟与随机源生成的规范大写 ULID。
+`VACUUM INTO` 只写服务目录内的隐藏临时文件；完成后先以 `wal_checkpoint(PASSIVE)` 复核生成期间没有并发 WAL 写入，再设置 `0600`、同步文件，以不覆盖既有文件的硬链接发布为 `<ULID>.db`，删除临时名并同步目录。`snapshots/` 与服务目录必须为 `0700`；quarantine 根目录保留供两个独立系统身份定位各自子目录的遍历权限，但快照树只对 Agent 可写。快照 ID 使用注入时钟与随机源生成的规范大写 ULID。
 
-数据类 before-image 是封闭确定性 CBOR map：`{"snapshot_id": text, "size": uint, "wal_frames": uint}`；`size` 是快照完成后的源主库字节数，`wal_frames` 来自成功 TRUNCATE 的返回值，因而基线为零。非数据类沿用空 CBOR map。快照已发布而 journal 尚未提交时发生崩溃，恢复会生成新 ID；未引用文件由 retention 清理，绝不把未落 journal 的快照冒充 before-image。快照前通过磁盘空间检查接口读取 quarantine 所在卷可用空间，低水位阈值与拒绝逻辑由 retention 模块实现。
+数据类 before-image 是封闭确定性 CBOR map：`{"snapshot_id": text, "size": uint, "wal_frames": uint}`；`size` 是快照完成后的源主库字节数，`wal_frames` 来自成功 TRUNCATE 的返回值，因而基线为零。服务路由的非数据类沿用空 CBOR map；绝对文件 target 的配置类保存 `{"config": bytes}`。快照已发布而 journal 尚未提交时发生崩溃，恢复会生成新 ID；未引用文件由 retention 清理，绝不把未落 journal 的快照冒充 before-image。快照前通过磁盘空间检查接口读取 quarantine 所在卷可用空间，低水位阈值与拒绝逻辑由 retention 模块实现。
 
 ### 6.2 回滚
 
-回滚执行前必须先完成 §6.3 对账；目标必须与服务对应的本地 SQLite 源一致。`snapshot-replace` 在闸门放行后依次停止服务 → 快照原子替换 → 启动服务；`quarantine-restore` 使用同一闸门，任何其他恢复路径不得绕开对账。停机时长如实记入 result。逆操作已在注册表声明（§3.2 `inverse` NOT NULL）。
+回滚执行前必须先完成 §6.3 对账；目标必须与服务对应的本地 SQLite 源一致。对账放行后、任何服务或文件修改前，Agent 复核源状态并以 `BEGIN IMMEDIATE` 持有写锁直至 rename 完成；锁等待、状态或 data version 变化均失败关闭，并发写入必须重新批准。`snapshot-replace` 随后依次停止服务 → 快照原子替换 → 启动服务；`quarantine-restore` 使用同一闸门，任何其他恢复路径不得绕开对账。停机时长如实记入 result。逆操作已在注册表声明（§3.2 `inverse` NOT NULL）。
 
 ### 6.3 人工写入检测（MVP 基础版）
 
@@ -283,7 +285,7 @@ snapshot_id + 对账基线写 journal before-image 行
 
 **为什么 MVP 用基础版不用 hash**：hash 路线依赖“checkpoint(TRUNCATE) 后主文件字节确定性”，而这受 SQLite 页空闲列表布局影响，未经实测不能保证。基础版的误报方向是安全的——它只可能错误拦截回滚，不可能错误覆盖人工数据；配合本节归因规则，基础版足以支撑 M0。hash 升级明确为 M1 增强项，届时完成字节确定性实测。
 
-**归因规则**：数据服务的所有写必须走 adapter 动词，journal 有账；**账外任何文件变化都算人工写入**。adapter 合同硬性条款：无 verb 之外的写路径，由合同 + 评审 + probe 周期性对账巡检三重 enforcement 保证。误报方向安全——宁可错误拦截，不可错误覆盖数据。
+**归因规则**：数据服务的所有写必须走 adapter 动词，journal 有账；**账外任何文件变化都算人工写入**。adapter 合同硬性条款：无 verb 之外的写路径，由合同 + 评审 + probe 周期性对账巡检三重 enforcement 保证。误报方向安全——宁可错误拦截，不可错误覆盖数据。每个成功数据调用必须提交同事务 Intent 标记，并提供写前/写后 checkpoint 状态与同连接 data version；写前状态须等于快照基线，Agent 写后实测须等于 adapter 证明，两个 data version 相等才表示窗口内没有额外连接提交。缺少标记、缺少证明、版本变化或状态不匹配均不得形成成功归因；data version 不作为跨连接或全局提交计数。
 
 数据类 before-image 与成功写后状态都写入带单调序号的 journal 对账事件；写后状态在成功执行后重新完成 `checkpoint(TRUNCATE)` 再测量，并与原始 result 字节在同一事务中提交。对账从指定快照事件之后选取同一服务的成功写，以最后一笔写后状态为预期，没有后续写时使用快照基线；执行失败、`uncertain` 及写后测量失败均不形成成功归因。写后测量失败不得缓存成功结果，对账证据缺失或当前状态测量失败不得判为 `clean`。基础版的 size/WAL 相等不证明字节一致，等长内容变化与 SQLite 页空闲列表布局属于其检测边界。
 
@@ -295,7 +297,7 @@ snapshot_id + 对账基线写 journal before-image 行
 - 通知双通道：MCP MRTR（`input_required`）+ CLI/9P 常态可达。MRTR 只是通知载体，批准动作始终是同一把密钥对同一个 qid 的同一次鉴权。
 - 人员到 deadline 未批 → goal 标记为 `failed-unresolved`，**永不自动回滚滚过人工数据**。
 
-Agent 以既有 `failure` 响应的 `human_approval_required` 稳定错误码打开闸门，不新增协议消息。批准后 Hub 在同一 `BEGIN IMMEDIATE` goal 事务中完成状态迁移、批准审计、QID 递增和 continuation journal；continuation 使用新的 `intent_id`、幂等键与严格递增的 fencing token，保留原 deadline，并经现有 Intent 通道异步发送。重复批准复用同一 continuation；已批准或已完成状态不会被 deadline 扫描改判。原失败 Intent 永远重报缓存失败，不得借批准重放原工作。
+Agent 以既有 `failure` 响应的 `human_approval_required` 稳定错误码打开闸门，不新增协议消息。一个 goal 同时至多有一个自动审批闸门；同一 original Intent 重放幂等，后续不同 original Intent 的同类失败响应仍须持久化；除当前已批准 continuation 因新并发写入可重开同一闸门外，不得覆盖或改变既有闸门，也不得产生第二个并行 continuation，该响应本身保持 `human_approval_required`。批准后 Hub 在同一 `BEGIN IMMEDIATE` goal 事务中完成 fencing token 分配、continuation 构造、状态迁移、批准审计、QID 递增和 continuation journal；continuation 使用新的 `intent_id`、幂等键与严格递增的 fencing token，保留原 deadline，并经现有 Intent 通道异步发送。重复批准复用同一 continuation 且不再次分配 token；已完成、失败终态与超时批准均不分配 token。已批准或已完成状态不会被 deadline 扫描改判。原失败 Intent 永远重报缓存失败，不得借批准重放原工作。
 
 ### 6.5 快照 retention
 

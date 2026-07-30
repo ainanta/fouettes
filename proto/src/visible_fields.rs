@@ -74,13 +74,25 @@ pub const EXECUTOR_PROGRESS_VISIBLE_FIELDS: [&str; 5] = [
 
 /// Summary: union of success and failure fields visible in executor results.
 /// executor 结果中成功与失败可见字段的并集。
-pub const EXECUTOR_RESULT_VISIBLE_FIELDS: [&str; 6] = [
+pub const EXECUTOR_RESULT_VISIBLE_FIELDS: [&str; 7] = [
     "protocol_version",
     "type",
     "intent_id",
     "status",
     "output",
     "error",
+    "data_write_proof",
+];
+
+/// Summary: non-secret SQLite transaction evidence fields visible in successful data results.
+/// 成功数据结果中可见的非机密 SQLite 事务证据字段。
+pub const EXECUTOR_DATA_WRITE_PROOF_VISIBLE_FIELDS: [&str; 6] = [
+    "before_size",
+    "before_wal_frames",
+    "before_data_version",
+    "after_size",
+    "after_wal_frames",
+    "after_data_version",
 ];
 
 /// Summary: structured error fields visible inside a failed executor result.
@@ -112,6 +124,7 @@ pub fn is_field_visible(object: &str, field: &str) -> bool {
         "executor_invoke" => EXECUTOR_INVOKE_VISIBLE_FIELDS.contains(&field),
         "executor_progress" => EXECUTOR_PROGRESS_VISIBLE_FIELDS.contains(&field),
         "executor_result" => EXECUTOR_RESULT_VISIBLE_FIELDS.contains(&field),
+        "executor_data_write_proof" => EXECUTOR_DATA_WRITE_PROOF_VISIBLE_FIELDS.contains(&field),
         "executor_error" => EXECUTOR_ERROR_VISIBLE_FIELDS.contains(&field),
         "execution_error" => EXECUTION_ERROR_VISIBLE_FIELDS.contains(&field),
         "executor_health" => EXECUTOR_HEALTH_VISIBLE_FIELDS.contains(&field),
@@ -139,6 +152,10 @@ mod tests {
             ("executor_invoke", &EXECUTOR_INVOKE_VISIBLE_FIELDS[..]),
             ("executor_progress", &EXECUTOR_PROGRESS_VISIBLE_FIELDS[..]),
             ("executor_result", &EXECUTOR_RESULT_VISIBLE_FIELDS[..]),
+            (
+                "executor_data_write_proof",
+                &EXECUTOR_DATA_WRITE_PROOF_VISIBLE_FIELDS[..],
+            ),
             ("executor_error", &EXECUTOR_ERROR_VISIBLE_FIELDS[..]),
             ("execution_error", &EXECUTION_ERROR_VISIBLE_FIELDS[..]),
             ("executor_health", &EXECUTOR_HEALTH_VISIBLE_FIELDS[..]),

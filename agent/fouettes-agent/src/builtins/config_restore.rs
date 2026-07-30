@@ -1,7 +1,7 @@
 //! Atomic configuration restoration from a prior Agent journal before-image.
 //! 从先前 Agent journal before-image 原子恢复配置。
 
-use fouettes_proto::{Intent, ResultOutcome};
+use fouettes_proto::{decode, Intent, ResultOutcome, Value};
 
 use super::quarantine_restore::atomic_write;
 use super::{boolean_field, decode_args, failure, required_text, success, target_path};
@@ -56,5 +56,46 @@ fn restore(journal: &Journal, intent: &Intent) -> Result<(), fouettes_proto::Exe
             "source journal row has no durable before-image",
         )
     })?;
-    atomic_write(target, &image, "config_restore_failed")
+    match decode_config_image(&image)? {
+        Some(contents) => atomic_write(target, &contents, "config_restore_failed"),
+        None => remove_config(target),
+    }
+}
+
+fn remove_config(target: &std::path::Path) -> Result<(), fouettes_proto::ExecutionError> {
+    let failure = || super::failure("config_restore_failed", "configuration removal failed");
+    match std::fs::symlink_metadata(target) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            std::fs::remove_file(target).map_err(|_| failure())?;
+            let parent = target.parent().ok_or_else(failure)?;
+            std::fs::File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|_| failure())
+        }
+        Ok(_) => Err(super::failure(
+            "invalid_target",
+            "configuration removal target must be a regular file",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(failure()),
+    }
+}
+
+fn decode_config_image(image: &[u8]) -> Result<Option<Vec<u8>>, fouettes_proto::ExecutionError> {
+    let invalid = || {
+        failure(
+            "before_image_invalid",
+            "source before-image is not a typed configuration image",
+        )
+    };
+    let Ok(Value::Map(entries)) = decode(image) else {
+        return Err(invalid());
+    };
+    match entries.as_slice() {
+        [(Value::Text(name), Value::Bytes(contents))] if name == "config" => {
+            Ok(Some(contents.clone()))
+        }
+        [(Value::Text(name), Value::Null)] if name == "config" => Ok(None),
+        _ => Err(invalid()),
+    }
 }

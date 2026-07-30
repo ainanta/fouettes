@@ -57,8 +57,37 @@ impl CgroupObservation {
         if !self.path.exists() {
             return Ok(());
         }
-        let mut command = tokio::process::Command::new(&config.sudo_path);
-        let status = command
+        let status = tokio::process::Command::from(self.cleanup_command(config))
+            .status()
+            .await
+            .map_err(|error| format!("sandbox cleanup helper failed to start: {error}"))?;
+        if !status.success() {
+            return Err("sandbox cleanup helper rejected the cgroup cleanup".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Summary: runs the same fixed cleanup helper when an aborted worker cannot await.
+    /// 被中止的 worker 无法等待时运行同一固定清理 helper。
+    /// WARN: this is a blocking last-resort Drop path; normal shutdown must use `cleanup`.
+    /// 这是 Drop 最后防线中的阻塞路径；正常关闭必须使用 cleanup。
+    pub(crate) fn cleanup_blocking(&self, config: &SandboxConfig) -> Result<(), String> {
+        if !self.path.exists() {
+            return Ok(());
+        }
+        let status = self
+            .cleanup_command(config)
+            .status()
+            .map_err(|error| format!("sandbox cleanup helper failed to start: {error}"))?;
+        if !status.success() {
+            return Err("sandbox cleanup helper rejected the cgroup cleanup".to_owned());
+        }
+        Ok(())
+    }
+
+    fn cleanup_command(&self, config: &SandboxConfig) -> Command {
+        let mut command = Command::new(&config.sudo_path);
+        command
             .arg("--non-interactive")
             .arg("--")
             .arg(&config.helper_path)
@@ -69,14 +98,8 @@ impl CgroupObservation {
             .arg(&self.component)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await
-            .map_err(|error| format!("sandbox cleanup helper failed to start: {error}"))?;
-        if !status.success() {
-            return Err("sandbox cleanup helper rejected the cgroup cleanup".to_owned());
-        }
-        Ok(())
+            .stderr(std::process::Stdio::null());
+        command
     }
 }
 

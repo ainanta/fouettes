@@ -1,5 +1,7 @@
 -- NOTE: approval state is mutable goal bookkeeping; audit and Intent journals remain append-only.
+-- One goal has at most one automatic gate; only its latest approved continuation may reopen it.
 -- 批准状态是可变 goal 台账；审计与 Intent journal 仍保持只增。
+-- 一个 goal 至多有一个自动闸门；仅最新已批准 continuation 可因新写入重开它。
 CREATE TABLE goal_approvals (
   goal_id                TEXT PRIMARY KEY,
   original_intent_id     BLOB NOT NULL UNIQUE CHECK(length(original_intent_id) = 16),

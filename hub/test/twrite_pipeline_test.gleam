@@ -256,7 +256,7 @@ pub fn execute_when_registered_verb_touches_data_marks_outbound_intent_test() {
   })
 }
 
-pub fn execute_when_identity_layer_supplies_epoch_encodes_current_token_test() {
+pub fn execute_when_identity_layer_allocates_strictly_increasing_tokens_test() {
   with_store(fn(store) {
     reset_trace()
     register_verb(store, "svc.stop", <<0xA0>>, "true")
@@ -265,14 +265,26 @@ pub fn execute_when_identity_layer_supplies_epoch_encodes_current_token_test() {
     let dependencies =
       pipeline.Dependencies(
         ..default_dependencies(),
-        fencing_token: node_identity.fencing_token,
+        fencing_token: node_identity.next_fencing_token,
       )
     let assert Ok(accepted) =
       execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
-    assert accepted.intent.fencing_token == 2
-    let assert [encoded] = sent_messages()
-    let assert Ok(decoded) = intent.decode(encoded)
-    assert decoded.fencing_token == 2
+    assert accepted.intent.fencing_token == 3
+    let second_dependencies =
+      pipeline.Dependencies(..dependencies, context: fn(_, _) {
+        runtime.IntentContext(
+          ..fixed_context_with_id(<<9:128>>),
+          idempotency_key: "second-fixed-idempotency-key",
+        )
+      })
+    let assert Ok(next) =
+      execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, second_dependencies)
+    assert next.intent.fencing_token == 4
+    let encoded = sent_messages()
+    assert list.length(encoded) == 2
+    let assert Ok(first_decoded) = list.first(encoded)
+    let assert Ok(first_decoded) = intent.decode(first_decoded)
+    assert first_decoded.fencing_token == 3
   })
 }
 
@@ -284,7 +296,7 @@ pub fn execute_when_lease_is_expired_fences_and_does_not_journal_test() {
     let dependencies =
       pipeline.Dependencies(
         ..default_dependencies(),
-        fencing_token: node_identity.fencing_token,
+        fencing_token: node_identity.next_fencing_token,
       )
     let result = execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
     assert result

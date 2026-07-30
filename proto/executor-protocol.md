@@ -69,7 +69,17 @@ successful-result = {
   type: "result",
   intent_id: bytes .size 16,
   status: "success",
-  output: bytes
+  output: bytes,
+  ? data_write_proof: data-write-proof
+}
+
+data-write-proof = {
+  before_size: uint,
+  before_wal_frames: 0,
+  before_data_version: uint,
+  after_size: uint,
+  after_wal_frames: 0,
+  after_data_version: uint
 }
 
 failed-result = {
@@ -116,7 +126,8 @@ health = {
 
 ### 3.4 `result`（executor → agent）
 
-- 成功时 `status = "success"`，必须且只能携带 `output`。`output` 是动词结果的原始 CBOR 字节，可为空字节串。
+- 成功时 `status = "success"`，必须携带 `output`，可携带 `data_write_proof`；touches_data 成功必须携带证明，非数据成功不得携带。`output` 是动词结果的原始 CBOR 字节，可为空字节串。
+- `data_write_proof` 的写前/写后状态均在完整 `wal_checkpoint(TRUNCATE)` 后测量，WAL 帧数固定为零。adapter 在同一连接读取两个 data version；二者相等才表示该窗口没有其他连接提交。写前 `(size, wal_frames)` 必须等于 Agent 快照基线，写后状态必须等于 Agent 写后实测。adapter 还必须将当前 16 字节 `intent_id` 与数据修改在同一事务写入 `_fouettes_write_attribution(intent_id)`；Agent 对标记和全部证明字段重新校验，缺失或不一致不形成成功归因。
 - 失败时 `status = "failure"`，必须且只能携带 `error`；`error.code` 非空，`error.message` 可为空。
 - `code` 与 `message` 是非机密结构化诊断，不得包含凭据、密钥材料、受保护配置或其他秘密。
 - `result` 只表示 executor 已报告的执行终态；agent 是否接受、如何持久化或如何上报由 agent 的 journal 语义决定。
@@ -155,7 +166,8 @@ health = {
 | `register.json` | 合法注册握手 |
 | `invoke.json` | 带 opaque 参数与绝对 deadline 的调用 |
 | `progress.json` | 百分比进度 |
-| `result-success.json` | 成功结果 |
+| `result-success.json` | 非数据成功结果 |
+| `result-data-write-proof.json` | 带 SQLite 事务证明的数据成功结果 |
 | `result-failure.json` | 结构化执行失败 |
 | `health.json` | 健康上报 |
 

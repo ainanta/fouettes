@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -332,8 +333,12 @@ async fn config_restore_when_source_exists_atomically_restores_and_journals() {
     journal
         .insert_received(&source, 1)
         .expect("source received");
+    let before_image = encode(&Value::Map(vec![(
+        Value::Text("config".to_owned()),
+        Value::Bytes(b"original".to_vec()),
+    )]));
     journal
-        .record_before_image("source", b"original", 2)
+        .record_before_image("source", &before_image, 2)
         .expect("source image");
     let work = intent(
         "config-restore",
@@ -345,6 +350,106 @@ async fn config_restore_when_source_exists_atomically_restores_and_journals() {
     let response = execute(&harness, &work).await;
     assert_success(&harness, &work, &response);
     assert_eq!(fs::read(target).expect("restored config"), b"original");
+}
+
+#[tokio::test]
+async fn config_restore_when_source_image_is_absence_removes_regular_target() {
+    let harness = harness();
+    let target = harness.directory.path().join("service.conf");
+    fs::write(&target, "current").expect("current config");
+    let source = intent(
+        "config-write",
+        "absent-source",
+        1,
+        target.to_str().expect("UTF-8"),
+        empty_args(),
+    );
+    let journal = Journal::open(&harness.journal_path).expect("source journal");
+    journal
+        .insert_received(&source, 1)
+        .expect("source received");
+    let before_image = encode(&Value::Map(vec![(
+        Value::Text("config".to_owned()),
+        Value::Null,
+    )]));
+    journal
+        .record_before_image("absent-source", &before_image, 2)
+        .expect("absence image");
+    let work = intent(
+        "config-restore",
+        "restore-absence",
+        2,
+        target.to_str().expect("UTF-8"),
+        args(&[("source_key", "absent-source")]),
+    );
+    let response = execute(&harness, &work).await;
+    assert_success(&harness, &work, &response);
+    assert!(!target.exists());
+}
+
+#[tokio::test]
+async fn config_restore_when_destination_is_missing_recreates_original_file() {
+    let harness = harness();
+    let target = harness.directory.path().join("service.conf");
+    let source = intent(
+        "config-write",
+        "source",
+        1,
+        target.to_str().expect("UTF-8"),
+        empty_args(),
+    );
+    let journal = Journal::open(&harness.journal_path).expect("source journal");
+    journal
+        .insert_received(&source, 1)
+        .expect("source received");
+    let before_image = encode(&Value::Map(vec![(
+        Value::Text("config".to_owned()),
+        Value::Bytes(b"original".to_vec()),
+    )]));
+    journal
+        .record_before_image("source", &before_image, 2)
+        .expect("source image");
+    let work = intent(
+        "config-restore",
+        "restore",
+        2,
+        target.to_str().expect("UTF-8"),
+        args(&[("source_key", "source")]),
+    );
+    let response = execute(&harness, &work).await;
+    assert_success(&harness, &work, &response);
+    assert_eq!(fs::read(target).expect("recreated config"), b"original");
+}
+
+#[tokio::test]
+async fn config_restore_when_legacy_empty_marker_is_selected_preserves_target() {
+    let harness = harness();
+    let target = harness.directory.path().join("service.conf");
+    fs::write(&target, "current").expect("current config");
+    let source = intent(
+        "config-write",
+        "source",
+        1,
+        target.to_str().expect("UTF-8"),
+        empty_args(),
+    );
+    let journal = Journal::open(&harness.journal_path).expect("source journal");
+    journal
+        .insert_received(&source, 1)
+        .expect("source received");
+    journal
+        .record_before_image("source", &[0xa0], 2)
+        .expect("legacy image");
+    let work = intent(
+        "config-restore",
+        "restore",
+        2,
+        target.to_str().expect("UTF-8"),
+        args(&[("source_key", "source")]),
+    );
+    let response = execute(&harness, &work).await;
+    assert_failure(&harness, &work, &response, "before_image_invalid");
+    assert_eq!(fs::read(target).expect("unchanged config"), b"current");
 }
 
 #[tokio::test]
@@ -418,7 +523,7 @@ async fn quarantine_restore_when_snapshot_exists_replaces_target_and_journals() 
         "quarantine-restore",
         "restore",
         2,
-        target.to_str().expect("UTF-8"),
+        "/svc/web",
         snapshot_args(),
     );
     let response = execute(&harness, &work).await;
@@ -491,13 +596,8 @@ async fn snapshot_replace_when_snapshot_exists_stops_replaces_starts_and_journal
     let harness = harness();
     let target = harness.directory.path().join("data/service.db");
     prepare_snapshot_rollback(&harness, &target);
-    let work = intent(
-        "snapshot-replace",
-        "replace",
-        2,
-        target.to_str().expect("UTF-8"),
-        replace_args(),
-    );
+    let original_metadata = fs::metadata(&target).expect("original metadata");
+    let work = intent("snapshot-replace", "replace", 2, "/svc/web", replace_args());
     let response = execute(&harness, &work).await;
     assert_success(&harness, &work, &response);
     let IntentResponse::Result { result, .. } = &response else {
@@ -511,6 +611,13 @@ async fn snapshot_replace_when_snapshot_exists_stops_replaces_starts_and_journal
         )])
     );
     assert_eq!(database_values(&target), ["snapshot"]);
+    let restored_metadata = fs::metadata(&target).expect("restored metadata");
+    assert_eq!(restored_metadata.uid(), original_metadata.uid());
+    assert_eq!(restored_metadata.gid(), original_metadata.gid());
+    assert_eq!(
+        restored_metadata.permissions().mode(),
+        original_metadata.permissions().mode()
+    );
     assert_eq!(
         harness.services.calls.borrow().as_slice(),
         ["stop:web.service", "start:web.service"]

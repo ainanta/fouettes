@@ -119,6 +119,40 @@ pub struct ExecutionError {
     pub message: String,
 }
 
+/// Summary: transaction-level evidence for one successful SQLite data invocation.
+/// 一次成功 SQLite 数据调用的事务级证据。
+/// Invariants: both states are measured after complete TRUNCATE checkpoints on the adapter connection;
+/// equal data versions prove that no other connection committed between those measurements.
+/// 两个状态均在 adapter 连接完整 TRUNCATE checkpoint 后测量；
+/// data version 相等证明两次测量之间没有其他连接提交。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataWriteProof {
+    /// Source main-file size before the adapter transaction. adapter 事务前的源主库大小。
+    pub before_size: u64,
+    /// Remaining WAL frames before the transaction, always zero. 事务前剩余 WAL 帧数，必须为零。
+    pub before_wal_frames: u64,
+    /// Adapter connection data version before its transaction. adapter 事务前的连接 data version。
+    pub before_data_version: u64,
+    /// Source main-file size after the adapter transaction. adapter 事务后的源主库大小。
+    pub after_size: u64,
+    /// Remaining WAL frames after the transaction, always zero. 事务后剩余 WAL 帧数，必须为零。
+    pub after_wal_frames: u64,
+    /// Adapter connection data version after its transaction. adapter 事务后的连接 data version。
+    pub after_data_version: u64,
+}
+
+impl DataWriteProof {
+    fn validate(&self) -> Result<(), ExecutorError> {
+        if self.before_wal_frames != 0 || self.after_wal_frames != 0 {
+            return Err(ExecutorError::InvalidField("data_write_proof.wal_frames"));
+        }
+        if self.before_data_version == 0 || self.after_data_version == 0 {
+            return Err(ExecutorError::InvalidField("data_write_proof.data_version"));
+        }
+        Ok(())
+    }
+}
+
 /// Summary: status-specific terminal payload; success and failure fields are mutually exclusive.
 /// 按状态区分的终态载荷；成功与失败字段互斥。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +161,8 @@ pub enum ResultOutcome {
     Success {
         /// Original result bytes, possibly empty. 原始结果字节，可为空。
         output: Vec<u8>,
+        /// Required proof for touches_data success; absent for other work. 数据类成功必需证明；其他工作为空。
+        data_write_proof: Option<DataWriteProof>,
     },
     /// Failed execution with structured non-secret diagnostics. 失败执行并携带结构化非机密诊断。
     Failure {
@@ -236,8 +272,17 @@ impl ExecutorMessage {
             }
             Self::Result(message) => {
                 validate_protocol_version(message.protocol_version)?;
-                if let ResultOutcome::Failure { error } = &message.outcome {
-                    validate_non_empty(&error.code, "error.code")?;
+                match &message.outcome {
+                    ResultOutcome::Success {
+                        data_write_proof, ..
+                    } => {
+                        if let Some(proof) = data_write_proof {
+                            proof.validate()?;
+                        }
+                    }
+                    ResultOutcome::Failure { error } => {
+                        validate_non_empty(&error.code, "error.code")?;
+                    }
                 }
                 Ok(())
             }
@@ -294,11 +339,20 @@ impl ExecutorMessage {
                 let mut entries = common_entries("result", message.protocol_version);
                 entries.push(identifier_entry(message.intent_id));
                 match &message.outcome {
-                    ResultOutcome::Success { output } => {
+                    ResultOutcome::Success {
+                        output,
+                        data_write_proof,
+                    } => {
                         entries.extend([
                             text_entry("status", Value::Text("success".to_owned())),
                             text_entry("output", Value::Bytes(output.clone())),
                         ]);
+                        if let Some(proof) = data_write_proof {
+                            entries.push(text_entry(
+                                "data_write_proof",
+                                encode_data_write_proof(proof),
+                            ));
+                        }
                     }
                     ResultOutcome::Failure { error } => {
                         entries.extend([
@@ -434,6 +488,7 @@ fn decode_result(
     let mut intent_id = None;
     let mut status = None;
     let mut output = None;
+    let mut data_write_proof = None;
     let mut error = None;
     for (key, value) in entries {
         match field_name(key)? {
@@ -441,19 +496,23 @@ fn decode_result(
             "intent_id" => intent_id = Some(parse_identifier(value)?),
             "status" => status = Some(parse_text(value, "status")?),
             "output" => output = Some(parse_bytes(value, "output")?),
+            "data_write_proof" => data_write_proof = Some(parse_data_write_proof(value)?),
             "error" => error = Some(parse_execution_error(value)?),
             _ => return Err(ExecutorError::InvalidField("unknown field")),
         }
     }
     let outcome = match required(status, "status")?.as_str() {
         "success" => match (output, error) {
-            (Some(output), None) => ResultOutcome::Success { output },
+            (Some(output), None) => ResultOutcome::Success {
+                output,
+                data_write_proof,
+            },
             (None, None) => return Err(ExecutorError::MissingField("output")),
             _ => return Err(ExecutorError::InvalidField("success payload")),
         },
-        "failure" => match (output, error) {
-            (None, Some(error)) => ResultOutcome::Failure { error },
-            (None, None) => return Err(ExecutorError::MissingField("error")),
+        "failure" => match (output, error, data_write_proof) {
+            (None, Some(error), None) => ResultOutcome::Failure { error },
+            (None, None, None) => return Err(ExecutorError::MissingField("error")),
             _ => return Err(ExecutorError::InvalidField("failure payload")),
         },
         _ => return Err(ExecutorError::InvalidField("status")),
@@ -490,6 +549,62 @@ fn decode_health(
         status: required(status, "status")?,
         message: required(message, "message")?,
     })
+}
+
+fn encode_data_write_proof(proof: &DataWriteProof) -> Value {
+    Value::Map(vec![
+        text_entry("before_size", Value::Uint(proof.before_size)),
+        text_entry("before_wal_frames", Value::Uint(proof.before_wal_frames)),
+        text_entry(
+            "before_data_version",
+            Value::Uint(proof.before_data_version),
+        ),
+        text_entry("after_size", Value::Uint(proof.after_size)),
+        text_entry("after_wal_frames", Value::Uint(proof.after_wal_frames)),
+        text_entry("after_data_version", Value::Uint(proof.after_data_version)),
+    ])
+}
+
+fn parse_data_write_proof(value: &Value) -> Result<DataWriteProof, ExecutorError> {
+    let Value::Map(entries) = value else {
+        return Err(ExecutorError::InvalidField("data_write_proof"));
+    };
+    let mut proof = DataWriteProof {
+        before_size: 0,
+        before_wal_frames: 0,
+        before_data_version: 0,
+        after_size: 0,
+        after_wal_frames: 0,
+        after_data_version: 0,
+    };
+    let mut seen = HashSet::with_capacity(entries.len());
+    for (key, value) in entries {
+        let name = field_name(key)?;
+        if !seen.insert(name) {
+            return Err(ExecutorError::InvalidField(
+                "duplicate data_write_proof field",
+            ));
+        }
+        let number = parse_uint(value, "data_write_proof")?;
+        match name {
+            "before_size" => proof.before_size = number,
+            "before_wal_frames" => proof.before_wal_frames = number,
+            "before_data_version" => proof.before_data_version = number,
+            "after_size" => proof.after_size = number,
+            "after_wal_frames" => proof.after_wal_frames = number,
+            "after_data_version" => proof.after_data_version = number,
+            _ => {
+                return Err(ExecutorError::InvalidField(
+                    "unknown data_write_proof field",
+                ))
+            }
+        }
+    }
+    if entries.len() != 6 {
+        return Err(ExecutorError::InvalidField("incomplete data_write_proof"));
+    }
+    proof.validate()?;
+    Ok(proof)
 }
 
 fn parse_execution_error(value: &Value) -> Result<ExecutionError, ExecutorError> {

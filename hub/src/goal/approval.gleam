@@ -19,6 +19,9 @@ import verb/runtime
 
 /// Summary: replaceable infrastructure boundaries for approval writes.
 /// 批准写入使用的可替换基础设施边界。
+/// Invariants: fencing_token runs inside the approval BEGIN IMMEDIATE transaction and
+/// must never begin, commit or roll back its own transaction.
+/// 不变量：fencing_token 在批准的 BEGIN IMMEDIATE 事务内运行，绝不自行开启、提交或回滚事务。
 pub type Dependencies {
   Dependencies(
     metadata: runtime.ApprovalSource,
@@ -96,12 +99,8 @@ pub fn execute(
   )
   use node_name <- result.try(node_name(original))
   let metadata = dependencies.metadata()
-  use fencing_token <- result.try(
-    dependencies.fencing_token(store, node_name, metadata.accepted_at)
-    |> result.map_error(FencingFailed),
-  )
   use args <- result.try(approved_args(original.args, goal_id))
-  let continuation =
+  let continuation = fn(fencing_token) {
     intent.Intent(
       ..original,
       intent_id: metadata.intent_id,
@@ -109,6 +108,7 @@ pub fn execute(
       fencing_token:,
       args:,
     )
+  }
   let severity = case identity.key_class(actor) {
     identity.Emergency -> audit.Emergency
     _ -> audit.Info
@@ -118,12 +118,19 @@ pub fn execute(
       store,
       goal_id,
       continuation,
+      dependencies.fencing_token,
+      node_name,
       identity.fingerprint(actor),
       metadata.occurred_at,
       severity,
       metadata.accepted_at,
     )
-    |> result.map_error(StoreError),
+    |> result.map_error(fn(error) {
+      case error {
+        approval_store.FencingFailed(error) -> FencingFailed(error)
+        _ -> StoreError(error)
+      }
+    }),
   )
   use encoded <- result.try(
     intent.encode(approved) |> result.map_error(IntentEncodingFailed),
@@ -174,7 +181,9 @@ fn approved_args(
   )
   case decoded {
     cbor.Map(entries) -> {
-      use _ <- result.try(case valid_snapshot_fields(entries) {
+      let base_entries =
+        list.filter(entries, fn(entry) { entry.0 != cbor.Text("approval") })
+      use _ <- result.try(case valid_snapshot_fields(base_entries) {
         True -> Ok(Nil)
         False -> Error(InvalidArguments)
       })
@@ -187,7 +196,11 @@ fn approved_args(
           #(cbor.Text("goal_id"), cbor.Text(goal_id)),
           #(cbor.Text("qid_path"), cbor.Uint(qid_path)),
         ])
-      Ok(cbor.encode(cbor.Map([#(cbor.Text("approval"), approval), ..entries])))
+      Ok(
+        cbor.encode(
+          cbor.Map([#(cbor.Text("approval"), approval), ..base_entries]),
+        ),
+      )
     }
     _ -> Error(InvalidArguments)
   }

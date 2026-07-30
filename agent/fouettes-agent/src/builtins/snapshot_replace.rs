@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use fouettes_agent_core::approval::{decide_rollback, HumanApproval, RollbackDecision};
+use fouettes_agent_core::reconciliation::DataState;
 use fouettes_proto::{Intent, ResultOutcome, Value};
 
 use super::quarantine_restore::{restore, validate_snapshot, validated_request};
 use super::service_stop::{validate_unit, ServiceRunner};
-use super::{decode_args_with_optional, failure, required_text, success, target_path};
-use crate::reconciliation::SqliteReconciler;
+use super::{decode_args_with_optional, failure, required_text, success};
+use crate::reconciliation::{ReconciliationError, RollbackWriteGuard, SqliteReconciler};
 use crate::state_machine::Clock;
 
 /// Summary: reconciles and authorizes a validated snapshot before any service or file mutation.
@@ -51,9 +52,17 @@ async fn replace<R: ServiceRunner + ?Sized>(
     validate_unit(unit)?;
     let service = required_text(&fields, "service")?;
     let snapshot_id = required_text(&fields, "snapshot_id")?;
-    let request = validated_request(quarantine_root, target_path(intent)?, service, snapshot_id)?;
+    let target = reconciler
+        .target_for(service, &intent.target)
+        .map_err(|_| {
+            failure(
+                "invalid_target",
+                "rollback target does not match the service",
+            )
+        })?;
+    let request = validated_request(quarantine_root, &target, service, snapshot_id)?;
     validate_snapshot(&request)?;
-    require_allowed(
+    let _guard = lock_allowed(
         reconciler,
         intent,
         service,
@@ -87,7 +96,7 @@ pub(crate) fn require_allowed(
     snapshot_id: &str,
     target: &Path,
     approval: Option<&HumanApproval>,
-) -> Result<(), fouettes_proto::ExecutionError> {
+) -> Result<DataState, fouettes_proto::ExecutionError> {
     let reconciliation = reconciler
         .reconcile(service, snapshot_id, target)
         .map_err(|_| {
@@ -97,7 +106,7 @@ pub(crate) fn require_allowed(
             )
         })?;
     match decide_rollback(reconciliation.status, approval, &intent.goal_id) {
-        Ok(RollbackDecision::Replace) => Ok(()),
+        Ok(RollbackDecision::Replace) => Ok(reconciliation.evidence.actual),
         Ok(RollbackDecision::RequireHumanApproval) => Err(failure(
             "human_approval_required",
             "snapshot rollback requires human approval",
@@ -107,6 +116,29 @@ pub(crate) fn require_allowed(
             "snapshot rollback approval is not bound to this goal",
         )),
     }
+}
+
+pub(crate) fn lock_allowed(
+    reconciler: &SqliteReconciler<'_>,
+    intent: &Intent,
+    service: &str,
+    snapshot_id: &str,
+    target: &Path,
+    approval: Option<&HumanApproval>,
+) -> Result<RollbackWriteGuard, fouettes_proto::ExecutionError> {
+    let expected = require_allowed(reconciler, intent, service, snapshot_id, target, approval)?;
+    reconciler
+        .lock_for_replace(service, target, expected)
+        .map_err(|error| match error {
+            ReconciliationError::ConcurrentWrite => failure(
+                "human_approval_required",
+                "a new database write raced the rollback and requires fresh approval",
+            ),
+            _ => failure(
+                "rollback_lock_failed",
+                "rollback source could not be locked without changing the target",
+            ),
+        })
 }
 
 pub(crate) fn parse_approval(

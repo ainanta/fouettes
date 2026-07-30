@@ -10,7 +10,10 @@ use async_trait::async_trait;
 use fouettes_agent_core::journal::{JournalState, RecoveryAction};
 use fouettes_agent_core::partition::LinkMode;
 use fouettes_agent_core::reconciliation::{DataState, SnapshotBaseline};
-use fouettes_proto::{ExecutionError, Intent, IntentError, IntentResponse, ResultOutcome, Ulid};
+use fouettes_proto::{
+    encode, DataWriteProof, ExecutionError, Intent, IntentError, IntentResponse, ResultOutcome,
+    Ulid, Value,
+};
 use tracing::info;
 
 use crate::builtins::BuiltinDispatcher;
@@ -18,6 +21,8 @@ use crate::crash_injection;
 use crate::journal::{Journal, JournalEntry, JournalError};
 use crate::snapshot::SqliteBeforeImage;
 const UNCERTAIN_REASON: &str = "non-idempotent execution outcome is unknown after interruption";
+const DATA_RECOVERY_UNCERTAIN_REASON: &str =
+    "data execution has no durable transaction proof after interruption";
 
 /// Summary: captured before-image bytes and the optional structured data snapshot baseline.
 /// 捕获的 before-image 字节及可选结构化数据快照基线。
@@ -39,6 +44,30 @@ impl CapturedBeforeImage {
             snapshot: None,
         }
     }
+
+    /// Summary: wraps exact configuration bytes in a typed deterministic image.
+    /// 将原始配置字节包装为带类型的确定性镜像。
+    pub fn config(contents: &[u8]) -> Self {
+        Self {
+            bytes: encode(&Value::Map(vec![(
+                Value::Text("config".to_owned()),
+                Value::Bytes(contents.to_vec()),
+            )])),
+            snapshot: None,
+        }
+    }
+
+    /// Summary: represents a configuration destination that did not exist.
+    /// 表示配置目标原本不存在。
+    pub fn config_missing() -> Self {
+        Self {
+            bytes: encode(&Value::Map(vec![(
+                Value::Text("config".to_owned()),
+                Value::Null,
+            )])),
+            snapshot: None,
+        }
+    }
 }
 
 /// Summary: captures deterministic before-image bytes before execution.
@@ -51,14 +80,19 @@ pub trait BeforeImageCapture {
     fn capture(&self, intent: &Intent) -> Result<CapturedBeforeImage, ExecutionError>;
 }
 
-/// Summary: measures the post-write state required to attribute successful data work.
-/// 测量成功数据工作归因所需的写后状态。
-/// Invariants: callers invoke this only after a successful `touches_data` execution.
-/// 调用方仅在 `touches_data` 执行成功后调用。
+/// Summary: proves and measures the post-write state required to attribute successful data work.
+/// 证明并测量成功数据工作归因所需的写后状态。
+/// Invariants: callers invoke capture_after only after a successful `touches_data` execution.
+/// 仅在 touches_data 成功执行后调用 capture_after。
 pub trait WriteAttributionCapture {
-    /// Summary: checkpoints and measures the current data source without recording a result.
-    /// checkpoint 并测量当前数据源，但不记录结果。
-    fn capture_after(&self, intent: &Intent) -> Result<DataState, ExecutionError>;
+    /// Summary: verifies adapter proof and measures the current source without recording a result.
+    /// 校验 adapter 证明并测量当前数据源，但不记录结果。
+    fn capture_after(
+        &self,
+        intent: &Intent,
+        before_image: &[u8],
+        proof: Option<&DataWriteProof>,
+    ) -> Result<DataState, ExecutionError>;
 }
 
 /// Summary: executes an Intent only after its executed state is durable.
@@ -70,6 +104,10 @@ pub trait IntentExecutor {
     /// Summary: returns the outcome of one execution attempt without blocking the runtime.
     /// 返回一次执行尝试的结果，不阻塞异步运行时。
     async fn execute(&self, intent: &Intent, before_image: &[u8]) -> ResultOutcome;
+
+    /// Summary: finishes outstanding work and releases execution resources.
+    /// 完成未完成工作并释放执行资源。
+    async fn shutdown(&mut self) {}
 }
 
 /// Summary: injects Unix milliseconds into journal transitions.
@@ -108,7 +146,12 @@ impl BeforeImageCapture for EmptyMapBeforeImage {
 
 #[cfg(test)]
 impl WriteAttributionCapture for EmptyMapBeforeImage {
-    fn capture_after(&self, _intent: &Intent) -> Result<DataState, ExecutionError> {
+    fn capture_after(
+        &self,
+        _intent: &Intent,
+        _before_image: &[u8],
+        _proof: Option<&DataWriteProof>,
+    ) -> Result<DataState, ExecutionError> {
         Err(ExecutionError {
             code: "write_attribution_unavailable".to_owned(),
             message: "empty before-image capture has no data source".to_owned(),
@@ -181,6 +224,12 @@ where
             clock,
             link_mode: Cell::new(LinkMode::Draining),
         }
+    }
+
+    /// Summary: gracefully closes executor channels and waits for sandbox cleanup.
+    /// 正常关闭 executor 通道并等待沙箱清理。
+    pub async fn shutdown(&mut self) {
+        self.executor.shutdown().await;
     }
 
     #[cfg(test)]
@@ -363,10 +412,12 @@ where
         &self,
         entry: JournalEntry,
     ) -> Result<IntentResponse, StateMachineError> {
-        if entry.intent.idempotent {
-            self.execute_and_record_result(entry).await
+        if !entry.intent.idempotent {
+            self.mark_uncertain(entry, UNCERTAIN_REASON)
+        } else if entry.intent.touches_data {
+            self.mark_uncertain(entry, DATA_RECOVERY_UNCERTAIN_REASON)
         } else {
-            self.mark_uncertain(entry)
+            self.execute_and_record_result(entry).await
         }
     }
 
@@ -461,8 +512,15 @@ where
         crash_injection::after_commit(JournalState::Executed, intent_id);
         let timestamp = self.clock.now_ms().map_err(StateMachineError::Clock)?;
         let response = match outcome {
-            ResultOutcome::Success { output } if entry.intent.touches_data => {
-                match self.before_images.capture_after(&entry.intent) {
+            ResultOutcome::Success {
+                output,
+                data_write_proof,
+            } if entry.intent.touches_data => {
+                match self.before_images.capture_after(
+                    &entry.intent,
+                    before_image,
+                    data_write_proof.as_ref(),
+                ) {
                     Ok(state) => {
                         self.journal.record_attributed_result(
                             &entry.intent.idempotency_key,
@@ -485,13 +543,28 @@ where
                     }
                 }
             }
-            ResultOutcome::Success { output } => {
+            ResultOutcome::Success {
+                output,
+                data_write_proof: None,
+            } => {
                 self.journal
                     .record_result(&entry.intent.idempotency_key, &output, timestamp)?;
                 IntentResponse::Result {
                     intent_id,
                     result: output,
                 }
+            }
+            ResultOutcome::Success {
+                data_write_proof: Some(_),
+                ..
+            } => {
+                let error = ExecutionError {
+                    code: "unexpected_write_proof".to_owned(),
+                    message: "non-data execution returned a SQLite write proof".to_owned(),
+                };
+                self.journal
+                    .record_failure(&entry.intent.idempotency_key, &error, timestamp)?;
+                IntentResponse::Failure { intent_id, error }
             }
             ResultOutcome::Failure { error } => {
                 self.journal
@@ -503,19 +576,23 @@ where
         Ok(response)
     }
 
-    fn mark_uncertain(&self, entry: JournalEntry) -> Result<IntentResponse, StateMachineError> {
+    fn mark_uncertain(
+        &self,
+        entry: JournalEntry,
+        reason: &str,
+    ) -> Result<IntentResponse, StateMachineError> {
         if entry.state != JournalState::Executed {
             return Err(StateMachineError::InvalidEntry);
         }
         self.journal.record_uncertain(
             &entry.intent.idempotency_key,
-            UNCERTAIN_REASON,
+            reason,
             self.clock.now_ms().map_err(StateMachineError::Clock)?,
         )?;
         crash_injection::after_commit(JournalState::Uncertain, entry.intent.intent_id);
         Ok(IntentResponse::Uncertain {
             intent_id: entry.intent.intent_id,
-            reason: UNCERTAIN_REASON.to_owned(),
+            reason: reason.to_owned(),
         })
     }
 }
@@ -655,6 +732,7 @@ mod tests {
             }
             ResultOutcome::Success {
                 output: self.result.clone(),
+                data_write_proof: None,
             }
         }
     }

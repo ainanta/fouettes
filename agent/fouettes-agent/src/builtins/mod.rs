@@ -18,7 +18,7 @@ mod config_restore;
 mod quarantine_restore;
 mod service_start;
 mod service_stop;
-mod snapshot_replace;
+pub(crate) mod snapshot_replace;
 #[cfg(test)]
 mod tests;
 
@@ -156,6 +156,10 @@ where
             _ => self.executor.execute(intent, &[]).await,
         }
     }
+
+    async fn shutdown(&mut self) {
+        self.executor.shutdown().await;
+    }
 }
 
 fn decode_args(bytes: &[u8], expected: &[&str]) -> Result<BTreeMap<String, Value>, ExecutionError> {
@@ -239,6 +243,7 @@ fn target_path(intent: &Intent) -> Result<&Path, ExecutionError> {
 fn success(value: Value) -> ResultOutcome {
     ResultOutcome::Success {
         output: encode(&value),
+        data_write_proof: None,
     }
 }
 

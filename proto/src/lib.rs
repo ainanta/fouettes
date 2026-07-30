@@ -13,9 +13,10 @@ pub use cbor::{decode, encode, CborError};
 #[cfg(feature = "executor-io")]
 pub use executor::{read_frame, write_frame};
 pub use executor::{
-    validate_registration, ExecutionError, ExecutorError, ExecutorMessage, Frame, FrameError,
-    HealthMessage, HealthStatus, InvokeMessage, ProgressMessage, RegisterMessage, ResultMessage,
-    ResultOutcome, MAX_FRAME_BODY_LEN, PROTOCOL_VERSION as EXECUTOR_PROTOCOL_VERSION,
+    validate_registration, DataWriteProof, ExecutionError, ExecutorError, ExecutorMessage, Frame,
+    FrameError, HealthMessage, HealthStatus, InvokeMessage, ProgressMessage, RegisterMessage,
+    ResultMessage, ResultOutcome, MAX_FRAME_BODY_LEN,
+    PROTOCOL_VERSION as EXECUTOR_PROTOCOL_VERSION,
 };
 pub use intent::{Intent, IntentError, IntentResponse, Saga, Ulid, UlidError};
 pub use qid::{

@@ -11,6 +11,7 @@ import sqlight.{type Connection}
 import store/audit
 import store/connection.{type Store}
 import store/journal
+import store/node_identity
 
 /// Summary: durable approval states exposed by goal status.
 /// goal status 暴露的持久批准状态。
@@ -44,6 +45,7 @@ pub type ApprovalError {
   NotAwaiting
   DeadlineExceeded
   InvalidContinuation
+  FencingFailed(error: node_identity.IdentityError)
 }
 
 /// Summary: returns the canonical write-only approval control path.
@@ -54,8 +56,12 @@ pub fn control_path(goal_id: String) -> String {
 
 /// Summary: opens the only automatic gate entry for a data rollback failure.
 /// 为数据回滚失败打开唯一的自动闸门入口。
-/// Side effects: one INSERT inside the caller's response transaction.
-/// 副作用：在调用方响应事务内执行一次 INSERT。
+/// Invariants: independent originals never replace an existing gate; only its currently approved
+/// continuation may reopen the same goal after a fresh concurrent write. Every terminal response persists.
+/// 独立 original Intent 绝不替换既有闸门；仅当前已批准 continuation 遇到新并发写入时可重开同一 goal。
+/// 每个终态响应均可持久化。
+/// Side effects: at most one INSERT or conditional reopen inside the caller's response transaction.
+/// 副作用：在调用方响应事务内至多执行一次 INSERT 或条件重开。
 pub fn open(
   store: Store,
   work_order: intent.Intent,
@@ -64,7 +70,14 @@ pub fn open(
   sqlight.query(
     "INSERT INTO goal_approvals
      (goal_id, original_intent_id, status, deadline, updated_at)
-     VALUES (?, ?, 'awaiting-approval', ?, ?)",
+     VALUES (?, ?, 'awaiting-approval', ?, ?)
+     ON CONFLICT(goal_id) DO UPDATE SET
+       original_intent_id = excluded.original_intent_id,
+       continuation_intent_id = NULL,
+       status = 'awaiting-approval',
+       updated_at = excluded.updated_at
+     WHERE goal_approvals.status = 'approved'
+       AND goal_approvals.continuation_intent_id = excluded.original_intent_id",
     on: connection.connection(store),
     with: [
       sqlight.text(work_order.goal_id),
@@ -198,15 +211,19 @@ pub fn load_intent(
 /// Params: actor is the authenticated public certificate fingerprint; all time values are injected.
 /// actor 为已认证公开证书指纹；所有时间值均由调用方注入。
 /// Invariants: BEGIN IMMEDIATE serializes goal transitions; expired approval commits failed-unresolved;
-/// an approved retry returns the original continuation without another journal or audit row.
+/// an approved retry returns the original continuation without another token, journal or audit row.
+/// Token allocation and continuation construction run only for a live awaiting gate.
 /// BEGIN IMMEDIATE 串行化 goal 迁移；到期批准提交 failed-unresolved；
-/// 已批准重试返回原续作，不新增 journal 或审计行。
-/// Side effects: one transaction containing state, continuation journal, QID and audit mutations.
-/// 副作用：一个事务包含状态、续作 journal、QID 与审计修改。
+/// 已批准重试返回原续作，不新增 token、journal 或审计行。
+/// 仅有效等待中的闸门分配 token 并构造续作。
+/// Side effects: one transaction containing token, state, continuation journal, QID and audit mutations.
+/// 副作用：一个事务包含 token、状态、续作 journal、QID 与审计修改。
 pub fn approve(
   store: Store,
   goal_id: String,
-  continuation: intent.Intent,
+  continuation: fn(Int) -> intent.Intent,
+  fencing_token: node_identity.TokenSource,
+  node_name: String,
   actor: String,
   occurred_at: String,
   severity: audit.Severity,
@@ -219,6 +236,8 @@ pub fn approve(
       store,
       goal_id,
       continuation,
+      fencing_token,
+      node_name,
       actor,
       occurred_at,
       severity,
@@ -248,7 +267,9 @@ pub fn approve(
 fn approve_in_transaction(
   store: Store,
   goal_id: String,
-  continuation: intent.Intent,
+  continuation: fn(Int) -> intent.Intent,
+  fencing_token: node_identity.TokenSource,
+  node_name: String,
   actor: String,
   occurred_at: String,
   severity: audit.Severity,
@@ -279,6 +300,10 @@ fn approve_in_transaction(
     }
     AwaitingApproval -> {
       use original <- result.try(load_intent(store, gate.original_intent_id))
+      use token <- result.try(
+        fencing_token(store, node_name, now) |> result.map_error(FencingFailed),
+      )
+      let continuation = continuation(token)
       use _ <- result.try(validate_continuation(original, continuation, gate))
       let path = control_path(goal_id)
       let entry =

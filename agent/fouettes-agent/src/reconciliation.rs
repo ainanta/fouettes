@@ -4,13 +4,17 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use fouettes_agent_core::reconciliation::{Reconciler, Reconciliation, SizeWalReconciler};
+use fouettes_agent_core::reconciliation::{
+    DataState, Reconciler, Reconciliation, SizeWalReconciler,
+};
 use fouettes_proto::ExecutionError;
+use rusqlite::{Connection, OpenFlags};
 
 use crate::journal::{Journal, JournalError};
-use crate::snapshot::measure_source;
+use crate::snapshot::{measure_source, BUSY_TIMEOUT};
 
 /// Summary: measures a configured SQLite service and reconciles it against its durable attribution chain.
 /// 测量配置的 SQLite 服务，并依据其持久归因链完成对账。
@@ -19,13 +23,72 @@ use crate::snapshot::measure_source;
 pub(crate) struct SqliteReconciler<'a> {
     journal: &'a Journal,
     sources: &'a BTreeMap<String, PathBuf>,
+    #[cfg(test)]
+    before_lock: Option<&'a dyn Fn()>,
 }
 
 impl<'a> SqliteReconciler<'a> {
     /// Summary: borrows the Agent journal and local service map without accepting host paths from Intents.
     /// 借用 Agent journal 与本地服务映射，不接受 Intent 提供宿主机路径。
     pub(crate) fn new(journal: &'a Journal, sources: &'a BTreeMap<String, PathBuf>) -> Self {
-        Self { journal, sources }
+        Self {
+            journal,
+            sources,
+            #[cfg(test)]
+            before_lock: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_before_lock(self, before_lock: &'a dyn Fn()) -> Self {
+        Self {
+            before_lock: Some(before_lock),
+            ..self
+        }
+    }
+
+    /// Summary: resolves a routed service target locally or retains an absolute built-in target.
+    /// 在本地解析服务路由目标，或保留内置调用的绝对目标。
+    pub(crate) fn target_for(
+        &self,
+        service: &str,
+        target: &str,
+    ) -> Result<PathBuf, ReconciliationError> {
+        if target == format!("/svc/{service}") {
+            return self
+                .sources
+                .get(service)
+                .cloned()
+                .ok_or(ReconciliationError::MissingSource);
+        }
+        let path = Path::new(target);
+        if path.is_absolute() {
+            Ok(path.to_owned())
+        } else {
+            Err(ReconciliationError::TargetMismatch)
+        }
+    }
+
+    /// Summary: locks the configured source against SQL writers until the guard is dropped.
+    /// 锁定配置源以排斥 SQL 写入，直到 guard 被释放。
+    pub(crate) fn lock_for_replace(
+        &self,
+        service: &str,
+        target: &Path,
+        expected: DataState,
+    ) -> Result<RollbackWriteGuard, ReconciliationError> {
+        let source = self
+            .sources
+            .get(service)
+            .ok_or(ReconciliationError::MissingSource)?;
+        if source != target {
+            return Err(ReconciliationError::TargetMismatch);
+        }
+        #[cfg(test)]
+        if let Some(before_lock) = self.before_lock {
+            before_lock();
+        }
+        RollbackWriteGuard::lock(source, expected)
     }
 
     /// Summary: returns only clean or suspected-human-write; missing evidence and measurement failures are errors.
@@ -57,6 +120,63 @@ impl<'a> SqliteReconciler<'a> {
     }
 }
 
+/// Summary: holds an immediate SQLite transaction across authorization and atomic replacement.
+/// 在授权与原子替换期间持有 SQLite immediate 事务。
+/// Invariants: construction succeeds only when the measured state still matches and no commit raced the lock.
+/// 仅当实测状态仍匹配且加锁期间没有并发提交时才构造成功。
+pub(crate) struct RollbackWriteGuard {
+    _connection: Connection,
+}
+
+impl RollbackWriteGuard {
+    fn lock(source: &Path, expected: DataState) -> Result<Self, ReconciliationError> {
+        let connection = Connection::open_with_flags(
+            source,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| lock_failure("rollback source could not be opened for its write guard"))?;
+        connection
+            .busy_timeout(BUSY_TIMEOUT)
+            .map_err(|_| lock_failure("rollback write-guard timeout could not be configured"))?;
+        let (busy, wal_frames, checkpointed): (i64, i64, i64) = connection
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|_| lock_failure("rollback source stability could not be measured"))?;
+        let size = fs::metadata(source)
+            .map_err(|_| lock_failure("rollback source metadata is unavailable"))?
+            .len();
+        if busy != 0 || wal_frames != 0 || checkpointed != 0 || size != expected.size {
+            return Err(ReconciliationError::ConcurrentWrite);
+        }
+        let before_version = connection
+            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .map_err(|_| lock_failure("rollback data version could not be read"))?;
+        connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|_| lock_failure("rollback source write lock could not be acquired"))?;
+        let after_version = connection
+            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .map_err(|_| lock_failure("rollback data version could not be revalidated"))?;
+        let locked_size = fs::metadata(source)
+            .map_err(|_| lock_failure("locked rollback source metadata is unavailable"))?
+            .len();
+        if before_version != after_version || locked_size != expected.size {
+            return Err(ReconciliationError::ConcurrentWrite);
+        }
+        Ok(Self {
+            _connection: connection,
+        })
+    }
+}
+
+fn lock_failure(message: &str) -> ReconciliationError {
+    ReconciliationError::Measurement(ExecutionError {
+        code: "rollback_lock_failed".to_owned(),
+        message: message.to_owned(),
+    })
+}
+
 /// Summary: reconciliation cannot produce trustworthy evidence; callers must not treat it as clean.
 /// 对账无法产生可信证据；调用方不得将其视为 clean。
 #[derive(Debug)]
@@ -71,6 +191,8 @@ pub(crate) enum ReconciliationError {
     TargetMismatch,
     /// Current SQLite state could not be measured completely. 当前 SQLite 状态无法完整测量。
     Measurement(ExecutionError),
+    /// A write entered after reconciliation or while its write lock was acquired. 对账后或加锁期间出现写入。
+    ConcurrentWrite,
 }
 
 impl fmt::Display for ReconciliationError {
@@ -94,6 +216,9 @@ impl fmt::Display for ReconciliationError {
                     "reconciliation measurement failed: {}",
                     error.code
                 )
+            }
+            Self::ConcurrentWrite => {
+                formatter.write_str("a database write raced the rollback write lock")
             }
         }
     }
@@ -122,13 +247,15 @@ mod tests {
     use async_trait::async_trait;
     use fouettes_agent_core::journal::JournalState;
     use fouettes_agent_core::reconciliation::{decode_snapshot_baseline, ReconciliationStatus};
-    use fouettes_proto::{Intent, IntentResponse, ResultOutcome, Saga, Ulid};
-    use rusqlite::Connection;
+    use fouettes_proto::{DataWriteProof, Intent, IntentResponse, ResultOutcome, Saga, Ulid};
+    use rusqlite::{params, Connection};
     use tempfile::TempDir;
 
     use super::*;
     use crate::snapshot::SqliteBeforeImage;
-    use crate::state_machine::{Clock, IntentExecutor, ReceiveDisposition, StateMachine};
+    use crate::state_machine::{
+        BeforeImageCapture, Clock, IntentExecutor, ReceiveDisposition, StateMachine,
+    };
 
     struct FixedClock;
 
@@ -141,6 +268,8 @@ mod tests {
     enum AdapterBehavior {
         NoWrite,
         Write,
+        MissingMarker,
+        ConcurrentWrite,
         FailAfterWrite,
         RemoveSource,
     }
@@ -151,21 +280,96 @@ mod tests {
         calls: Cell<usize>,
     }
 
+    impl Adapter {
+        fn prove_commit(
+            &self,
+            intent: &Intent,
+            write: bool,
+            marker: bool,
+            concurrent: bool,
+        ) -> DataWriteProof {
+            let connection = Connection::open(&self.source).expect("adapter connection");
+            let before_data_version = connection
+                .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                .expect("before data version");
+            let checkpoint: (i64, i64, i64) = connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .expect("adapter before checkpoint");
+            assert_eq!(checkpoint, (0, 0, 0));
+            let before_size = std::fs::metadata(&self.source)
+                .expect("before metadata")
+                .len();
+            let transaction = connection
+                .unchecked_transaction()
+                .expect("adapter transaction");
+            if write {
+                transaction
+                    .execute(
+                        "WITH RECURSIVE sequence(value) AS (
+                             VALUES (1) UNION ALL SELECT value + 1 FROM sequence WHERE value < 1000
+                         )
+                         INSERT INTO items (value)
+                         SELECT printf('adapter-%d', value) FROM sequence",
+                        [],
+                    )
+                    .expect("adapter write");
+            }
+            if marker {
+                transaction
+                    .execute(
+                        "INSERT OR REPLACE INTO _fouettes_write_attribution(intent_id) VALUES (?1)",
+                        params![intent.intent_id.as_bytes().as_slice()],
+                    )
+                    .expect("adapter attribution marker");
+            }
+            transaction.commit().expect("adapter commit");
+            if concurrent {
+                Connection::open(&self.source)
+                    .expect("human connection")
+                    .execute("INSERT INTO items (value) VALUES ('human')", [])
+                    .expect("concurrent human write");
+            }
+            let checkpoint: (i64, i64, i64) = connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .expect("adapter after checkpoint");
+            assert_eq!(checkpoint, (0, 0, 0));
+            let after_size = std::fs::metadata(&self.source)
+                .expect("after metadata")
+                .len();
+            let after_data_version = connection
+                .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                .expect("after data version");
+            DataWriteProof {
+                before_size,
+                before_wal_frames: 0,
+                before_data_version: u64::try_from(before_data_version).expect("version"),
+                after_size,
+                after_wal_frames: 0,
+                after_data_version: u64::try_from(after_data_version).expect("version"),
+            }
+        }
+    }
+
     #[async_trait(?Send)]
     impl IntentExecutor for Adapter {
-        async fn execute(&self, _intent: &Intent, _before_image: &[u8]) -> ResultOutcome {
+        async fn execute(&self, intent: &Intent, _before_image: &[u8]) -> ResultOutcome {
             self.calls.set(self.calls.get() + 1);
-            match self.behavior {
-                AdapterBehavior::NoWrite => {}
-                AdapterBehavior::Write => {
-                    let connection = Connection::open(&self.source).expect("adapter connection");
-                    connection
-                        .execute("INSERT INTO items (value) VALUES ('adapter')", [])
-                        .expect("adapter write");
+            let data_write_proof = match self.behavior {
+                AdapterBehavior::NoWrite => Some(self.prove_commit(intent, false, true, false)),
+                AdapterBehavior::Write => Some(self.prove_commit(intent, true, true, false)),
+                AdapterBehavior::MissingMarker => {
+                    Some(self.prove_commit(intent, true, false, false))
+                }
+                AdapterBehavior::ConcurrentWrite => {
+                    Some(self.prove_commit(intent, true, true, true))
                 }
                 AdapterBehavior::FailAfterWrite => {
-                    let connection = Connection::open(&self.source).expect("adapter connection");
-                    connection
+                    Connection::open(&self.source)
+                        .expect("adapter connection")
                         .execute("INSERT INTO items (value) VALUES ('failed-adapter')", [])
                         .expect("adapter write before failure");
                     return ResultOutcome::Failure {
@@ -176,10 +380,15 @@ mod tests {
                     };
                 }
                 AdapterBehavior::RemoveSource => {
+                    let proof = self.prove_commit(intent, true, true, false);
                     std::fs::remove_file(&self.source).expect("remove source after execution");
+                    Some(proof)
                 }
+            };
+            ResultOutcome::Success {
+                output: vec![0xa0],
+                data_write_proof,
             }
-            ResultOutcome::Success { output: vec![0xa0] }
         }
     }
 
@@ -301,6 +510,127 @@ mod tests {
         assert_eq!(result.evidence.attributed_writes, 1);
         assert_eq!(result.evidence.last_idempotency_key.as_deref(), Some("key"));
         assert_eq!(machine.executor_for_test().calls.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn attributed_result_when_adapter_proof_is_missing_or_concurrent_write_occurs_fails_closed(
+    ) {
+        for (behavior, expected_code) in [
+            (AdapterBehavior::MissingMarker, "write_attribution_missing"),
+            (
+                AdapterBehavior::ConcurrentWrite,
+                "write_attribution_conflict",
+            ),
+        ] {
+            let directory = TempDir::new().expect("temporary directory");
+            let source = directory.path().join("source.db");
+            create_source(&source);
+            let (machine, sources) = machine(directory.path(), &source, behavior);
+            let work = intent();
+            machine.receive(&work).expect("receive");
+            let response = machine.advance("key").await.expect("terminal failure");
+            assert!(
+                matches!(
+                    response,
+                    IntentResponse::Failure { error: ExecutionError { ref code, .. }, .. }
+                        if code == expected_code
+                ),
+                "unexpected response: {response:?}"
+            );
+            let snapshot_id = persisted_snapshot_id(&machine);
+            let chain = machine
+                .journal_for_test()
+                .load_reconciliation_chain("db", &snapshot_id)
+                .expect("chain")
+                .expect("baseline");
+            assert!(chain.attributed_writes.is_empty());
+            let verdict = SqliteReconciler::new(machine.journal_for_test(), &sources)
+                .reconcile("db", &snapshot_id, &source)
+                .expect("rollback reconciliation");
+            assert_eq!(verdict.status, ReconciliationStatus::SuspectedHumanWrite);
+        }
+    }
+
+    #[tokio::test]
+    async fn rollback_when_write_races_reconciliation_requires_fresh_approval() {
+        let directory = TempDir::new().expect("temporary directory");
+        let source = directory.path().join("source.db");
+        create_source(&source);
+        let (machine, sources) = machine(directory.path(), &source, AdapterBehavior::Write);
+        let work = intent();
+        machine.receive(&work).expect("receive");
+        let response = machine.advance("key").await.expect("adapter result");
+        assert!(matches!(response, IntentResponse::Result { .. }));
+        let snapshot_id = persisted_snapshot_id(&machine);
+        let concurrent_write = || {
+            Connection::open(&source)
+                .expect("human connection")
+                .execute(
+                    "WITH RECURSIVE sequence(value) AS (
+                         VALUES (1) UNION ALL SELECT value + 1 FROM sequence WHERE value < 1000
+                     )
+                     INSERT INTO items (value)
+                     SELECT printf('racing-%d', value) FROM sequence",
+                    [],
+                )
+                .expect("write between reconciliation and lock");
+        };
+        let reconciler = SqliteReconciler::new(machine.journal_for_test(), &sources)
+            .with_before_lock(&concurrent_write);
+        let error = crate::builtins::snapshot_replace::lock_allowed(
+            &reconciler,
+            &work,
+            "db",
+            &snapshot_id,
+            &source,
+            None,
+        )
+        .err()
+        .expect("racing write must not leave an approved guard");
+        assert_eq!(error.code, "human_approval_required");
+    }
+
+    #[tokio::test]
+    async fn recovery_when_interrupted_data_write_has_no_proof_marks_uncertain_without_replay() {
+        let directory = TempDir::new().expect("temporary directory");
+        let source = directory.path().join("source.db");
+        create_source(&source);
+        let (machine, sources) = machine(directory.path(), &source, AdapterBehavior::Write);
+        let work = intent();
+        machine.receive(&work).expect("receive");
+        let capture = SqliteBeforeImage::new(sources, directory.path().join("quarantine"));
+        let captured = capture.capture(&work).expect("snapshot");
+        machine
+            .journal_for_test()
+            .record_snapshot_before_image(
+                "key",
+                &captured.bytes,
+                &captured.snapshot.expect("baseline"),
+                1,
+            )
+            .expect("before-image");
+        machine
+            .journal_for_test()
+            .record_executed("key", 2)
+            .expect("executed");
+
+        let recovered = machine.recover().await.expect("recovery");
+        assert_eq!(recovered.len(), 1);
+        assert!(matches!(
+            recovered[0].responses.as_slice(),
+            [IntentResponse::Uncertain { reason, .. }]
+                if reason == "data execution has no durable transaction proof after interruption"
+        ));
+        assert_eq!(machine.executor_for_test().calls.get(), 0);
+        assert_eq!(
+            machine
+                .journal_for_test()
+                .load("key")
+                .expect("load")
+                .expect("entry")
+                .state,
+            JournalState::Uncertain
+        );
     }
 
     #[tokio::test]

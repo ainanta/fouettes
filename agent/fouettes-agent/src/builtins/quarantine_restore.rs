@@ -6,12 +6,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use fouettes_proto::{Intent, ResultOutcome, Ulid};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::io::AsRawFd;
 
-use super::snapshot_replace::{parse_approval, require_allowed};
-use super::{
-    boolean_field, decode_args_with_optional, failure, required_text, success, target_path,
-};
+use super::snapshot_replace::{lock_allowed, parse_approval};
+use super::{boolean_field, decode_args_with_optional, failure, required_text, success};
 use crate::reconciliation::SqliteReconciler;
 
 /// Summary: validated destination and immutable snapshot source for one restore.
@@ -38,10 +37,17 @@ pub(crate) fn execute(
         let approval = parse_approval(fields.remove("approval"))?;
         let service = required_text(&fields, "service")?;
         let snapshot_id = required_text(&fields, "snapshot_id")?;
-        let request =
-            validated_request(quarantine_root, target_path(intent)?, service, snapshot_id)?;
+        let target = reconciler
+            .target_for(service, &intent.target)
+            .map_err(|_| {
+                failure(
+                    "invalid_target",
+                    "rollback target does not match the service",
+                )
+            })?;
+        let request = validated_request(quarantine_root, &target, service, snapshot_id)?;
         validate_snapshot(&request)?;
-        require_allowed(
+        let _guard = lock_allowed(
             reconciler,
             intent,
             service,
@@ -148,10 +154,24 @@ fn atomic_replace(
     let parent = target.parent().ok_or_else(&io_failure)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|_| io_failure())?;
     match fs::symlink_metadata(target) {
-        Ok(metadata) if metadata.file_type().is_file() => temporary
-            .as_file()
-            .set_permissions(metadata.permissions())
-            .map_err(|_| io_failure())?,
+        Ok(metadata) if metadata.file_type().is_file() => {
+            // NOTE: fchown precedes chmod because ownership changes may clear permission bits.
+            // fchown 先于 chmod，因为属主变更可能清除权限位。
+            if unsafe {
+                libc::fchown(
+                    temporary.as_file().as_raw_fd(),
+                    metadata.uid(),
+                    metadata.gid(),
+                )
+            } != 0
+            {
+                return Err(io_failure());
+            }
+            temporary
+                .as_file()
+                .set_permissions(metadata.permissions())
+                .map_err(|_| io_failure())?;
+        }
         Ok(_) => {
             return Err(failure(
                 "invalid_target",
