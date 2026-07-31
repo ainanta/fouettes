@@ -7,6 +7,7 @@ pub mod approval;
 pub mod journal;
 pub mod partition;
 pub mod reconciliation;
+pub mod retention;
 pub mod sandbox;
 pub mod supervisor;
 

@@ -1,7 +1,8 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use fouettes_config::{agent_hub_host, load_agent_from_env};
+use fouettes_agent_core::retention::RetentionPolicy;
+use fouettes_config::{agent_hub_host, load_agent_from_env, AgentConfig};
 use fouettes_pki::{load_client_config, ClientTlsPaths};
 use rustls::pki_types::ServerName;
 use tracing::{error, info};
@@ -12,6 +13,7 @@ mod journal;
 // NOTE: the approval gate consumes this interface; rollback orchestration remains outside this module. 人工闸门消费此接口；回滚编排保持在本模块之外。
 #[allow(dead_code)]
 mod reconciliation;
+mod retention;
 mod sandbox;
 mod snapshot;
 mod state_machine;
@@ -68,6 +70,13 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let snapshot_policy = match snapshot_retention_policy(&config) {
+        Ok(policy) => policy,
+        Err(error) => {
+            error!(event = "agent.config.invalid", error);
+            return ExitCode::FAILURE;
+        }
+    };
     let journal = match journal::Journal::open(&config.journal_path) {
         Ok(journal) => journal,
         Err(error) => {
@@ -82,6 +91,19 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let retention_journal = match journal::Journal::open(&config.journal_path) {
+        Ok(journal) => journal,
+        Err(error) => {
+            error!(event = "agent.journal.open_failed", error = %error);
+            return ExitCode::FAILURE;
+        }
+    };
+    let snapshot_sweeper = retention::SnapshotSweeper::new(
+        config.executor.sandbox.quarantine_root.clone(),
+        retention_journal,
+        snapshot_policy,
+        config.snapshot_retention.sweep_interval,
+    );
     let (executor_events, event_receiver) = tokio::sync::mpsc::unbounded_channel();
     let executor = match supervisor::ExecutorSupervisor::start(&config.executor, executor_events) {
         Ok(executor) => executor,
@@ -104,6 +126,7 @@ async fn main() -> ExitCode {
         snapshot::SqliteBeforeImage::new(
             config.sqlite_sources.clone(),
             config.executor.sandbox.quarantine_root.clone(),
+            snapshot_policy,
         ),
         dispatcher,
         state_machine::SystemClock,
@@ -133,6 +156,7 @@ async fn main() -> ExitCode {
         }
     };
     info!(event = "agent.started", version = env!("CARGO_PKG_VERSION"));
+    let retention_task = tokio::spawn(snapshot_sweeper.run());
     let runtime_result = uplink::run(
         config,
         tls_config,
@@ -142,6 +166,8 @@ async fn main() -> ExitCode {
     )
     .await;
     state_machine.shutdown().await;
+    retention_task.abort();
+    let _ = retention_task.await;
     match runtime_result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -149,4 +175,14 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn snapshot_retention_policy(config: &AgentConfig) -> Result<RetentionPolicy, String> {
+    let ttl_ms = u64::try_from(config.snapshot_retention.ttl.as_millis())
+        .map_err(|_| "snapshot retention TTL exceeds u64 milliseconds".to_owned())?;
+    Ok(RetentionPolicy {
+        keep_latest: config.snapshot_retention.keep_latest,
+        ttl_ms,
+        min_free_bytes: config.snapshot_retention.min_free_bytes,
+    })
 }

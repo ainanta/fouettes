@@ -1,6 +1,7 @@
 //! SQLite-backed Agent journal; durable IO stays outside agent-core.
 //! SQLite 支撑的 Agent journal；持久 IO 保持在 agent-core 之外。
 
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 use std::path::Path;
@@ -10,6 +11,7 @@ use fouettes_agent_core::journal::JournalState;
 use fouettes_agent_core::reconciliation::{
     decode_snapshot_baseline, AttributedWrite, DataState, SnapshotBaseline,
 };
+use fouettes_agent_core::retention::SnapshotReference;
 use fouettes_proto::{ExecutionError, Intent, IntentError};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
@@ -379,6 +381,41 @@ impl Journal {
             entries.push(decode_row(row?)?);
         }
         Ok(entries)
+    }
+
+    /// Summary: loads snapshots protected by unfinished journal work or goal-bound work.
+    /// 加载受未完结 journal 工作或 goal 关联工作保护的快照。
+    /// Invariants: before P29 goal completion is not observable locally, so every non-empty goal ID is protected.
+    /// P29 前本地无法观测 goal 完成，因此所有非空 goal ID 均受保护。
+    /// Errors: malformed active baselines fail closed instead of permitting deletion.
+    /// 活动基线畸形时失败关闭，不允许删除。
+    pub(crate) fn active_snapshot_references(
+        &self,
+    ) -> Result<BTreeSet<SnapshotReference>, JournalError> {
+        let mut references = BTreeSet::new();
+        for entry in self.scan()? {
+            if !entry.intent.touches_data
+                || (entry.state == JournalState::Result && entry.intent.goal_id.is_empty())
+            {
+                continue;
+            }
+            let Some(before_image) = entry.before_image.as_deref() else {
+                continue;
+            };
+            let service = entry
+                .intent
+                .target
+                .strip_prefix("/svc/")
+                .ok_or(JournalError::InvalidSnapshotBaseline)?;
+            let baseline = decode_snapshot_baseline(before_image, service)
+                .map_err(|_| JournalError::InvalidSnapshotBaseline)?
+                .ok_or(JournalError::InvalidSnapshotBaseline)?;
+            references.insert(SnapshotReference {
+                service: baseline.service,
+                snapshot_id: baseline.snapshot_id,
+            });
+        }
+        Ok(references)
     }
 
     /// Summary: loads one baseline and every later successful write for the same service.

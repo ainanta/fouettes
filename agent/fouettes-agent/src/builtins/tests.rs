@@ -9,6 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use fouettes_agent_core::journal::JournalState;
 use fouettes_agent_core::reconciliation::{encode_snapshot_baseline, SnapshotBaseline};
+use fouettes_agent_core::retention::RetentionPolicy;
 use fouettes_config::{ExecutorConfig, ExecutorLaunch, SandboxConfig};
 use fouettes_proto::{decode, encode, ExecutionError, Intent, IntentResponse, Saga, Ulid, Value};
 use rusqlite::Connection;
@@ -33,6 +34,7 @@ struct FakeServices {
     calls: Rc<RefCell<Vec<String>>>,
     fail_start: Rc<Cell<bool>>,
     rename_source_parent_on_stop: Rc<RefCell<Option<PathBuf>>>,
+    on_stop: Rc<RefCell<Option<Box<dyn FnOnce()>>>>,
 }
 
 impl FakeServices {
@@ -41,6 +43,7 @@ impl FakeServices {
             calls: Rc::new(RefCell::new(Vec::new())),
             fail_start: Rc::new(Cell::new(false)),
             rename_source_parent_on_stop: Rc::new(RefCell::new(None)),
+            on_stop: Rc::new(RefCell::new(None)),
         }
     }
 }
@@ -50,6 +53,10 @@ impl ServiceRunner for FakeServices {
     async fn run(&self, action: &'static str, unit: &str) -> Result<(), ExecutionError> {
         self.calls.borrow_mut().push(format!("{action}:{unit}"));
         if action == "stop" {
+            let on_stop = self.on_stop.borrow_mut().take();
+            if let Some(on_stop) = on_stop {
+                on_stop();
+            }
             if let Some(parent) = self.rename_source_parent_on_stop.borrow_mut().take() {
                 fs::rename(&parent, parent.with_extension("offline")).expect("inject storage loss");
             }
@@ -618,6 +625,51 @@ async fn snapshot_replace_when_snapshot_exists_stops_replaces_starts_and_journal
         restored_metadata.permissions().mode(),
         original_metadata.permissions().mode()
     );
+    assert_eq!(
+        harness.services.calls.borrow().as_slice(),
+        ["stop:web.service", "start:web.service"]
+    );
+}
+
+#[tokio::test]
+async fn snapshot_replace_when_retention_deletes_open_snapshot_during_stop_restores_and_restarts() {
+    let harness = harness();
+    let target = harness.directory.path().join("data/service.db");
+    prepare_snapshot_rollback(&harness, &target);
+    let journal = Journal::open(&harness.journal_path).expect("source completion journal");
+    journal
+        .record_executed("snapshot-source", 3)
+        .expect("source executed");
+    journal
+        .record_result("snapshot-source", &[0xa0], 4)
+        .expect("source result");
+    let quarantine_root = harness.directory.path().join("quarantine");
+    let retention_journal_path = harness.journal_path.clone();
+    let snapshot_path = quarantine_root
+        .join("snapshots/web")
+        .join(format!("{SNAPSHOT_ID}.db"));
+    let deleted_snapshot_path = snapshot_path.clone();
+    *harness.services.on_stop.borrow_mut() = Some(Box::new(move || {
+        let retention_journal = Journal::open(&retention_journal_path).expect("retention journal");
+        let sweeper = crate::retention::SnapshotSweeper::new(
+            quarantine_root,
+            retention_journal,
+            RetentionPolicy {
+                keep_latest: 0,
+                ttl_ms: 0,
+                min_free_bytes: 1,
+            },
+            Duration::from_secs(60),
+        );
+        let summary = sweeper.sweep_once().expect("sweep during stop");
+        assert_eq!(summary.deleted, 1);
+        assert!(!deleted_snapshot_path.exists());
+    }));
+    let work = intent("snapshot-replace", "replace", 2, "/svc/web", replace_args());
+    let response = execute(&harness, &work).await;
+    assert_success(&harness, &work, &response);
+    assert_eq!(database_values(&target), ["snapshot"]);
+    assert!(!snapshot_path.exists());
     assert_eq!(
         harness.services.calls.borrow().as_slice(),
         ["stop:web.service", "start:web.service"]

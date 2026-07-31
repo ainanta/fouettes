@@ -252,7 +252,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::snapshot::SqliteBeforeImage;
+    use crate::snapshot::{test_retention_policy, SqliteBeforeImage};
     use crate::state_machine::{
         BeforeImageCapture, Clock, IntentExecutor, ReceiveDisposition, StateMachine,
     };
@@ -432,7 +432,11 @@ mod tests {
     ) -> (TestMachine, BTreeMap<String, PathBuf>) {
         let sources = BTreeMap::from([("db".to_owned(), source.to_owned())]);
         let journal = Journal::open(&directory.join("agent.db")).expect("journal");
-        let capture = SqliteBeforeImage::new(sources.clone(), directory.join("quarantine"));
+        let capture = SqliteBeforeImage::new(
+            sources.clone(),
+            directory.join("quarantine"),
+            test_retention_policy(),
+        );
         let machine = StateMachine::new(
             journal,
             capture,
@@ -598,7 +602,11 @@ mod tests {
         let (machine, sources) = machine(directory.path(), &source, AdapterBehavior::Write);
         let work = intent();
         machine.receive(&work).expect("receive");
-        let capture = SqliteBeforeImage::new(sources, directory.path().join("quarantine"));
+        let capture = SqliteBeforeImage::new(
+            sources,
+            directory.path().join("quarantine"),
+            test_retention_policy(),
+        );
         let captured = capture.capture(&work).expect("snapshot");
         machine
             .journal_for_test()

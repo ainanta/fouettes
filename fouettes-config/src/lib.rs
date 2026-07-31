@@ -17,6 +17,10 @@ const DEFAULT_RECONNECT_MAX_MS: u64 = 5_000;
 const DEFAULT_AGENT_JOURNAL_PATH: &str = "fouettes-agent.db";
 const DEFAULT_SQLITE_SOURCES_JSON: &str = "{}";
 const DEFAULT_SERVICE_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_SNAPSHOT_KEEP_LATEST: usize = 3;
+const DEFAULT_SNAPSHOT_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_SNAPSHOT_MIN_FREE_BYTES: u64 = 268_435_456;
+const DEFAULT_SNAPSHOT_SWEEP_INTERVAL_MS: u64 = 60 * 60 * 1000;
 const DEFAULT_EXECUTORS_JSON: &str = "[]";
 const DEFAULT_EXECUTOR_HANDSHAKE_TIMEOUT_MS: u64 = 2_000;
 const DEFAULT_EXECUTOR_HEALTH_TIMEOUT_MS: u64 = 3_000;
@@ -93,6 +97,35 @@ impl Default for SandboxConfig {
     }
 }
 
+/// Summary: validated snapshot-retention limits and background sweep timing.
+/// 经校验的快照保留限制与后台清扫周期。
+/// Invariants: count and TTL defaults are fixed by the data-recovery contract; space and sweep settings are positive.
+/// 数量与 TTL 默认值由数据恢复契约固定；空间与清扫配置均为正数。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotRetentionConfig {
+    /// Newest snapshots retained per service before active-reference exemptions.
+    /// 活动引用豁免前每服务保留的最新快照数。
+    pub keep_latest: usize,
+    /// Maximum age of an unprotected snapshot. 未受保护快照的最大年龄。
+    pub ttl: Duration,
+    /// Required available bytes on the quarantine volume before capture.
+    /// 捕获前 quarantine 所在卷必须可用的字节数。
+    pub min_free_bytes: u64,
+    /// Interval between completed background sweep attempts. 后台清扫尝试之间的间隔。
+    pub sweep_interval: Duration,
+}
+
+impl Default for SnapshotRetentionConfig {
+    fn default() -> Self {
+        Self {
+            keep_latest: DEFAULT_SNAPSHOT_KEEP_LATEST,
+            ttl: Duration::from_millis(DEFAULT_SNAPSHOT_TTL_MS),
+            min_free_bytes: DEFAULT_SNAPSHOT_MIN_FREE_BYTES,
+            sweep_interval: Duration::from_millis(DEFAULT_SNAPSHOT_SWEEP_INTERVAL_MS),
+        }
+    }
+}
+
 /// Summary: validated child-process supervision settings shared by every executor kind.
 /// 所有 executor 种类共享且经校验的子进程监管设置。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -145,6 +178,9 @@ pub struct AgentConfig {
     /// Locally controlled service-name to absolute SQLite database mapping for data snapshots.
     /// 数据快照使用的本地受控“服务名到 SQLite 绝对路径”映射。
     pub sqlite_sources: BTreeMap<String, PathBuf>,
+    /// Snapshot retention policy and mandatory free-space watermark.
+    /// 快照保留策略与强制可用空间低水位。
+    pub snapshot_retention: SnapshotRetentionConfig,
     /// Executor launch and supervision configuration. executor 启动与监管配置。
     pub executor: ExecutorConfig,
     /// Maximum time for one built-in systemd transition. 单次内置 systemd 迁移的最长耗时。
@@ -219,6 +255,7 @@ fn load_agent(read: impl Fn(&str) -> Option<String>) -> Result<AgentConfig, Conf
         DEFAULT_AGENT_JOURNAL_PATH,
     )?);
     let sqlite_sources = load_sqlite_sources(&read)?;
+    let snapshot_retention = load_snapshot_retention(&read)?;
     let executor = load_executor(&read)?;
     let service_timeout = duration(
         &read,
@@ -236,6 +273,7 @@ fn load_agent(read: impl Fn(&str) -> Option<String>) -> Result<AgentConfig, Conf
         reconnect_max,
         journal_path,
         sqlite_sources,
+        snapshot_retention,
         executor,
         service_timeout,
     })
@@ -274,6 +312,26 @@ fn is_valid_snapshot_service(service: &str) -> bool {
         && service
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+}
+
+fn load_snapshot_retention(
+    read: &impl Fn(&str) -> Option<String>,
+) -> Result<SnapshotRetentionConfig, ConfigError> {
+    let defaults = SnapshotRetentionConfig::default();
+    Ok(SnapshotRetentionConfig {
+        min_free_bytes: positive_unsigned64(
+            read,
+            "FOUETTES_AGENT_SNAPSHOT_MIN_FREE_BYTES",
+            defaults.min_free_bytes,
+        )?,
+        sweep_interval: duration(
+            read,
+            "FOUETTES_AGENT_SNAPSHOT_SWEEP_INTERVAL_MS",
+            u64::try_from(defaults.sweep_interval.as_millis())
+                .map_err(|_| ConfigError::new("default snapshot sweep interval is too large"))?,
+        )?,
+        ..defaults
+    })
 }
 
 fn load_executor(read: &impl Fn(&str) -> Option<String>) -> Result<ExecutorConfig, ConfigError> {
@@ -580,6 +638,10 @@ mod tests {
         );
         assert!(config.executor.launches.is_empty());
         assert!(config.sqlite_sources.is_empty());
+        assert_eq!(
+            config.snapshot_retention,
+            SnapshotRetentionConfig::default()
+        );
         assert_eq!(config.service_timeout, Duration::from_millis(30_000));
         assert_eq!(config.executor.max_restarts, DEFAULT_EXECUTOR_MAX_RESTARTS);
         assert!(config.executor.restart_initial <= config.executor.restart_max);
@@ -694,6 +756,36 @@ mod tests {
             error.to_string(),
             "FOUETTES_AGENT_JOURNAL_PATH must not be empty"
         );
+    }
+
+    #[test]
+    fn agent_config_when_snapshot_retention_is_valid_preserves_limits() {
+        let mut values = values();
+        values.insert("FOUETTES_AGENT_SNAPSHOT_MIN_FREE_BYTES", "1048576");
+        values.insert("FOUETTES_AGENT_SNAPSHOT_SWEEP_INTERVAL_MS", "60000");
+        let config = load(&values).expect("valid snapshot retention");
+        assert_eq!(config.snapshot_retention.min_free_bytes, 1_048_576);
+        assert_eq!(
+            config.snapshot_retention.sweep_interval,
+            Duration::from_millis(60_000)
+        );
+        assert_eq!(config.snapshot_retention.keep_latest, 3);
+        assert_eq!(
+            config.snapshot_retention.ttl,
+            Duration::from_millis(7 * 24 * 60 * 60 * 1000)
+        );
+    }
+
+    #[test]
+    fn agent_config_when_snapshot_retention_is_zero_rejects() {
+        for name in [
+            "FOUETTES_AGENT_SNAPSHOT_MIN_FREE_BYTES",
+            "FOUETTES_AGENT_SNAPSHOT_SWEEP_INTERVAL_MS",
+        ] {
+            let mut values = values();
+            values.insert(name, "0");
+            assert!(load(&values).is_err(), "{name} must reject zero");
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ use std::time::Duration;
 use fouettes_agent_core::reconciliation::{
     decode_snapshot_baseline, encode_snapshot_baseline, DataState, SnapshotBaseline,
 };
+use fouettes_agent_core::retention::RetentionPolicy;
 use fouettes_proto::{DataWriteProof, ExecutionError, Intent, Ulid};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
@@ -26,8 +27,8 @@ const SNAPSHOT_FILE_MODE: u32 = 0o600;
 
 /// Summary: reads free space at the snapshot filesystem boundary.
 /// 在快照文件系统边界读取可用空间。
-/// Invariants: this module records the reading but applies no threshold; retention policy owns rejection.
-/// 本模块只读取数值，不应用阈值；拒绝策略由 retention 策略持有。
+/// Invariants: the caller injects the threshold; low space is a hard capture failure.
+/// 调用方注入阈值；低空间是硬捕获失败。
 pub(crate) trait DiskSpaceProbe {
     /// Summary: returns bytes available to the Agent on the volume containing `path`.
     /// 返回 `path` 所在卷上 Agent 可用的字节数。
@@ -72,6 +73,7 @@ impl DiskSpaceProbe for SystemDiskSpace {
 pub(crate) struct SqliteBeforeImage<D = SystemDiskSpace> {
     sources: BTreeMap<String, PathBuf>,
     quarantine_root: PathBuf,
+    retention_policy: RetentionPolicy,
     disk_space: D,
     clock: SystemClock,
 }
@@ -79,10 +81,15 @@ pub(crate) struct SqliteBeforeImage<D = SystemDiskSpace> {
 impl SqliteBeforeImage<SystemDiskSpace> {
     /// Summary: constructs the production capture from locally controlled paths.
     /// 使用本地受控路径构造生产捕获器。
-    pub(crate) fn new(sources: BTreeMap<String, PathBuf>, quarantine_root: PathBuf) -> Self {
+    pub(crate) fn new(
+        sources: BTreeMap<String, PathBuf>,
+        quarantine_root: PathBuf,
+        retention_policy: RetentionPolicy,
+    ) -> Self {
         Self {
             sources,
             quarantine_root,
+            retention_policy,
             disk_space: SystemDiskSpace,
             clock: SystemClock,
         }
@@ -94,11 +101,13 @@ impl<D> SqliteBeforeImage<D> {
     fn with_disk_space(
         sources: BTreeMap<String, PathBuf>,
         quarantine_root: PathBuf,
+        retention_policy: RetentionPolicy,
         disk_space: D,
     ) -> Self {
         Self {
             sources,
             quarantine_root,
+            retention_policy,
             disk_space,
             clock: SystemClock,
         }
@@ -118,7 +127,13 @@ impl<D: DiskSpaceProbe> BeforeImageCapture for SqliteBeforeImage<D> {
             )
         })?;
         let directory = prepare_snapshot_directory(&self.quarantine_root, service)?;
-        let _available_bytes = self.disk_space.available_bytes(&directory)?;
+        let available_bytes = self.disk_space.available_bytes(&directory)?;
+        if !self.retention_policy.has_sufficient_space(available_bytes) {
+            return Err(failure(
+                "snapshot_low_disk_space",
+                "snapshot capability is unavailable below the disk watermark; the data-changing Intent was not executed",
+            ));
+        }
         let timestamp = self.clock.now_ms().map_err(|_| {
             failure(
                 "snapshot_clock_failed",
@@ -339,14 +354,7 @@ fn service_name(intent: &Intent) -> Result<&str, ExecutionError> {
             "data Intent target must identify one service",
         )
     })?;
-    let valid = !service.is_empty()
-        && service.len() <= 64
-        && service != "."
-        && service != ".."
-        && service
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte));
-    if valid {
+    if is_valid_service_name(service) {
         Ok(service)
     } else {
         Err(failure(
@@ -354,6 +362,16 @@ fn service_name(intent: &Intent) -> Result<&str, ExecutionError> {
             "data Intent target must identify one service",
         ))
     }
+}
+
+pub(crate) fn is_valid_service_name(service: &str) -> bool {
+    !service.is_empty()
+        && service.len() <= 64
+        && service != "."
+        && service != ".."
+        && service
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
 }
 
 fn prepare_snapshot_directory(root: &Path, service: &str) -> Result<PathBuf, ExecutionError> {
@@ -587,6 +605,15 @@ fn failure(code: &str, message: &str) -> ExecutionError {
 }
 
 #[cfg(test)]
+pub(crate) fn test_retention_policy() -> RetentionPolicy {
+    RetentionPolicy {
+        keep_latest: 3,
+        ttl_ms: 7 * 24 * 60 * 60 * 1000,
+        min_free_bytes: 1,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::cell::Cell;
 
@@ -700,7 +727,11 @@ mod tests {
     fn machine(directory: &Path, sources: BTreeMap<String, PathBuf>) -> TestMachine {
         let journal = Journal::open(&directory.join("agent.db")).expect("journal");
         let source = sources.get("db").cloned();
-        let capture = SqliteBeforeImage::new(sources, directory.join("quarantine"));
+        let capture = SqliteBeforeImage::new(
+            sources,
+            directory.join("quarantine"),
+            test_retention_policy(),
+        );
         let machine = StateMachine::new(
             journal,
             capture,
@@ -866,7 +897,11 @@ mod tests {
         let directory = TempDir::new().expect("temporary directory");
         let target = directory.path().join("service.conf");
         fs::write(&target, b"original\0bytes").expect("config fixture");
-        let capture = SqliteBeforeImage::new(BTreeMap::new(), directory.path().join("quarantine"));
+        let capture = SqliteBeforeImage::new(
+            BTreeMap::new(),
+            directory.path().join("quarantine"),
+            test_retention_policy(),
+        );
         let mut work = intent(false);
         work.target = target.to_string_lossy().into_owned();
         let captured = capture.capture(&work).expect("config before-image");
@@ -887,7 +922,11 @@ mod tests {
     fn snapshot_when_config_target_is_missing_captures_typed_absence() {
         let directory = TempDir::new().expect("temporary directory");
         let target = directory.path().join("missing.conf");
-        let capture = SqliteBeforeImage::new(BTreeMap::new(), directory.path().join("quarantine"));
+        let capture = SqliteBeforeImage::new(
+            BTreeMap::new(),
+            directory.path().join("quarantine"),
+            test_retention_policy(),
+        );
         let mut work = intent(false);
         work.target = target.to_string_lossy().into_owned();
         let captured = capture.capture(&work).expect("missing config image");
@@ -902,7 +941,11 @@ mod tests {
         let directory = TempDir::new().expect("temporary directory");
         let target = directory.path().join("source.db");
         create_source(&target);
-        let capture = SqliteBeforeImage::new(BTreeMap::new(), directory.path().join("quarantine"));
+        let capture = SqliteBeforeImage::new(
+            BTreeMap::new(),
+            directory.path().join("quarantine"),
+            test_retention_policy(),
+        );
         for verb in ["snapshot-replace", "quarantine-restore"] {
             let mut work = intent(false);
             work.verb = verb.to_owned();
@@ -948,6 +991,7 @@ mod tests {
         let capture = SqliteBeforeImage::with_disk_space(
             BTreeMap::from([("db".to_owned(), source_path.clone())]),
             directory.path().join("quarantine"),
+            test_retention_policy(),
             UnavailableSpace,
         );
         let error = capture.capture(&intent(true)).expect_err("space failure");
@@ -958,5 +1002,66 @@ mod tests {
                 .len()
                 > 0
         );
+    }
+
+    struct FixedSpace(u64);
+
+    impl DiskSpaceProbe for FixedSpace {
+        fn available_bytes(&self, _path: &Path) -> Result<u64, ExecutionError> {
+            Ok(self.0)
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_when_space_is_below_watermark_blocks_intent_before_checkpoint_and_execution()
+    {
+        let directory = TempDir::new().expect("temporary directory");
+        let source_path = directory.path().join("source.db");
+        let _source = create_source(&source_path);
+        let capture = SqliteBeforeImage::with_disk_space(
+            BTreeMap::from([("db".to_owned(), source_path.clone())]),
+            directory.path().join("quarantine"),
+            RetentionPolicy {
+                min_free_bytes: 1025,
+                ..test_retention_policy()
+            },
+            FixedSpace(1024),
+        );
+        let journal = Journal::open(&directory.path().join("agent.db")).expect("journal");
+        let machine = StateMachine::new(
+            journal,
+            capture,
+            CountingExecutor {
+                calls: Cell::new(0),
+                source: Some(source_path.clone()),
+            },
+            FixedClock,
+        );
+        machine.on_lease_grant(1).expect("initial lease");
+        let work = intent(true);
+        let receipt = machine.receive(&work).expect("low-space receipt");
+        assert_eq!(receipt.disposition, ReceiveDisposition::Advance);
+        assert!(matches!(receipt.response, IntentResponse::Ack { .. }));
+        let response = machine.advance("key").await.expect("low-space response");
+        assert!(matches!(
+            response,
+            IntentResponse::Failure { error: ExecutionError { ref code, ref message }, .. }
+                if code == "snapshot_low_disk_space"
+                    && message.contains("data-changing Intent was not executed")
+        ));
+        assert_eq!(machine.executor_for_test().calls.get(), 0);
+        assert!(
+            fs::metadata(source_path.with_extension("db-wal"))
+                .expect("WAL remains")
+                .len()
+                > 0
+        );
+        let entry = machine
+            .journal_for_test()
+            .load("key")
+            .expect("load")
+            .expect("entry");
+        assert_eq!(entry.state, JournalState::Result);
+        assert_eq!(entry.before_image, None);
     }
 }

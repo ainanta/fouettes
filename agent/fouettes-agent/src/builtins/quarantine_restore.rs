@@ -46,7 +46,7 @@ pub(crate) fn execute(
                 )
             })?;
         let request = validated_request(quarantine_root, &target, service, snapshot_id)?;
-        validate_snapshot(&request)?;
+        let mut snapshot = open_snapshot(&request)?;
         let _guard = lock_allowed(
             reconciler,
             intent,
@@ -55,7 +55,7 @@ pub(crate) fn execute(
             request.target,
             approval.as_ref(),
         )?;
-        restore(&request, "quarantine_restore_failed")
+        restore(&request, &mut snapshot, "quarantine_restore_failed")
     })();
     match result {
         Ok(()) => success(fouettes_proto::Value::Map(vec![boolean_field(
@@ -89,27 +89,25 @@ pub(crate) fn validated_request<'a>(
     })
 }
 
-/// Summary: copies a regular, non-symlink snapshot and atomically replaces the destination.
-/// 复制普通非符号链接快照，并原子替换目标。
+/// Summary: copies an already validated open snapshot and atomically replaces the destination.
+/// 复制已校验且已打开的快照，并原子替换目标。
+/// Invariants: the caller holds `source` across every intervening service mutation; no path is reopened.
+/// 调用方在所有中间服务变更期间持有 `source`；不按路径重新打开。
 pub(crate) fn restore(
     request: &SnapshotRequest<'_>,
+    source: &mut File,
     failure_code: &str,
 ) -> Result<(), fouettes_proto::ExecutionError> {
-    let mut source = open_snapshot(request)?;
     atomic_replace(request.target, failure_code, |temporary| {
-        io::copy(&mut source, temporary).map(|_| ())
+        io::copy(source, temporary).map(|_| ())
     })
 }
 
-/// Summary: rejects an absent or invalid snapshot before a service is stopped.
-/// 在停止服务前拒绝缺失或非法快照。
-pub(crate) fn validate_snapshot(
+/// Summary: opens a regular, non-symlink snapshot before any service mutation.
+/// 在任何服务变更前打开普通非符号链接快照。
+pub(crate) fn open_snapshot(
     request: &SnapshotRequest<'_>,
-) -> Result<(), fouettes_proto::ExecutionError> {
-    open_snapshot(request).map(|_| ())
-}
-
-fn open_snapshot(request: &SnapshotRequest<'_>) -> Result<File, fouettes_proto::ExecutionError> {
+) -> Result<File, fouettes_proto::ExecutionError> {
     let source = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)

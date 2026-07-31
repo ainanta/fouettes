@@ -8,7 +8,7 @@ use fouettes_agent_core::approval::{decide_rollback, HumanApproval, RollbackDeci
 use fouettes_agent_core::reconciliation::DataState;
 use fouettes_proto::{Intent, ResultOutcome, Value};
 
-use super::quarantine_restore::{restore, validate_snapshot, validated_request};
+use super::quarantine_restore::{open_snapshot, restore, validated_request};
 use super::service_stop::{validate_unit, ServiceRunner};
 use super::{decode_args_with_optional, failure, required_text, success};
 use crate::reconciliation::{ReconciliationError, RollbackWriteGuard, SqliteReconciler};
@@ -17,8 +17,10 @@ use crate::state_machine::Clock;
 /// Summary: reconciles and authorizes a validated snapshot before any service or file mutation.
 /// 在任何服务或文件修改前，对已校验快照完成对账与授权。
 /// Invariants: missing snapshots and reconciliation failures stop nothing; suspected writes require matching approval;
-/// after a successful stop, start is attempted even if replacement fails.
-/// 不变量：快照缺失与对账失败不停止服务；疑似写入需要匹配批准；停止成功后，即使替换失败也会尝试启动。
+/// the validated snapshot descriptor stays open across stop and replacement; after a successful stop,
+/// start is attempted even if replacement fails.
+/// 不变量：快照缺失与对账失败不停止服务；疑似写入需要匹配批准；已校验快照描述符在停服与替换期间保持打开；
+/// 停止成功后，即使替换失败也会尝试启动。
 pub(crate) async fn execute<R: ServiceRunner + ?Sized>(
     quarantine_root: &Path,
     runner: &R,
@@ -61,7 +63,7 @@ async fn replace<R: ServiceRunner + ?Sized>(
             )
         })?;
     let request = validated_request(quarantine_root, &target, service, snapshot_id)?;
-    validate_snapshot(&request)?;
+    let mut snapshot = open_snapshot(&request)?;
     let _guard = lock_allowed(
         reconciler,
         intent,
@@ -74,7 +76,7 @@ async fn replace<R: ServiceRunner + ?Sized>(
         .now_ms()
         .map_err(|_| failure("clock_failed", "rollback clock failed"))?;
     runner.run("stop", unit).await?;
-    let replacement = restore(&request, "snapshot_replace_failed");
+    let replacement = restore(&request, &mut snapshot, "snapshot_replace_failed");
     let restart = runner.run("start", unit).await;
     let started_at = clock
         .now_ms()

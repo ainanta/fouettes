@@ -51,6 +51,7 @@
 - Intent 监听与 9P 监听分离，仅绑定 loopback；端口由 `FOUETTES_HUB_INTENT_PORT` 配置，默认 `5641`。Agent 通过 `FOUETTES_AGENT_HUB_ADDR` 连接，默认 `localhost:5641`，主机名同时用于 TLS 服务端身份验证。
 - Agent 必须提供 `FOUETTES_AGENT_TLS_CA_CERT`、`FOUETTES_AGENT_TLS_CERT`、`FOUETTES_AGENT_TLS_KEY`，不存在跳过证书校验的开关。续租间隔与 TTL 分别由 `FOUETTES_AGENT_LEASE_RENEW_MS`、`FOUETTES_AGENT_LEASE_TTL_MS` 配置，默认 1000/5000 毫秒且续租间隔必须小于 TTL；重连初始/最大退避由 `FOUETTES_AGENT_RECONNECT_INITIAL_MS`、`FOUETTES_AGENT_RECONNECT_MAX_MS` 配置，默认 200/5000 毫秒。
 - Agent 本地 journal 路径由 `FOUETTES_AGENT_JOURNAL_PATH` 配置，默认 `fouettes-agent.db`，必须使用独立于 Hub 数据库的 SQLite 文件；空路径拒绝启动。数据服务 SQLite 来源由 `FOUETTES_AGENT_SQLITE_SOURCES` 配置，是服务名到本机绝对路径的 JSON object，默认 `{}`；Intent 不得指定宿主机源路径，数据动词缺少本地映射时快照失败且不执行。内置服务控制超时由 `FOUETTES_AGENT_SERVICE_TIMEOUT_MS` 配置，默认 30000 毫秒且必须为正。
+- 快照所在卷的最低可用字节数由 `FOUETTES_AGENT_SNAPSHOT_MIN_FREE_BYTES` 配置，默认 268435456；后台清扫周期由 `FOUETTES_AGENT_SNAPSHOT_SWEEP_INTERVAL_MS` 配置，默认 3600000 毫秒，二者必须为正。每服务保留最近 3 份及 7 天 TTL 是固定恢复契约，不提供放宽开关。
 - Executor 启动清单由 `FOUETTES_AGENT_EXECUTORS` 配置，是 `[{"name":"...","program":"...","args":["..."],"verbs":["..."]}]` 形式的 JSON 数组，默认空数组；`program/args` 不经过 shell，name 必须唯一，verb 必须非空且全局唯一，内置回滚名称不得分配给 executor。握手、health、TERM/KILL 宽限、重启初始/最大退避分别由 `FOUETTES_AGENT_EXECUTOR_HANDSHAKE_TIMEOUT_MS`、`FOUETTES_AGENT_EXECUTOR_HEALTH_TIMEOUT_MS`、`FOUETTES_AGENT_EXECUTOR_TERMINATION_GRACE_MS`、`FOUETTES_AGENT_EXECUTOR_RESTART_INITIAL_MS`、`FOUETTES_AGENT_EXECUTOR_RESTART_MAX_MS` 配置，默认 2000/3000/500/100/2000 毫秒；`FOUETTES_AGENT_EXECUTOR_MAX_RESTARTS` 是每种 executor 在 agent 生命周期内的总重启预算，默认 5，允许配置为 0。
 - Executor 沙箱没有关闭开关。`FOUETTES_AGENT_SANDBOX_CPU_QUOTA_PERCENT`、`FOUETTES_AGENT_SANDBOX_MEMORY_MAX_BYTES`、`FOUETTES_AGENT_SANDBOX_PIDS_MAX` 分别配置 CPU 单核百分比、内存字节数与任务数上限，默认 100、268435456、64，必须为正。cgroup、工作区、quarantine 根目录分别由 `FOUETTES_AGENT_SANDBOX_CGROUP_ROOT`、`FOUETTES_AGENT_SANDBOX_WORK_ROOT`、`FOUETTES_AGENT_SANDBOX_QUARANTINE_ROOT` 配置；helper 与 sudo 的绝对路径由 `FOUETTES_AGENT_SANDBOX_HELPER_PATH`、`FOUETTES_AGENT_SANDBOX_SUDO_PATH` 配置。默认值见 `config/agent.env.example`。
 - 传输帧为四字节大端长度前缀加封闭确定性 CBOR envelope，body 上限 1 MiB。控制消息承载租约请求/授予及关键 executor 事件；Intent 与 ACK/result/failure/uncertain/rejected 以嵌套原始 CBOR 字节承载，字段与拒绝规则见 `proto/intent.cddl`，未知类型、错误方向、缺字段及变体外字段一律拒绝。`failure` 是带 `error { code, message }` 的确定执行失败，与成功和不确定终态严格区分；`rejected` 仅表示执行前的 fencing 或断链准入拒收，不表示执行结果不确定，也不触发 uncertain 审计与人工处理。握手拒绝与重启耗尽事件仅包含 executor 种类、封闭事件类别及非机密诊断，不携带命令参数或执行载荷，取得租约后发送，断链期间待报。
@@ -273,11 +274,11 @@ snapshot_id + 对账基线写 journal before-image 行
 
 `VACUUM INTO` 只写服务目录内的隐藏临时文件；完成后先以 `wal_checkpoint(PASSIVE)` 复核生成期间没有并发 WAL 写入，再设置 `0600`、同步文件，以不覆盖既有文件的硬链接发布为 `<ULID>.db`，删除临时名并同步目录。`snapshots/` 与服务目录必须为 `0700`；quarantine 根目录保留供两个独立系统身份定位各自子目录的遍历权限，但快照树只对 Agent 可写。快照 ID 使用注入时钟与随机源生成的规范大写 ULID。
 
-数据类 before-image 是封闭确定性 CBOR map：`{"snapshot_id": text, "size": uint, "wal_frames": uint}`；`size` 是快照完成后的源主库字节数，`wal_frames` 来自成功 TRUNCATE 的返回值，因而基线为零。服务路由的非数据类沿用空 CBOR map；绝对文件 target 的配置类保存 `{"config": bytes}`。快照已发布而 journal 尚未提交时发生崩溃，恢复会生成新 ID；未引用文件由 retention 清理，绝不把未落 journal 的快照冒充 before-image。快照前通过磁盘空间检查接口读取 quarantine 所在卷可用空间，低水位阈值与拒绝逻辑由 retention 模块实现。
+数据类 before-image 是封闭确定性 CBOR map：`{"snapshot_id": text, "size": uint, "wal_frames": uint}`；`size` 是快照完成后的源主库字节数，`wal_frames` 来自成功 TRUNCATE 的返回值，因而基线为零。服务路由的非数据类沿用空 CBOR map；绝对文件 target 的配置类保存 `{"config": bytes}`。快照已发布而 journal 尚未提交时发生崩溃，恢复会生成新 ID；未引用文件由 retention 清理，绝不把未落 journal 的快照冒充 before-image。快照前通过磁盘空间检查接口读取 quarantine 所在卷可用空间，低于配置水位立即以 `snapshot_low_disk_space` 持久化确定失败；检查发生在 checkpoint、归因表修改与 Executor 调用之前，probe 失败同样拒绝，均不得降级为警告。
 
 ### 6.2 回滚
 
-回滚执行前必须先完成 §6.3 对账；目标必须与服务对应的本地 SQLite 源一致。对账放行后、任何服务或文件修改前，Agent 复核源状态并以 `BEGIN IMMEDIATE` 持有写锁直至 rename 完成；锁等待、状态或 data version 变化均失败关闭，并发写入必须重新批准。`snapshot-replace` 随后依次停止服务 → 快照原子替换 → 启动服务；`quarantine-restore` 使用同一闸门，任何其他恢复路径不得绕开对账。停机时长如实记入 result。逆操作已在注册表声明（§3.2 `inverse` NOT NULL）。
+回滚执行前必须先完成 §6.3 对账；目标必须与服务对应的本地 SQLite 源一致。对账放行后、任何服务或文件修改前，Agent 复核源状态并以 `BEGIN IMMEDIATE` 持有写锁直至 rename 完成；锁等待、状态或 data version 变化均失败关闭，并发写入必须重新批准。`snapshot-replace` 随后依次停止服务 → 快照原子替换 → 启动服务；`quarantine-restore` 使用同一闸门，任何其他恢复路径不得绕开对账。预检打开的快照描述符必须持续持有到替换完成，停服后不得按路径重开；retention 在回滚期间 unlink 快照路径时，恢复仍从已打开描述符读取。停机时长如实记入 result。逆操作已在注册表声明（§3.2 `inverse` NOT NULL）。
 
 ### 6.3 人工写入检测（MVP 基础版）
 
@@ -301,7 +302,11 @@ Agent 以既有 `failure` 响应的 `human_approval_required` 稳定错误码打
 
 ### 6.5 快照 retention
 
-每数据服务保留最近 3 份 + 7 天 TTL；磁盘低水位时快照钩子拒绝执行——不具备快照能力的动词不准碰数据。
+每数据服务保留最近 3 份且年龄不超过 7 天的快照；超出最近 3 份与超过 7 天两个删除条件取并集，恰好 7 天仍保留。快照年龄与新旧顺序从规范大写 ULID 取得，不依赖可修改的文件 mtime。Agent 启动后立即清扫一次，随后按配置周期执行；每次先完整枚举与读取活动引用，再执行删除，删除成功与失败均以 service、snapshot_id 和原因记录结构化日志。
+
+`before-image`、`executed`、`uncertain` journal 行引用的快照豁免删除；这些豁免是最新 3 份之外的额外保留。goal 在 P29 接线前没有到达 Agent 的完成通知，因此任何非空 `goal_id` 的 before-image 引用都保守视为活动引用，不根据单个 Intent 的 `result` 推断整个 goal 已完成；空 `goal_id` 的普通 `result` 可参与清理。活动基线解析失败时整轮不删除，绝不以证据缺失放行清理。
+
+清扫器只枚举 `quarantine/snapshots/<svc>/<ULID>.db` 形式的普通非符号链接文件，忽略临时名、非法服务名、非规范 ULID、其他文件类型和链接目录。从 quarantine 根开始逐层以 `O_DIRECTORY | O_NOFOLLOW` 打开目录，枚举与最终 `unlinkat` 共享固定的 snapshots/service 目录描述符，不在删除前重新解析中间路径，也不接受任何 Intent 提供的删除路径。磁盘低水位时快照钩子拒绝执行——不具备快照能力的动词不准碰数据。
 
 ---
 
