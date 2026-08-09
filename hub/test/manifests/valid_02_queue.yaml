@@ -1,0 +1,22 @@
+goal: heal
+target:
+  svc: api
+  nodes:
+    selector: { env: staging, shard: 2, enabled: false }
+constraints:
+  - { no-touch: svc/db }
+  - { no-touch: svc/queue }
+budget:
+  max-actions: 12
+  max-replans: 4
+  deadline: 1h
+  replan-cooldown: 0
+  plan-commit-window: 2
+strategy:
+  canary: [ { count: 2 }, { percent: 25 }, { rest } ]
+success:
+  - { probe: svc/api.healthy, duration: 1m }
+  - { probe: svc/api.ready, duration: 2h }
+abort: { probe-fail-rate: 0.5% }
+delivery: { queue: { ttl: 24h } }
+rollback: { scope: failed-stage }

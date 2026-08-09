@@ -1,0 +1,20 @@
+goal: heal
+target:
+  svc: scheduler
+  nodes:
+    selector:
+      name: primary
+      offset: -7
+      enabled: true
+constraints: [ { no-touch: svc/archive } ]
+budget:
+  max-actions: 1
+  max-replans: 1
+  deadline: 2m
+  replan-cooldown: 1
+  plan-commit-window: 1
+strategy: { canary: [ { count: 1 }, { rest } ] }
+success: [ { probe: svc/scheduler.healthy, duration: 45s } ]
+abort: { probe-fail-rate: 0% }
+delivery: { queue: { ttl: 1h } }
+rollback: { scope: failed-stage, approval: human-if-data-written }

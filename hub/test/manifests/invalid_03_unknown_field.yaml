@@ -1,0 +1,3 @@
+goal: deploy
+target: { svc: web, nodes: { selector: {} } }
+surprise: true

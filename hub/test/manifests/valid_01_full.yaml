@@ -1,0 +1,26 @@
+goal: deploy
+target:
+  svc: web
+  nodes:
+    selector:
+      env: prod
+      zone: 1
+      active: true
+constraints:
+  - { no-touch: svc/db }
+budget:
+  max-actions: 8
+  max-replans: 2
+  deadline: 10m
+  replan-cooldown: 3
+  plan-commit-window: 5
+strategy:
+  canary:
+    - { count: 1 }
+    - { percent: 10 }
+    - { rest }
+success:
+  - { probe: svc/web.healthy, duration: 300s }
+abort: { probe-fail-rate: 2% }
+delivery: immediate
+rollback: { scope: failed-stage, approval: human-if-data-written }

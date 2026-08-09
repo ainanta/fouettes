@@ -1,0 +1,5 @@
+goal: deploy
+target: { svc: web, nodes: { selector: {} } }
+budget:
+  max-actions: 8
+  internal: 1

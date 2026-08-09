@@ -1,0 +1,27 @@
+goal: deploy
+target:
+  svc: worker
+  nodes:
+    selector: { pool: batch }
+constraints:
+  - no-touch: svc/ledger
+budget:
+  max-replans: 0
+  deadline: 1s
+  replan-cooldown: 0
+  plan-commit-window: 0
+strategy:
+  canary:
+    - percent: 100
+    - rest: null
+success:
+  - probe: svc/worker.healthy
+    duration: 1s
+abort:
+  probe-fail-rate: 100%
+delivery:
+  queue:
+    ttl: 1m
+rollback:
+  scope: failed-stage
+  approval: human-if-data-written

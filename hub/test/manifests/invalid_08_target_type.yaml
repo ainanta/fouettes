@@ -1,0 +1,2 @@
+goal: deploy
+target: { svc: 7, nodes: { selector: {} } }

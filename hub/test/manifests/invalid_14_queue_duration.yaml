@@ -1,0 +1,3 @@
+goal: deploy
+target: { svc: web, nodes: { selector: {} } }
+delivery: { queue: { ttl: 24d } }

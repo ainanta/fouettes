@@ -1,0 +1,2 @@
+goal: destroy
+target: { svc: web, nodes: { selector: {} } }

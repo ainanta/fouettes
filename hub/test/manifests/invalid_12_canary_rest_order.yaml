@@ -1,0 +1,4 @@
+goal: deploy
+target: { svc: web, nodes: { selector: {} } }
+strategy:
+  canary: [ { rest }, { count: 1 } ]

@@ -1,0 +1,4 @@
+goal: deploy
+target: { svc: web, nodes: { selector: {} } }
+budget:
+  deadline: 18446744073709551616s

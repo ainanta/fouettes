@@ -1,0 +1,2 @@
+goal: deploy
+target: { svc: web, nodes: { selector: { shard: 18446744073709551616 } } }
