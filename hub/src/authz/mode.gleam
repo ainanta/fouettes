@@ -29,7 +29,7 @@ pub fn for_entry(entry: Entry) -> Int {
         False -> directory_flag + directory_permissions
       }
     projection.File ->
-      case string.contains(entry.path, "/ctl/") {
+      case entry.path == "/goal/new" || string.contains(entry.path, "/ctl/") {
         True -> ctl_permissions
         False -> status_permissions
       }

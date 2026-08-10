@@ -122,6 +122,7 @@ fn resolve_canonical(
 ) -> Result(Entry, ProjectionError) {
   case path {
     "/" | "/svc" | "/goal" | "/node" | "/sys" -> directory(store, path)
+    "/goal/new" -> file(store, path, <<>>)
     "/sys/status" -> file(store, path, <<"ok\n">>)
     _ -> resolve_service_path(store, path, services)
   }
@@ -199,7 +200,7 @@ fn list_children(
   case path {
     "/" ->
       static_children(store, path, ["goal", "node", "svc", "sys"], services)
-    "/goal" -> goal_children(store, path)
+    "/goal" -> goal_children(store, path, services)
     "/sys" -> static_children(store, path, ["status"], services)
     "/node" | "/svc" -> identity_children(store, path, services)
     _ ->
@@ -240,6 +241,7 @@ fn list_children(
 fn goal_children(
   store: Store,
   path: String,
+  services: ServiceSource,
 ) -> Result(List(Child), ProjectionError) {
   use uncertain_goal_ids <- result.try(
     response.list_uncertain_goal_ids(store:) |> result.map_error(SqlError),
@@ -250,9 +252,14 @@ fn goal_children(
   let goal_ids =
     list.append(uncertain_goal_ids, approval_goal_ids)
     |> list.unique
+    |> list.append(["new"])
     |> list.sort(string.compare)
   list.try_map(goal_ids, fn(goal_id) {
-    use entry <- result.try(directory(store, child_path(path, goal_id)))
+    use entry <- result.try(resolve_from(
+      store:,
+      path: child_path(path, goal_id),
+      services:,
+    ))
     Ok(Child(name: goal_id, entry:))
   })
 }

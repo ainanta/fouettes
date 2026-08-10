@@ -49,7 +49,7 @@ pub fn uncertain_response_when_recorded_projects_status_and_stops_automation_tes
       response.is_automatic_compensation_allowed(store:, goal_id: "other-goal")
 
     let assert Ok(goals) = projection.read_directory(store:, path: "/goal")
-    assert list.map(goals, fn(child) { child.name }) == ["goal-test"]
+    assert list.map(goals, fn(child) { child.name }) == ["goal-test", "new"]
     let assert Ok(goal_directory) =
       projection.resolve(store:, path: "/goal/goal-test")
     assert goal_directory.kind == projection.Directory

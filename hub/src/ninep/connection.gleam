@@ -11,6 +11,7 @@ import gleam/list
 import gleam/option.{type Option, None}
 import gleam/string
 import goal/approval as goal_approval
+import goal/submission
 import namespace/projection
 import ninep/wire
 import qid
@@ -582,28 +583,58 @@ fn handle_write(
     Ok(entry) ->
       case offset == 0 {
         False -> reply(state, wire.ErrorReply(tag:, errno: e_inval))
-        True -> {
-          let request =
-            pipeline.Request(
-              path: entry.path,
-              visibility: entry.visibility,
-              connection_identity: state.identity,
-              body: data,
-            )
-          case
-            pipeline.execute(
-              store: state.store,
-              services: state.services,
-              request:,
-              dependencies: state.write_pipeline,
-            )
-          {
-            Ok(accepted) ->
-              reply(state, wire.WriteReply(tag:, count: accepted.body_size))
-            Error(error) ->
-              reply(state, wire.ErrorReply(tag:, errno: pipeline_errno(error)))
+        True ->
+          case entry.path {
+            "/goal/new" -> {
+              let request =
+                submission.Request(
+                  visibility: entry.visibility,
+                  connection_identity: state.identity,
+                  body: data,
+                )
+              case
+                submission.execute(
+                  store: state.store,
+                  services: state.services,
+                  request:,
+                  dependencies: submission.default_dependencies(),
+                )
+              {
+                Ok(accepted) ->
+                  reply(state, wire.WriteReply(tag:, count: accepted.body_size))
+                Error(error) ->
+                  reply(
+                    state,
+                    wire.ErrorReply(tag:, errno: submission_errno(error)),
+                  )
+              }
+            }
+            _ -> {
+              let request =
+                pipeline.Request(
+                  path: entry.path,
+                  visibility: entry.visibility,
+                  connection_identity: state.identity,
+                  body: data,
+                )
+              case
+                pipeline.execute(
+                  store: state.store,
+                  services: state.services,
+                  request:,
+                  dependencies: state.write_pipeline,
+                )
+              {
+                Ok(accepted) ->
+                  reply(state, wire.WriteReply(tag:, count: accepted.body_size))
+                Error(error) ->
+                  reply(
+                    state,
+                    wire.ErrorReply(tag:, errno: pipeline_errno(error)),
+                  )
+              }
+            }
           }
-        }
       }
   }
 }
@@ -624,6 +655,22 @@ fn child_path(parent: String, name: String) -> String {
   case parent {
     "/" -> "/" <> name
     _ -> parent <> "/" <> name
+  }
+}
+
+fn submission_errno(error: submission.SubmissionError) -> Int {
+  case error {
+    submission.BodyTooLarge(..) -> e_too_big
+    submission.AuthorizationFailed(error:) -> authz_errno(error)
+    submission.Rejected(rejection:) ->
+      case rejection.code {
+        "service_unregistered" | "verb_unknown" -> e_noent
+        _ -> e_inval
+      }
+    submission.ProjectionFailed(error:) -> projection_errno(error)
+    submission.RegistryFailed(registry.VerbNotFound(..)) -> e_noent
+    submission.RegistryFailed(registry.LookupSqlError(..)) -> e_io
+    submission.NodesFailed(..) | submission.StoreFailed(..) -> e_io
   }
 }
 

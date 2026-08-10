@@ -48,7 +48,10 @@ pub fn for_identity(value: Identity) -> View {
 /// Summary: checks whether a canonical path belongs to the view.
 /// 检查规范路径是否属于视图。
 pub fn is_visible(view: View, path: String) -> Bool {
-  case is_approval_path(path) && !can_approve(view.identity) {
+  case
+    { is_approval_path(path) && !can_approve(view.identity) }
+    || { path == "/goal/new" && !can_submit(view.identity) }
+  {
     True -> False
     False ->
       list.any(view.visible_paths, fn(visible_path) {
@@ -78,12 +81,12 @@ pub fn authorize(
       case operation {
         Walk | Stat -> Ok(Nil)
         Read ->
-          case is_ctl_file_path(path) {
+          case is_write_only_file_path(path) {
             True -> Error(OperationDenied)
             False -> Ok(Nil)
           }
         Write ->
-          case is_ctl_file_path(path) {
+          case is_write_only_file_path(path) {
             True -> Ok(Nil)
             False -> Error(OperationDenied)
           }
@@ -98,11 +101,22 @@ fn can_approve(value: Identity) -> Bool {
   }
 }
 
+fn can_submit(value: Identity) -> Bool {
+  case identity.key_class(value) {
+    identity.Operations | identity.Development -> True
+    identity.Audit | identity.Emergency -> False
+  }
+}
+
 fn is_approval_path(path: String) -> Bool {
   case string.split(path, "/") {
     ["", "goal", goal_id, "ctl", "approve-rollback"] -> goal_id != ""
     _ -> False
   }
+}
+
+fn is_write_only_file_path(path: String) -> Bool {
+  path == "/goal/new" || is_ctl_file_path(path)
 }
 
 fn is_ctl_file_path(path: String) -> Bool {

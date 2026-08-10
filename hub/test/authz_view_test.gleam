@@ -76,6 +76,9 @@ pub fn authorize_when_mode_differs_enforces_read_and_write_independently_test() 
     == Error(view.OperationDenied)
   assert view.authorize(current, "/svc/web/ctl/svc.deploy", view.Write)
     == Ok(Nil)
+  assert view.authorize(current, "/goal/new", view.Write) == Ok(Nil)
+  assert view.authorize(current, "/goal/new", view.Read)
+    == Error(view.OperationDenied)
   assert view.authorize(current, "/svc/web/ctl/svc.deploy", view.Read)
     == Error(view.OperationDenied)
   assert view.authorize(current, "/svc/web/ctl", view.Read) == Ok(Nil)
@@ -112,6 +115,8 @@ pub fn approve_rollback_when_key_class_differs_exposes_only_operations_and_emerg
   assert view.authorize(view.for_identity(development), path, view.Write)
     == Error(view.NotVisible)
   assert !view.is_visible(view.for_identity(development), path)
+  assert view.authorize(view.for_identity(emergency), "/goal/new", view.Write)
+    == Error(view.NotVisible)
 }
 
 pub fn mode_when_entry_kind_differs_returns_only_synthetic_permissions_test() {
@@ -120,6 +125,7 @@ pub fn mode_when_entry_kind_differs_returns_only_synthetic_permissions_test() {
   assert mode.for_entry(entry("/sys/status", projection.File)) == 256
   assert mode.for_entry(entry("/svc/web/ctl/svc.deploy", projection.File))
     == 128
+  assert mode.for_entry(entry("/goal/new", projection.File)) == 128
 }
 
 fn entry(path: String, kind: projection.EntryKind) -> projection.Entry {
