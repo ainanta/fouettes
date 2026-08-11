@@ -196,9 +196,12 @@ rollback: { scope: failed-stage, approval: human-if-data-written }  # 默认人�
 ### 4.4 生命周期
 
 - 目录成员：`spec`（manifest 只读副本）、`status`、`result`、`events`、`audit-trail`、`ctl/`（含 `approve-rollback`）。
-  - `events` 是可读 offset 的流，Tread 带 offset 天然分页。
+  - `spec` 是提交时保存的确定性 CBOR 原字节，写后内容与 QID version 均不随生命周期迁移变化。
+  - `result` 在 Goal 完结后出现，保存完结时确定的原始 CBOR 结果字节，不由 Hub 重编码。
+  - `events` 是可读 offset 的流，Tread 带 offset 天然分页。流由按 `sequence` 拼接的独立确定性 CBOR map 组成，每项包含 `action / detail / goal_id / occurred_at / sequence / status`；offset 是字节偏移而非事件序号，追加事件不得改变已有流前缀。
   - `status` 使用确定性 CBOR；存在不确定结果时顶层必须包含 `uncertain: true` 与 `details` 数组，每项包含 `intent_id` 和供人工审查的 `reason`，不得以一般完成状态掩盖。人工闸门另外包含 `state`、`awaiting_approval`、`failed_unresolved` 与 `approval_deadline`，醒目展示 `awaiting-approval` 和 `failed-unresolved`。
-  - `audit-trail` 是 audit 表在本 goal 范围的**投影视图**（只读），不是第二份存储：审计的唯一事实源在 SQLite，命名空间只放投影，两边不存在同步问题。
+  - `audit-trail` 是 audit 表在本 goal 范围的**投影视图**（只读），不是第二份存储：审计的唯一事实源在 SQLite，命名空间只放投影，两边不存在同步问题。Goal 关联只是 audit 行内的可空索引列；每次读取仍实时查询 audit 表。
+  - 除不可变 `spec` 外，各成员的 QID version 在自身内容或可见性变化时与对应状态写入同事务递增。
 - **目标锁**：goal 期间锁定目标服务/节点集合，同目标 ctl 串行。
 - **完成 7 天后转冷**：移出命名空间（热视图 = `finished_at > now()-7d`），audit 永久保留，`fouettes goal show <id>` 从 audit 渲染。
 - **异步语义**：Twrite 返回“已受理”，结果走 status/events 轮询。禁止同步等待 agent——在 9P 调用中隐藏 RPC 超时可能引发连锁故障。

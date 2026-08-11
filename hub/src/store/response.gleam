@@ -12,6 +12,7 @@ import sqlight.{type Connection}
 import store/approval
 import store/audit
 import store/connection.{type Store}
+import store/goal as goal_store
 
 /// Summary: one human-review item exposed by goal status.
 /// goal status 暴露的一条人工审查详情。
@@ -28,6 +29,8 @@ pub type ResponseError {
   UnexpectedNode
   ConflictingResponse
   InvalidAuditPath(reason: qid.PathError)
+  GoalFailed(error: goal_store.GoalError)
+  AuditFailed(error: audit.AuditError)
 }
 
 type JournalRow {
@@ -172,7 +175,14 @@ fn record_terminal(
         terminal,
         received_at,
       ))
-      use _ <- result.try(record_gate(store, response, work_order, received_at))
+      use _ <- result.try(record_gate(
+        store,
+        response,
+        work_order,
+        actor,
+        received_at,
+        occurred_at,
+      ))
       case response {
         intent.ResponseUncertain(_, reason) ->
           insert_uncertain_audit(
@@ -198,21 +208,77 @@ fn record_gate(
   store: Store,
   response: intent.IntentResponse,
   work_order: intent.Intent,
+  actor: String,
   received_at: Int,
+  occurred_at: String,
 ) -> Result(Nil, ResponseError) {
   case response {
     intent.ResponseFailure(_, intent.ExecutionError(code:, ..))
       if code == "human_approval_required" && work_order.goal_id != ""
     ->
       case is_data_rollback(work_order) {
-        True ->
-          approval.open(store, work_order, received_at)
-          |> result.map_error(SqlError)
+        True -> {
+          use opened <- result.try(
+            approval.open(store, work_order, received_at)
+            |> result.map_error(SqlError),
+          )
+          case opened {
+            False -> Ok(Nil)
+            True -> {
+              use _ <- result.try(
+                goal_store.transition_in_transaction(
+                  store:,
+                  goal_id: work_order.goal_id,
+                  status: "awaiting-approval",
+                  actor:,
+                  occurred_at:,
+                  changed_at: received_at,
+                )
+                |> result.map_error(GoalFailed),
+              )
+              goal_store.open_control_in_transaction(
+                store:,
+                goal_id: work_order.goal_id,
+              )
+              |> result.map_error(GoalFailed)
+            }
+          }
+        }
         False -> Ok(Nil)
       }
-    intent.ResponseResult(_, _) ->
-      approval.complete(store, work_order.intent_id, received_at)
-      |> result.map_error(SqlError)
+    intent.ResponseResult(_, _) -> {
+      use completed <- result.try(
+        approval.complete(store, work_order.intent_id, received_at)
+        |> result.map_error(SqlError),
+      )
+      case completed {
+        False -> Ok(Nil)
+        True ->
+          goal_store.transition_in_transaction(
+            store:,
+            goal_id: work_order.goal_id,
+            status: "completed",
+            actor:,
+            occurred_at:,
+            changed_at: received_at,
+          )
+          |> result.map_error(GoalFailed)
+      }
+    }
+    intent.ResponseUncertain(_, _) ->
+      case work_order.goal_id {
+        "" -> Ok(Nil)
+        goal_id ->
+          goal_store.transition_in_transaction(
+            store:,
+            goal_id:,
+            status: "uncertain",
+            actor:,
+            occurred_at:,
+            changed_at: received_at,
+          )
+          |> result.map_error(GoalFailed)
+      }
     _ -> Ok(Nil)
   }
 }
@@ -236,19 +302,44 @@ fn insert_uncertain_audit(
         #(cbor.Text("reason"), cbor.Text(reason)),
       ]),
     )
-  audit.insert_with_severity(
-    store:,
-    entry: audit.Entry(
-      occurred_at:,
-      actor:,
-      action: "intent.uncertain",
-      path: journal.path,
-      qid_path: qid.path_hash_to_signed(hash),
-      detail:,
-    ),
-    severity: audit.Emergency,
-  )
-  |> result.map_error(SqlError)
+  case work_order.goal_id {
+    "" ->
+      audit.insert_with_severity(
+        store:,
+        entry: audit.Entry(
+          occurred_at:,
+          actor:,
+          action: "intent.uncertain",
+          path: journal.path,
+          qid_path: qid.path_hash_to_signed(hash),
+          detail:,
+        ),
+        severity: audit.Emergency,
+      )
+      |> result.map_error(SqlError)
+    goal_id ->
+      audit.insert_for_goal(
+        store:,
+        entry: audit.Entry(
+          occurred_at:,
+          actor:,
+          action: "intent.uncertain",
+          path: journal.path,
+          qid_path: qid.path_hash_to_signed(hash),
+          detail:,
+        ),
+        goal_id:,
+        severity: audit.Emergency,
+      )
+      |> result.map_error(map_audit_error)
+  }
+}
+
+fn map_audit_error(error: audit.AuditError) -> ResponseError {
+  case error {
+    audit.SqlError(error) -> SqlError(error)
+    audit.VersionError(error) -> AuditFailed(audit.VersionError(error:))
+  }
 }
 
 fn find_journal(
@@ -359,12 +450,13 @@ pub fn is_automatic_compensation_allowed(
   Ok(list.is_empty(details))
 }
 
-/// Summary: encodes goal status with prominent uncertainty and approval-gate fields.
-/// 编码带有醒目 uncertain 与人工闸门字段的 goal-status。
+/// Summary: encodes the current goal state with prominent uncertainty and approval-gate fields.
+/// 编码当前 Goal 状态，并带醒目的 uncertain 与人工闸门字段。
 /// Invariants: detail order is preserved; result payloads are never re-encoded here;
 /// gate state and deadline come only from durable Hub bookkeeping.
 /// 保持详情顺序；此处绝不重新编码 result 载荷；闸门状态与 deadline 仅来自 Hub 持久台账。
 pub fn encode_goal_status(
+  current_state: String,
   details: List(UncertainDetail),
   gate: Option(approval.Gate),
 ) -> BitArray {
@@ -386,13 +478,7 @@ pub fn encode_goal_status(
         )
         approval.Completed -> #("completed", False, False, cbor.Uint(deadline))
       }
-    None -> {
-      let state = case list.is_empty(details) {
-        True -> "running"
-        False -> "uncertain"
-      }
-      #(state, False, False, cbor.Null)
-    }
+    None -> #(current_state, False, False, cbor.Null)
   }
   cbor.encode(
     cbor.Map([

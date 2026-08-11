@@ -11,10 +11,13 @@ import gleam/list
 import gleam/option
 import gleam/result
 import gleam/string
+import goal/runtime
 import qid
 import sqlight
 import store/approval
+import store/audit
 import store/connection.{type Store}
+import store/goal as goal_store
 import store/qid_versions
 import store/response
 
@@ -61,8 +64,8 @@ pub type Service {
 pub type ServiceSource =
   fn(Store) -> Result(List(Service), ProjectionError)
 
-/// Summary: resolve against the production service source.
-/// 使用生产服务来源解析路径。
+/// Summary: resolve against the production service source and infrastructure clock.
+/// 使用生产服务来源与基础设施时钟解析路径。
 pub fn resolve(
   store store: Store,
   path path: String,
@@ -74,21 +77,34 @@ pub fn resolve(
 /// 使用显式提供的实时服务来源解析规范路径。
 /// Errors: NotFound for absent paths; storage and QID failures remain typed.
 /// 不存在路径返回 NotFound；存储与 QID 失败保留具体类型。
-/// Side effects: invokes the source and reads current QID versions; ctl paths
-/// execute fresh SQL. 调用服务来源并读取当前 QID 版本；ctl 路径执行新 SQL。
+/// Side effects: invokes the source and reads current QID versions and one clock value.
+/// 调用服务来源并读取当前 QID 版本与一次时钟值。
 pub fn resolve_from(
   store store: Store,
   path path: String,
   services services: ServiceSource,
 ) -> Result(Entry, ProjectionError) {
+  resolve_from_at(store:, path:, services:, now: runtime.now())
+}
+
+/// Summary: resolves one path with an explicitly injected Unix-millisecond time.
+/// 使用显式注入的 Unix 毫秒时间解析一个路径。
+/// Invariants: cold goals are absent from both direct resolution and directory reads.
+/// 不变量：冷 Goal 在直接解析与目录读取中均不存在。
+pub fn resolve_from_at(
+  store store: Store,
+  path path: String,
+  services services: ServiceSource,
+  now now: Int,
+) -> Result(Entry, ProjectionError) {
   use canonical <- result.try(
     qid.validate_canonical_path(path) |> result.map_error(InvalidPath),
   )
-  resolve_canonical(store, canonical, services)
+  resolve_canonical(store, canonical, services, now)
 }
 
-/// Summary: list a directory using the production service source.
-/// 使用生产服务来源列出目录。
+/// Summary: list a directory using the production service source and clock.
+/// 使用生产服务来源与时钟列出目录。
 pub fn read_directory(
   store store: Store,
   path path: String,
@@ -108,10 +124,23 @@ pub fn read_directory_from(
   path path: String,
   services services: ServiceSource,
 ) -> Result(List(Child), ProjectionError) {
-  use entry <- result.try(resolve_from(store:, path:, services:))
+  read_directory_from_at(store:, path:, services:, now: runtime.now())
+}
+
+/// Summary: lists one directory using an explicitly injected Unix-millisecond time.
+/// 使用显式注入的 Unix 毫秒时间列出一个目录。
+/// Invariants: one time value governs the complete hot-view operation.
+/// 不变量：一次热视图操作使用同一个时间值。
+pub fn read_directory_from_at(
+  store store: Store,
+  path path: String,
+  services services: ServiceSource,
+  now now: Int,
+) -> Result(List(Child), ProjectionError) {
+  use entry <- result.try(resolve_from_at(store:, path:, services:, now:))
   case entry.kind {
     File -> Error(NotDirectory)
-    Directory -> list_children(store, entry.path, services)
+    Directory -> list_children(store, entry.path, services, now)
   }
 }
 
@@ -119,12 +148,13 @@ fn resolve_canonical(
   store: Store,
   path: String,
   services: ServiceSource,
+  now: Int,
 ) -> Result(Entry, ProjectionError) {
   case path {
     "/" | "/svc" | "/goal" | "/node" | "/sys" -> directory(store, path)
     "/goal/new" -> file(store, path, <<>>)
     "/sys/status" -> file(store, path, <<"ok\n">>)
-    _ -> resolve_service_path(store, path, services)
+    _ -> resolve_service_path(store, path, services, now)
   }
 }
 
@@ -132,22 +162,19 @@ fn resolve_service_path(
   store: Store,
   path: String,
   services: ServiceSource,
+  now: Int,
 ) -> Result(Entry, ProjectionError) {
   case string.split(path, "/") {
     ["", "goal", goal_id] -> {
-      use details <- result.try(
-        response.uncertain_details(store:, goal_id:)
-        |> result.map_error(SqlError),
-      )
-      use gate <- result.try(
-        approval.get(store, goal_id) |> result.map_error(SqlError),
-      )
-      case details, gate {
-        [], option.None -> Error(NotFound)
-        _, _ -> directory(store, path)
-      }
+      use _goal <- result.try(require_hot_goal(store, goal_id, now))
+      directory(store, path)
+    }
+    ["", "goal", goal_id, "spec"] -> {
+      use goal <- result.try(require_hot_goal(store, goal_id, now))
+      file(store, path, goal.manifest_cbor)
     }
     ["", "goal", goal_id, "status"] -> {
+      use goal <- result.try(require_hot_goal(store, goal_id, now))
       use details <- result.try(
         response.uncertain_details(store:, goal_id:)
         |> result.map_error(SqlError),
@@ -155,17 +182,40 @@ fn resolve_service_path(
       use gate <- result.try(
         approval.get(store, goal_id) |> result.map_error(SqlError),
       )
-      case details, gate {
-        [], option.None -> Error(NotFound)
-        _, _ -> file(store, path, response.encode_goal_status(details, gate))
+      file(store, path, response.encode_goal_status(goal.status, details, gate))
+    }
+    ["", "goal", goal_id, "events"] -> {
+      use _goal <- result.try(require_hot_goal(store, goal_id, now))
+      use events <- result.try(
+        goal_store.list_events(store:, goal_id:) |> result.map_error(SqlError),
+      )
+      let content =
+        list.fold(events, <<>>, fn(encoded, event) {
+          <<encoded:bits, event.encoded:bits>>
+        })
+      file(store, path, content)
+    }
+    ["", "goal", goal_id, "audit-trail"] -> {
+      use _goal <- result.try(require_hot_goal(store, goal_id, now))
+      use rows <- result.try(
+        audit.list_for_goal(store:, goal_id:) |> result.map_error(SqlError),
+      )
+      file(store, path, audit.encode_projection(rows))
+    }
+    ["", "goal", goal_id, "result"] -> {
+      use goal <- result.try(require_hot_goal(store, goal_id, now))
+      case goal.finished_at, goal.result {
+        option.Some(_), option.Some(content) -> file(store, path, content)
+        _, _ -> Error(NotFound)
       }
     }
     ["", "goal", goal_id, "ctl"] -> {
-      use _ <- result.try(require_gate(store, goal_id))
+      use _goal <- result.try(require_hot_goal(store, goal_id, now))
       directory(store, path)
     }
     ["", "goal", goal_id, "ctl", "approve-rollback"] -> {
-      use _ <- result.try(require_gate(store, goal_id))
+      use _goal <- result.try(require_hot_goal(store, goal_id, now))
+      use _gate <- result.try(require_gate(store, goal_id))
       file(store, path, <<>>)
     }
     ["", "svc", service_name] -> {
@@ -196,32 +246,46 @@ fn list_children(
   store: Store,
   path: String,
   services: ServiceSource,
+  now: Int,
 ) -> Result(List(Child), ProjectionError) {
   case path {
     "/" ->
-      static_children(store, path, ["goal", "node", "svc", "sys"], services)
-    "/goal" -> goal_children(store, path, services)
-    "/sys" -> static_children(store, path, ["status"], services)
+      static_children(
+        store,
+        path,
+        ["goal", "node", "svc", "sys"],
+        services,
+        now,
+      )
+    "/goal" -> goal_children(store, path, services, now)
+    "/sys" -> static_children(store, path, ["status"], services, now)
     "/node" | "/svc" -> identity_children(store, path, services)
     _ ->
       case string.split(path, "/") {
         ["", "goal", goal_id] -> {
+          use goal <- result.try(require_hot_goal(store, goal_id, now))
+          let names = case goal.finished_at {
+            option.Some(_) -> [
+              "audit-trail", "ctl", "events", "result", "spec", "status",
+            ]
+            option.None -> ["audit-trail", "ctl", "events", "spec", "status"]
+          }
+          static_children(store, path, names, services, now)
+        }
+        ["", "goal", goal_id, "ctl"] -> {
+          use _goal <- result.try(require_hot_goal(store, goal_id, now))
           use gate <- result.try(
             approval.get(store, goal_id) |> result.map_error(SqlError),
           )
-          let names = case gate {
-            option.Some(_) -> ["ctl", "status"]
-            option.None -> ["status"]
+          case gate {
+            option.Some(_) ->
+              static_children(store, path, ["approve-rollback"], services, now)
+            option.None -> Ok([])
           }
-          static_children(store, path, names, services)
-        }
-        ["", "goal", goal_id, "ctl"] -> {
-          use _ <- result.try(require_gate(store, goal_id))
-          static_children(store, path, ["approve-rollback"], services)
         }
         ["", "svc", service_name] -> {
           use _service <- result.try(find_service(store, services, service_name))
-          static_children(store, path, ["ctl"], services)
+          static_children(store, path, ["ctl"], services, now)
         }
         ["", "svc", service_name, "ctl"] -> {
           use service <- result.try(find_service(store, services, service_name))
@@ -242,26 +306,34 @@ fn goal_children(
   store: Store,
   path: String,
   services: ServiceSource,
+  now: Int,
 ) -> Result(List(Child), ProjectionError) {
-  use uncertain_goal_ids <- result.try(
-    response.list_uncertain_goal_ids(store:) |> result.map_error(SqlError),
+  use goal_ids <- result.try(
+    goal_store.list_hot_ids(store:, now:) |> result.map_error(SqlError),
   )
-  use approval_goal_ids <- result.try(
-    approval.list_goal_ids(store) |> result.map_error(SqlError),
-  )
-  let goal_ids =
-    list.append(uncertain_goal_ids, approval_goal_ids)
-    |> list.unique
-    |> list.append(["new"])
-    |> list.sort(string.compare)
-  list.try_map(goal_ids, fn(goal_id) {
-    use entry <- result.try(resolve_from(
+  goal_ids
+  |> list.append(["new"])
+  |> list.sort(string.compare)
+  |> list.try_map(fn(goal_id) {
+    use entry <- result.try(resolve_from_at(
       store:,
       path: child_path(path, goal_id),
       services:,
+      now:,
     ))
     Ok(Child(name: goal_id, entry:))
   })
+}
+
+fn require_hot_goal(
+  store: Store,
+  goal_id: String,
+  now: Int,
+) -> Result(goal_store.GoalState, ProjectionError) {
+  use goal <- result.try(
+    goal_store.get_hot(store:, goal_id:, now:) |> result.map_error(SqlError),
+  )
+  option.to_result(goal, NotFound)
 }
 
 fn require_gate(
@@ -296,14 +368,16 @@ fn static_children(
   path: String,
   names: List(String),
   services: ServiceSource,
+  now: Int,
 ) -> Result(List(Child), ProjectionError) {
   names
   |> list.sort(string.compare)
   |> list.try_map(fn(name) {
-    use entry <- result.try(resolve_from(
+    use entry <- result.try(resolve_from_at(
       store:,
       path: child_path(path, name),
       services:,
+      now:,
     ))
     Ok(Child(name:, entry:))
   })
@@ -378,7 +452,7 @@ fn find_service(
 /// 由当前节点/租约连接查询支撑的生产身份来源。
 /// Invariants: only nodes with a current lease row are visible; every call runs
 /// fresh SQL and returns names in stable order. 仅持有当前租约记录的节点可见；
-/// 每次调用都执行新 SQL，并以稳定名称顺序返回。
+/// 每次调用都执行新 SQL 查询，并以稳定名称顺序返回。
 pub fn list_services(store: Store) -> Result(List(Service), ProjectionError) {
   sqlight.query(
     "SELECT nodes.name, nodes.node_class FROM nodes JOIN leases ON leases.node_name = nodes.name ORDER BY nodes.name",

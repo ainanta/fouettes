@@ -4,6 +4,7 @@
 import cbor
 import gleam/dynamic/decode
 import gleam/list
+import goal_fixtures
 import intent
 import namespace/projection
 import sqlight
@@ -26,7 +27,7 @@ const uncertain_reason =
 
 pub fn uncertain_response_when_recorded_projects_status_and_stops_automation_test() {
   with_store(fn(store) {
-    append_intent(store, "goal-test", "key-uncertain", 7)
+    append_intent(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", "key-uncertain", 7)
     let assert Ok(Nil) =
       response.record(
         store:,
@@ -40,21 +41,28 @@ pub fn uncertain_response_when_recorded_projects_status_and_stops_automation_tes
     record_uncertain(store, 7)
 
     let assert Ok([detail]) =
-      response.uncertain_details(store:, goal_id: "goal-test")
+      response.uncertain_details(store:, goal_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV")
     assert detail.intent_id == <<7, 0:120>>
     assert detail.reason == uncertain_reason
     let assert Ok(False) =
-      response.is_automatic_compensation_allowed(store:, goal_id: "goal-test")
+      response.is_automatic_compensation_allowed(
+        store:,
+        goal_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      )
     let assert Ok(True) =
       response.is_automatic_compensation_allowed(store:, goal_id: "other-goal")
 
     let assert Ok(goals) = projection.read_directory(store:, path: "/goal")
-    assert list.map(goals, fn(child) { child.name }) == ["goal-test", "new"]
+    assert list.map(goals, fn(child) { child.name })
+      == ["01ARZ3NDEKTSV4RRFFQ69G5FAV", "new"]
     let assert Ok(goal_directory) =
-      projection.resolve(store:, path: "/goal/goal-test")
+      projection.resolve(store:, path: "/goal/01ARZ3NDEKTSV4RRFFQ69G5FAV")
     assert goal_directory.kind == projection.Directory
     let assert Ok(status) =
-      projection.resolve(store:, path: "/goal/goal-test/status")
+      projection.resolve(
+        store:,
+        path: "/goal/01ARZ3NDEKTSV4RRFFQ69G5FAV/status",
+      )
     let assert Ok(cbor.Map(fields)) = cbor.decode(status.content)
     let assert Ok(cbor.Bool(True)) =
       list.key_find(fields, cbor.Text("uncertain"))
@@ -74,6 +82,17 @@ pub fn uncertain_response_when_recorded_projects_status_and_stops_automation_tes
         expecting: audit_row_decoder(),
       )
     assert rows == [#("intent.uncertain", "emergency", "node-fingerprint")]
+    let assert Ok(trail) =
+      projection.resolve(
+        store:,
+        path: "/goal/01ARZ3NDEKTSV4RRFFQ69G5FAV/audit-trail",
+      )
+    let assert Ok(cbor.Array([_, _, cbor.Map(uncertain_audit)])) =
+      cbor.decode(trail.content)
+    assert list.key_find(uncertain_audit, cbor.Text("action"))
+      == Ok(cbor.Text("intent.uncertain"))
+    assert list.key_find(uncertain_audit, cbor.Text("path"))
+      == Ok(cbor.Text("/svc/web/ctl/svc.stop"))
 
     let assert Error(_) =
       sqlight.exec(
@@ -90,14 +109,17 @@ pub fn uncertain_response_when_recorded_projects_status_and_stops_automation_tes
         occurred_at: "2026-11-15T00:00:00.000Z",
       )
     let assert Ok(False) =
-      response.is_automatic_compensation_allowed(store:, goal_id: "goal-test")
+      response.is_automatic_compensation_allowed(
+        store:,
+        goal_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      )
     Nil
   })
 }
 
 pub fn result_response_when_replayed_preserves_original_bytes_test() {
   with_store(fn(store) {
-    append_intent(store, "goal-result", "key-result", 8)
+    append_intent(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", "key-result", 8)
     let result = <<0xa1, 0x61, 0x78, 0x01>>
     let message = intent.ResponseResult(<<8, 0:120>>, result)
     let assert Ok(Nil) =
@@ -141,7 +163,7 @@ pub fn result_response_when_replayed_preserves_original_bytes_test() {
 
 pub fn failure_response_when_replayed_preserves_terminal_without_uncertainty_test() {
   with_store(fn(store) {
-    append_intent(store, "goal-failure", "key-failure", 14)
+    append_intent(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", "key-failure", 14)
     let message =
       intent.ResponseFailure(
         <<14, 0:120>>,
@@ -183,7 +205,7 @@ pub fn failure_response_when_replayed_preserves_terminal_without_uncertainty_tes
     let assert Ok(True) =
       response.is_automatic_compensation_allowed(
         store:,
-        goal_id: "goal-failure",
+        goal_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
       )
     let assert Ok([0]) =
       sqlight.query(
@@ -207,7 +229,7 @@ pub fn failure_response_when_replayed_preserves_terminal_without_uncertainty_tes
 
 pub fn uncertain_response_when_audit_fails_rolls_back_terminal_row_test() {
   with_store(fn(store) {
-    append_intent(store, "goal-audit", "key-audit", 9)
+    append_intent(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", "key-audit", 9)
     let assert Ok(Nil) =
       sqlight.exec(
         "CREATE TRIGGER reject_uncertain_audit BEFORE INSERT ON audit WHEN NEW.action = 'intent.uncertain' BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END",
@@ -238,21 +260,27 @@ pub fn uncertain_response_when_store_reopens_remains_visible_test() {
   let path = dir <> "/hub.db"
   let assert Ok(store) = connection.open(path)
   migrate_store(store)
-  append_intent(store, "goal-restart", "key-restart", 10)
+  append_intent(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", "key-restart", 10)
   record_uncertain(store, 10)
   let assert Ok(_) = connection.close(store)
 
   let assert Ok(reopened) = connection.open(path)
   let assert Ok([detail]) =
-    response.uncertain_details(store: reopened, goal_id: "goal-restart")
+    response.uncertain_details(
+      store: reopened,
+      goal_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    )
   assert detail.reason == uncertain_reason
   let assert Ok(False) =
     response.is_automatic_compensation_allowed(
       store: reopened,
-      goal_id: "goal-restart",
+      goal_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
     )
   let assert Ok(status) =
-    projection.resolve(store: reopened, path: "/goal/goal-restart/status")
+    projection.resolve(
+      store: reopened,
+      path: "/goal/01ARZ3NDEKTSV4RRFFQ69G5FAV/status",
+    )
   let assert Ok(cbor.Map(fields)) = cbor.decode(status.content)
   assert list.key_find(fields, cbor.Text("uncertain")) == Ok(cbor.Bool(True))
   let assert Ok(_) = connection.close(reopened)
@@ -283,7 +311,7 @@ pub fn response_when_intent_is_unknown_rejects_without_audit_test() {
 
 pub fn response_when_node_does_not_match_target_rejects_test() {
   with_store(fn(store) {
-    append_intent(store, "goal-node", "key-node", 12)
+    append_intent(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", "key-node", 12)
     let assert Error(response.UnexpectedNode) =
       response.record(
         store:,
@@ -294,14 +322,17 @@ pub fn response_when_node_does_not_match_target_rejects_test() {
         occurred_at: "2026-11-15T00:00:00.000Z",
       )
     let assert Ok(True) =
-      response.is_automatic_compensation_allowed(store:, goal_id: "goal-node")
+      response.is_automatic_compensation_allowed(
+        store:,
+        goal_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      )
     Nil
   })
 }
 
 pub fn rejected_response_when_recorded_skips_terminal_storage_and_uncertainty_test() {
   with_store(fn(store) {
-    append_intent(store, "goal-rejected", "key-rejected", 13)
+    append_intent(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", "key-rejected", 13)
     let assert Ok(Nil) =
       response.record(
         store:,
@@ -328,7 +359,7 @@ pub fn rejected_response_when_recorded_skips_terminal_storage_and_uncertainty_te
     let assert Ok(True) =
       response.is_automatic_compensation_allowed(
         store:,
-        goal_id: "goal-rejected",
+        goal_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
       )
     Nil
   })
@@ -361,6 +392,7 @@ fn append_intent(
   key: String,
   identifier: Int,
 ) -> Nil {
+  goal_fixtures.ensure(store, goal_id)
   let work_order =
     intent.Intent(
       intent_id: <<identifier, 0:120>>,

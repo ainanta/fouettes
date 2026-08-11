@@ -109,7 +109,7 @@ pub fn migrate_when_run_twice_applies_each_file_once_test() {
       with: [],
       expecting: text_decoder(),
     )
-  assert list.length(rows) == 9
+  assert list.length(rows) == 10
   assert list.all(rows, fn(checksum) { string.byte_size(checksum) == 64 })
 
   let assert Ok(tables) =
@@ -132,6 +132,8 @@ pub fn migrate_when_run_twice_applies_each_file_once_test() {
     == [
       "audit_reject_delete",
       "audit_reject_update",
+      "goal_events_reject_delete",
+      "goal_events_reject_update",
       "intent_responses_reject_delete",
       "intent_responses_reject_update",
     ]
@@ -180,7 +182,7 @@ pub fn migrate_when_older_version_appears_late_rejects_regression_test() {
       "CREATE TABLE late_arrival (id INTEGER);\n",
     )
   let result = migrate.migrate(store:, migrations_dir: mdir)
-  assert result == Error(migrate.VersionRegression(version: 0, max_applied: 9))
+  assert result == Error(migrate.VersionRegression(version: 0, max_applied: 10))
 
   let assert Ok(_) = connection.close(store)
   remove_recursive(dir)
@@ -192,7 +194,7 @@ pub fn migrate_when_file_has_bad_sql_rolls_back_atomically_test() {
   let assert Ok(_) = copy_files(migrations_dir(), mdir)
   let assert Ok(_) =
     write_file(
-      mdir <> "/0010_bad.sql",
+      mdir <> "/0011_bad.sql",
       "CREATE TABLE half_applied (id INTEGER);\nTHIS IS NOT SQL;\n",
     )
 
@@ -206,7 +208,7 @@ pub fn migrate_when_file_has_bad_sql_rolls_back_atomically_test() {
       with: [],
       expecting: int_decoder(),
     )
-  assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+  assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 
   let assert Ok(tables) =
     sqlight.query(

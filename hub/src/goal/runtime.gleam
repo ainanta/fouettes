@@ -27,8 +27,18 @@ pub fn occurred_at() -> String {
   occurred_at_io()
 }
 
+/// Summary: returns the current Unix time in milliseconds for hot-view filtering.
+/// 返回用于热视图过滤的当前 Unix 毫秒时间。
+/// Side effects: reads the infrastructure clock. 副作用：读取基础设施时钟。
+pub fn now() -> Int {
+  now_io()
+}
+
 @external(erlang, "goal_runtime_ffi", "metadata")
 fn metadata_io() -> #(String, String, Int)
 
 @external(erlang, "goal_runtime_ffi", "occurred_at")
 fn occurred_at_io() -> String
+
+@external(erlang, "goal_runtime_ffi", "now")
+fn now_io() -> Int

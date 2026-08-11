@@ -3,6 +3,7 @@
 
 import cbor
 import gleam/dynamic/decode
+import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import intent
@@ -10,6 +11,7 @@ import qid
 import sqlight.{type Connection}
 import store/audit
 import store/connection.{type Store}
+import store/goal as goal_store
 import store/journal
 import store/node_identity
 
@@ -46,6 +48,8 @@ pub type ApprovalError {
   DeadlineExceeded
   InvalidContinuation
   FencingFailed(error: node_identity.IdentityError)
+  GoalFailed(error: goal_store.GoalError)
+  AuditFailed(error: audit.AuditError)
 }
 
 /// Summary: returns the canonical write-only approval control path.
@@ -60,13 +64,16 @@ pub fn control_path(goal_id: String) -> String {
 /// continuation may reopen the same goal after a fresh concurrent write. Every terminal response persists.
 /// 独立 original Intent 绝不替换既有闸门；仅当前已批准 continuation 遇到新并发写入时可重开同一 goal。
 /// 每个终态响应均可持久化。
+/// Returns: True only when a gate was inserted or reopened; an independent original
+/// leaves the existing gate unchanged and returns False. 仅实际插入或重开闸门返回 True；
+/// 独立 original 不改变既有闸门并返回 False。
 /// Side effects: at most one INSERT or conditional reopen inside the caller's response transaction.
 /// 副作用：在调用方响应事务内至多执行一次 INSERT 或条件重开。
 pub fn open(
   store: Store,
   work_order: intent.Intent,
   received_at: Int,
-) -> Result(Nil, sqlight.Error) {
+) -> Result(Bool, sqlight.Error) {
   sqlight.query(
     "INSERT INTO goal_approvals
      (goal_id, original_intent_id, status, deadline, updated_at)
@@ -77,7 +84,8 @@ pub fn open(
        status = 'awaiting-approval',
        updated_at = excluded.updated_at
      WHERE goal_approvals.status = 'approved'
-       AND goal_approvals.continuation_intent_id = excluded.original_intent_id",
+       AND goal_approvals.continuation_intent_id = excluded.original_intent_id
+     RETURNING goal_id",
     on: connection.connection(store),
     with: [
       sqlight.text(work_order.goal_id),
@@ -85,9 +93,9 @@ pub fn open(
       sqlight.int(work_order.deadline),
       sqlight.int(received_at),
     ],
-    expecting: decode.success(Nil),
+    expecting: decode.at([0], decode.string),
   )
-  |> result.replace(Nil)
+  |> result.map(fn(rows) { !list.is_empty(rows) })
 }
 
 /// Summary: loads one goal gate without changing its state.
@@ -153,36 +161,73 @@ pub fn list_goal_ids(store: Store) -> Result(List(String), sqlight.Error) {
 
 /// Summary: expires every still-unapproved gate whose deadline has arrived.
 /// 将所有已到 deadline 且仍未批准的闸门迁移为 failed-unresolved。
-/// Invariants: approved and completed goals never expire into unresolved.
-/// 已批准与已完成 goal 绝不会因超时变成 unresolved。
-pub fn expire(store: Store, now: Int) -> Result(Nil, sqlight.Error) {
+/// Params: occurred_at is injected by the infrastructure caller; now is Unix milliseconds.
+/// occurred_at 由基础设施调用方注入；now 为 Unix 毫秒。
+/// Invariants: approved and completed goals never expire into unresolved; each actual
+/// expiry also completes its goal and appends lifecycle evidence atomically.
+/// 已批准与已完成 goal 绝不会因超时变成 unresolved；每次实际过期还会原子完结 Goal 并追加生命周期证据。
+pub fn expire(
+  store: Store,
+  now: Int,
+  occurred_at: String,
+) -> Result(Nil, ApprovalError) {
+  let conn = connection.connection(store)
+  use _ <- result.try(exec(conn, "BEGIN IMMEDIATE"))
+  let outcome = {
+    use goal_ids <- result.try(expiring_goal_ids(store, now))
+    list.try_fold(goal_ids, Nil, fn(_, goal_id) {
+      expire_goal(store, goal_id, "hub-reaper", occurred_at, now)
+    })
+  }
+  case outcome {
+    Ok(Nil) ->
+      case exec(conn, "COMMIT") {
+        Ok(Nil) -> Ok(Nil)
+        Error(error) -> {
+          let _ = sqlight.exec("ROLLBACK", on: conn)
+          Error(error)
+        }
+      }
+    Error(error) -> {
+      let _ = sqlight.exec("ROLLBACK", on: conn)
+      Error(error)
+    }
+  }
+}
+
+fn expiring_goal_ids(
+  store: Store,
+  now: Int,
+) -> Result(List(String), ApprovalError) {
   sqlight.query(
-    "UPDATE goal_approvals SET status = 'failed-unresolved', updated_at = ?
-     WHERE status = 'awaiting-approval' AND deadline <= ?",
+    "SELECT goal_id FROM goal_approvals WHERE status = 'awaiting-approval' AND deadline <= ? ORDER BY goal_id",
     on: connection.connection(store),
-    with: [sqlight.int(now), sqlight.int(now)],
-    expecting: decode.success(Nil),
+    with: [sqlight.int(now)],
+    expecting: decode.at([0], decode.string),
   )
-  |> result.replace(Nil)
+  |> result.map_error(SqlError)
 }
 
 /// Summary: marks an approved continuation complete after its successful terminal response.
 /// 批准续作成功终态到达后将闸门标记为完成。
+/// Returns: True only for an actual approved-to-completed transition.
+/// 仅实际发生 approved 到 completed 迁移时返回 True。
 /// Side effects: one conditional UPDATE inside the caller's response transaction.
 /// 副作用：在调用方响应事务内执行一次条件 UPDATE。
 pub fn complete(
   store: Store,
   continuation_intent_id: BitArray,
   received_at: Int,
-) -> Result(Nil, sqlight.Error) {
+) -> Result(Bool, sqlight.Error) {
   sqlight.query(
     "UPDATE goal_approvals SET status = 'completed', updated_at = ?
-     WHERE continuation_intent_id = ? AND status = 'approved'",
+     WHERE continuation_intent_id = ? AND status = 'approved'
+     RETURNING goal_id",
     on: connection.connection(store),
     with: [sqlight.int(received_at), sqlight.blob(continuation_intent_id)],
-    expecting: decode.success(Nil),
+    expecting: decode.at([0], decode.string),
   )
-  |> result.replace(Nil)
+  |> result.map(fn(rows) { !list.is_empty(rows) })
 }
 
 /// Summary: loads the durable Intent referenced by either gate role.
@@ -295,7 +340,7 @@ fn approve_in_transaction(
     }
     Completed | FailedUnresolved -> Error(NotAwaiting)
     AwaitingApproval if now >= gate.deadline -> {
-      use _ <- result.try(expire_goal(store, goal_id, now))
+      use _ <- result.try(expire_goal(store, goal_id, actor, occurred_at, now))
       Error(DeadlineExceeded)
     }
     AwaitingApproval -> {
@@ -324,6 +369,17 @@ fn approve_in_transaction(
         continuation.intent_id,
         now,
       ))
+      use _ <- result.try(
+        goal_store.transition_in_transaction(
+          store:,
+          goal_id:,
+          status: "approved",
+          actor:,
+          occurred_at:,
+          changed_at: now,
+        )
+        |> result.map_error(GoalFailed),
+      )
       use approval_qid <- result.try(
         qid.from_path(path:, qid_type: qid.File, version:)
         |> result.map_error(InvalidQid),
@@ -331,7 +387,7 @@ fn approve_in_transaction(
       let detail =
         approval_detail(gate, continuation.intent_id, actor, approval_qid)
       use _ <- result.try(
-        audit.insert_with_severity(
+        audit.insert_for_goal(
           store:,
           entry: audit.Entry(
             occurred_at:,
@@ -341,9 +397,10 @@ fn approve_in_transaction(
             qid_path: qid.path_hash_to_signed(qid.path(approval_qid)),
             detail:,
           ),
+          goal_id:,
           severity:,
         )
-        |> result.map_error(SqlError),
+        |> result.map_error(AuditFailed),
       )
       Ok(continuation)
     }
@@ -399,17 +456,32 @@ fn mark_approved(
 fn expire_goal(
   store: Store,
   goal_id: String,
+  actor: String,
+  occurred_at: String,
   now: Int,
 ) -> Result(Nil, ApprovalError) {
-  sqlight.query(
-    "UPDATE goal_approvals SET status = 'failed-unresolved', updated_at = ?
-     WHERE goal_id = ? AND status = 'awaiting-approval'",
-    on: connection.connection(store),
-    with: [sqlight.int(now), sqlight.text(goal_id)],
-    expecting: decode.success(Nil),
+  use _ <- result.try(
+    sqlight.query(
+      "UPDATE goal_approvals SET status = 'failed-unresolved', updated_at = ?
+       WHERE goal_id = ? AND status = 'awaiting-approval'",
+      on: connection.connection(store),
+      with: [sqlight.int(now), sqlight.text(goal_id)],
+      expecting: decode.success(Nil),
+    )
+    |> result.map_error(SqlError),
   )
-  |> result.map_error(SqlError)
-  |> result.replace(Nil)
+  goal_store.complete_in_transaction(
+    store:,
+    goal_id:,
+    status: "failed-unresolved",
+    result_bytes: cbor.encode(
+      cbor.Map([#(cbor.Text("state"), cbor.Text("failed-unresolved"))]),
+    ),
+    actor:,
+    occurred_at:,
+    finished_at: now,
+  )
+  |> result.map_error(GoalFailed)
 }
 
 fn approval_detail(

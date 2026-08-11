@@ -326,7 +326,7 @@ fn reaper_loop(store: store_connection.Store) -> Nil {
     Ok(_) -> Nil
     Error(_) -> log_transport("lease expiry pass failed")
   }
-  case approval_store.expire(store, now) {
+  case approval_store.expire(store, now, rfc3339_now()) {
     Ok(Nil) -> Nil
     Error(_) -> log_transport("approval expiry pass failed")
   }

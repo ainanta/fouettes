@@ -10,6 +10,7 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
 import goal/approval
+import goal_fixtures
 import intent
 import namespace/projection
 import qid
@@ -41,16 +42,27 @@ fn run_concurrently(
 pub fn approval_when_operations_key_writes_ctl_resumes_once_and_completes_test() {
   with_store(fn(store) {
     register_node(store)
-    append_rollback(store, "goal-ops", 7, 4_000_000_000_000)
+    append_rollback(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", 7, 4_000_000_000_000)
     require_approval(store, 7, 10)
-    let assert Ok(Some(gate)) = approval_store.get(store, "goal-ops")
+    let assert Ok(Some(gate)) =
+      approval_store.get(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
     assert gate.status == approval_store.AwaitingApproval
     assert gate.deadline == 4_000_000_000_000
-    assert_status(store, "goal-ops", "awaiting-approval", True, False)
+    assert_status(
+      store,
+      "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "awaiting-approval",
+      True,
+      False,
+    )
 
     let development = assigned(identity.Development, "development")
     let development_request =
-      request("goal-ops", development, cbor.encode(cbor.Map([])))
+      request(
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        development,
+        cbor.encode(cbor.Map([])),
+      )
     let assert Error(pipeline.AuthorizationFailed(view.NotVisible)) =
       pipeline.execute(
         store:,
@@ -64,26 +76,40 @@ pub fn approval_when_operations_key_writes_ctl_resumes_once_and_completes_test()
       pipeline.execute(
         store:,
         services: projection.list_services,
-        request: request("goal-ops", operations, cbor.encode(cbor.Map([]))),
+        request: request(
+          "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+          operations,
+          cbor.encode(cbor.Map([])),
+        ),
         dependencies: pipeline.default_dependencies(),
       )
-    assert accepted.intent.goal_id == "goal-ops"
+    assert accepted.intent.goal_id == "01ARZ3NDEKTSV4RRFFQ69G5FAV"
     assert accepted.intent.deadline == 4_000_000_000_000
     assert accepted.intent.fencing_token > 1
     assert stored_epoch(store, "web") == accepted.intent.fencing_token
     assert accepted.intent.intent_id != <<7, 0:120>>
     assert accepted.intent.idempotency_key != "rollback-7"
-    assert_approval_args(accepted.intent.args, "goal-ops")
-    let assert Ok(Some(approved)) = approval_store.get(store, "goal-ops")
+    assert_approval_args(accepted.intent.args, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
+    let assert Ok(Some(approved)) =
+      approval_store.get(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
     assert approved.status == approval_store.Approved
     assert approved.continuation_intent_id == Some(accepted.intent.intent_id)
-    assert_approval_audit(store, "goal-ops", "info", string.repeat("a", 64))
+    assert_approval_audit(
+      store,
+      "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "info",
+      string.repeat("a", 64),
+    )
 
     let assert Ok(replayed) =
       pipeline.execute(
         store:,
         services: projection.list_services,
-        request: request("goal-ops", operations, cbor.encode(cbor.Map([]))),
+        request: request(
+          "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+          operations,
+          cbor.encode(cbor.Map([])),
+        ),
         dependencies: pipeline.default_dependencies(),
       )
     assert replayed.intent.intent_id == accepted.intent.intent_id
@@ -93,8 +119,14 @@ pub fn approval_when_operations_key_writes_ctl_resumes_once_and_completes_test()
       == 1
     assert count_rows(store, "twrite_journal") == 2
 
-    let assert Ok(Nil) = approval_store.expire(store, 4_000_000_000_001)
-    let assert Ok(Some(still_approved)) = approval_store.get(store, "goal-ops")
+    let assert Ok(Nil) =
+      approval_store.expire(
+        store,
+        4_000_000_000_001,
+        "2026-11-19T00:00:00.000Z",
+      )
+    let assert Ok(Some(still_approved)) =
+      approval_store.get(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
     assert still_approved.status == approval_store.Approved
     let assert Ok(Nil) =
       response.record(
@@ -105,13 +137,20 @@ pub fn approval_when_operations_key_writes_ctl_resumes_once_and_completes_test()
         received_at: 300,
         occurred_at: "2026-11-19T00:00:00.000Z",
       )
-    let assert Ok(Some(completed)) = approval_store.get(store, "goal-ops")
+    let assert Ok(Some(completed)) =
+      approval_store.get(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
     assert completed.status == approval_store.Completed
-    assert_status(store, "goal-ops", "completed", False, False)
+    assert_status(
+      store,
+      "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "completed",
+      False,
+      False,
+    )
     let assert Error(approval.StoreError(approval_store.NotAwaiting)) =
       approval.execute(
         store,
-        "goal-ops",
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
         operations,
         cbor.encode(cbor.Map([])),
         fixed_dependencies(19, 400),
@@ -124,10 +163,12 @@ pub fn approval_when_operations_key_writes_ctl_resumes_once_and_completes_test()
 pub fn approval_when_deadline_arrives_commits_unresolved_and_rejects_late_write_test() {
   with_store(fn(store) {
     register_node(store)
-    append_rollback(store, "goal-timeout", 8, 100)
+    append_rollback(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", 8, 100)
     require_approval(store, 8, 10)
-    let assert Ok(Nil) = approval_store.expire(store, 99)
-    let assert Ok(Some(waiting)) = approval_store.get(store, "goal-timeout")
+    let assert Ok(Nil) =
+      approval_store.expire(store, 99, "2026-11-19T00:00:00.000Z")
+    let assert Ok(Some(waiting)) =
+      approval_store.get(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
     assert waiting.status == approval_store.AwaitingApproval
 
     let operations = assigned(identity.Operations, "b")
@@ -135,16 +176,23 @@ pub fn approval_when_deadline_arrives_commits_unresolved_and_rejects_late_write_
     let result =
       approval.execute(
         store,
-        "goal-timeout",
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
         operations,
         cbor.encode(cbor.Map([])),
         fixed_dependencies(9, 100),
       )
     assert result == Error(approval.StoreError(approval_store.DeadlineExceeded))
-    let assert Ok(Some(expired)) = approval_store.get(store, "goal-timeout")
+    let assert Ok(Some(expired)) =
+      approval_store.get(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
     assert expired.status == approval_store.FailedUnresolved
     assert stored_epoch(store, "web") == epoch_before_approval
-    assert_status(store, "goal-timeout", "failed-unresolved", False, True)
+    assert_status(
+      store,
+      "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "failed-unresolved",
+      False,
+      True,
+    )
     assert count_rows(store, "twrite_journal") == 1
     assert count_rows(store, "audit WHERE action = 'goal.rollback_approved'")
       == 0
@@ -152,7 +200,7 @@ pub fn approval_when_deadline_arrives_commits_unresolved_and_rejects_late_write_
     let assert Error(approval.StoreError(approval_store.NotAwaiting)) =
       approval.execute(
         store,
-        "goal-timeout",
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
         operations,
         cbor.encode(cbor.Map([])),
         fixed_dependencies(10, 101),
@@ -165,21 +213,21 @@ pub fn approval_when_deadline_arrives_commits_unresolved_and_rejects_late_write_
 pub fn approval_when_emergency_key_acts_records_highest_audit_severity_test() {
   with_store(fn(store) {
     register_node(store)
-    append_rollback(store, "goal-emergency", 11, 1000)
+    append_rollback(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", 11, 1000)
     require_approval(store, 11, 10)
     let emergency = assigned(identity.Emergency, "e")
     let assert Ok(accepted) =
       approval.execute(
         store,
-        "goal-emergency",
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
         emergency,
         cbor.encode(cbor.Map([])),
         fixed_dependencies(12, 200),
       )
-    assert accepted.intent.goal_id == "goal-emergency"
+    assert accepted.intent.goal_id == "01ARZ3NDEKTSV4RRFFQ69G5FAV"
     assert_approval_audit(
       store,
-      "goal-emergency",
+      "01ARZ3NDEKTSV4RRFFQ69G5FAV",
       "emergency",
       string.repeat("e", 64),
     )
@@ -190,7 +238,7 @@ pub fn approval_when_emergency_key_acts_records_highest_audit_severity_test() {
 pub fn approval_when_connections_are_concurrent_serializes_one_goal_continuation_test() {
   with_store(fn(store) {
     register_node(store)
-    append_rollback(store, "goal-concurrent", 14, 1000)
+    append_rollback(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", 14, 1000)
     require_approval(store, 14, 10)
     let database_path = connection.path(store)
     let operations = assigned(identity.Operations, "d")
@@ -202,7 +250,7 @@ pub fn approval_when_connections_are_concurrent_serializes_one_goal_continuation
             let result =
               approval.execute(
                 worker,
-                "goal-concurrent",
+                "01ARZ3NDEKTSV4RRFFQ69G5FAV",
                 operations,
                 cbor.encode(cbor.Map([])),
                 fixed_dependencies(identifier, 200),
@@ -223,7 +271,8 @@ pub fn approval_when_connections_are_concurrent_serializes_one_goal_continuation
     assert count_rows(store, "twrite_journal") == 2
     assert count_rows(store, "audit WHERE action = 'goal.rollback_approved'")
       == 1
-    let assert Ok(Some(gate)) = approval_store.get(store, "goal-concurrent")
+    let assert Ok(Some(gate)) =
+      approval_store.get(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
     assert gate.status == approval_store.Approved
     let assert Ok(continuation) = list.first(continuations)
     let assert Ok(continuation_id) = list.first(continuation_ids)
@@ -239,26 +288,26 @@ pub fn approval_when_connections_are_concurrent_serializes_one_goal_continuation
 pub fn response_when_second_rollback_requests_gate_preserves_original_and_persists_failure_test() {
   with_store(fn(store) {
     register_node(store)
-    append_rollback(store, "goal-shared-gate", 20, 1000)
-    append_rollback(store, "goal-shared-gate", 21, 1000)
+    append_rollback(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", 20, 1000)
+    append_rollback(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", 21, 1000)
     require_approval(store, 20, 10)
     let operations = assigned(identity.Operations, "g")
     let assert Ok(accepted) =
       approval.execute(
         store,
-        "goal-shared-gate",
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
         operations,
         cbor.encode(cbor.Map([])),
         fixed_dependencies(22, 200),
       )
     let assert Ok(Some(original_gate)) =
-      approval_store.get(store, "goal-shared-gate")
+      approval_store.get(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
 
     require_approval(store, 21, 11)
     require_approval(store, 20, 12)
 
     let assert Ok(Some(unchanged_gate)) =
-      approval_store.get(store, "goal-shared-gate")
+      approval_store.get(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
     assert unchanged_gate == original_gate
     assert unchanged_gate.continuation_intent_id
       == Some(accepted.intent.intent_id)
@@ -275,20 +324,21 @@ pub fn response_when_second_rollback_requests_gate_preserves_original_and_persis
 pub fn approval_when_approved_continuation_races_new_write_reopens_same_gate_test() {
   with_store(fn(store) {
     register_node(store)
-    append_rollback(store, "goal-reapprove", 30, 1000)
+    append_rollback(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", 30, 1000)
     require_approval(store, 30, 10)
     let operations = assigned(identity.Operations, "r")
     let assert Ok(first) =
       approval.execute(
         store,
-        "goal-reapprove",
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
         operations,
         cbor.encode(cbor.Map([])),
         fixed_dependencies(31, 200),
       )
 
     require_approval(store, 31, 300)
-    let assert Ok(Some(reopened)) = approval_store.get(store, "goal-reapprove")
+    let assert Ok(Some(reopened)) =
+      approval_store.get(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
     assert reopened.status == approval_store.AwaitingApproval
     assert reopened.original_intent_id == first.intent.intent_id
     assert reopened.continuation_intent_id == None
@@ -296,14 +346,15 @@ pub fn approval_when_approved_continuation_races_new_write_reopens_same_gate_tes
     let assert Ok(second) =
       approval.execute(
         store,
-        "goal-reapprove",
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
         operations,
         cbor.encode(cbor.Map([])),
         fixed_dependencies(32, 400),
       )
     assert second.intent.intent_id != first.intent.intent_id
     assert second.intent.fencing_token > first.intent.fencing_token
-    let assert Ok(Some(approved)) = approval_store.get(store, "goal-reapprove")
+    let assert Ok(Some(approved)) =
+      approval_store.get(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
     assert approved.original_intent_id == first.intent.intent_id
     assert approved.continuation_intent_id == Some(second.intent.intent_id)
     assert stored_epoch(store, "web") == second.intent.fencing_token
@@ -318,19 +369,19 @@ pub fn approval_when_approved_continuation_races_new_write_reopens_same_gate_tes
 pub fn approval_when_quarantine_restore_requires_review_uses_same_gate_test() {
   with_store(fn(store) {
     register_node(store)
-    append_quarantine(store, "goal-quarantine", 17, 1000)
+    append_quarantine(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", 17, 1000)
     require_approval(store, 17, 10)
     let operations = assigned(identity.Operations, "c")
     let assert Ok(accepted) =
       approval.execute(
         store,
-        "goal-quarantine",
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
         operations,
         cbor.encode(cbor.Map([])),
         fixed_dependencies(18, 200),
       )
     assert accepted.intent.verb == "quarantine-restore"
-    assert_approval_args(accepted.intent.args, "goal-quarantine")
+    assert_approval_args(accepted.intent.args, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
     Nil
   })
 }
@@ -416,6 +467,7 @@ fn append_rollback_verb(
   deadline: Int,
   verb: String,
 ) -> Nil {
+  goal_fixtures.ensure(store, goal_id)
   let fields = case verb {
     "quarantine-restore" -> [
       #(cbor.Text("service"), cbor.Text("web")),
@@ -535,7 +587,12 @@ fn assert_status(
   unresolved: Bool,
 ) -> Nil {
   let assert Ok(entry) =
-    projection.resolve(store:, path: "/goal/" <> goal_id <> "/status")
+    projection.resolve_from_at(
+      store:,
+      path: "/goal/" <> goal_id <> "/status",
+      services: projection.list_services,
+      now: 100,
+    )
   let assert Ok(cbor.Map(fields)) = cbor.decode(entry.content)
   assert list.key_find(fields, cbor.Text("state")) == Ok(cbor.Text(state))
   assert list.key_find(fields, cbor.Text("awaiting_approval"))
@@ -543,9 +600,11 @@ fn assert_status(
   assert list.key_find(fields, cbor.Text("failed_unresolved"))
     == Ok(cbor.Bool(unresolved))
   let assert Ok(_) =
-    projection.resolve(
+    projection.resolve_from_at(
       store:,
       path: "/goal/" <> goal_id <> "/ctl/approve-rollback",
+      services: projection.list_services,
+      now: 100,
     )
   Nil
 }
@@ -572,7 +631,7 @@ fn assert_approval_audit(
     == Ok(cbor.Text(fingerprint))
   let assert Ok(cbor.Map(qid_fields)) = list.key_find(fields, cbor.Text("qid"))
   assert list.key_find(qid_fields, cbor.Text("type")) == Ok(cbor.Uint(0))
-  assert list.key_find(qid_fields, cbor.Text("version")) == Ok(cbor.Uint(1))
+  assert list.key_find(qid_fields, cbor.Text("version")) == Ok(cbor.Uint(2))
   let assert Ok(cbor.Uint(path)) = list.key_find(qid_fields, cbor.Text("path"))
   let assert Ok(expected) = qid.hash_path(row.path)
   assert path == expected
