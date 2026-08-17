@@ -191,7 +191,11 @@ rollback: { scope: failed-stage, approval: human-if-data-written }  # 默认人�
 
 ### 4.3 预算记账
 
-预算五件套由 Goal Engine 运行时强制执行（**准入 → 预扣 → 结算 → 干预**四段记账），不暴露为可选参数。后两件（cooldown / commit-window）用于防止 planning churn：默认值由 playbook 声明、goal 只能收窄。
+预算五件套由 Goal Engine 运行时强制执行（**准入 → 预扣 → 结算 → 干预**四段记账），不暴露为可选参数。后两件（cooldown / commit-window）用于防止 planning churn：默认值由 playbook 声明、goal 只能收窄。M0 内置 playbook 默认值为 `max-actions: 8`、`max-replans: 2`、`deadline: 10m`、`replan-cooldown: 3`、`plan-commit-window: 5`；接受 Goal 时持久化收窄后的生效值，而非每次派发重新解释 manifest。
+
+- `max-actions` 在 Intent journal 的同一 `BEGIN IMMEDIATE` 事务内复查余量并预扣一步，直接调用底层 journal 也不能绕过。账务恒等式为“累计预扣 = 已结算 + 在途”；`ack` 保持在途，`result / failure / uncertain / rejected` 到达后幂等结算。**每个已派发 Intent 固定消耗一步，失败不退还**；发送失败按 `dispatch_failed` 结算，Goal 失败干预将剩余在途统一按 `intervened` 结算，任何路径都不得遗留未结算预扣。
+- replan 的“步”是已结算动作数，初始计划锚定第 0 步。只有被接受的内部 replan 才消耗一次 `max-replans` 并重置计划锚点；距上次 replan 小于 cooldown，或当前计划执行不足 commit-window，均只拒绝本次 replan。`max-replans` 耗尽后再次请求则 Goal 失败。M0 的外部 replan 不等价于修改原 Goal，而是提交一个新 Goal，重新经过提交校验、预算收窄与目标锁检查。
+- `deadline_at = created_at + deadline`，`now >= deadline_at` 即到期；派发时 `accepted_at` 已到期也会在 journal 事务内拒绝并干预，不依赖 reaper 的调度间隙。动作或 replan 次数超限、deadline 到期均将未完结 Goal 判为 `failed`，写入 `goal.budget_exceeded` audit，并产生 `compensation_required` 的 P32 补偿干预；仍存活的人工闸门同步转为 `failed-unresolved`，迟到响应可幂等结算账务但不得重开 Goal。实际逆序补偿与终态编排由 P32 负责。
 
 ### 4.4 生命周期
 

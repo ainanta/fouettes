@@ -5,6 +5,7 @@ import gleam/dynamic/decode
 import gleam/result
 import intent
 import sqlight.{type Connection}
+import store/budget
 import store/connection.{type Store}
 import store/qid_versions
 
@@ -26,6 +27,7 @@ pub type Entry {
 /// 持久化 journal 追加失败类别。
 pub type JournalError {
   IntentEncoding(error: intent.IntentError)
+  BudgetFailed(error: budget.BudgetError)
   Version(error: qid_versions.VersionError)
   SqlError(error: sqlight.Error)
 }
@@ -86,6 +88,10 @@ pub fn append_in_transaction(
     |> result.map_error(Version),
   )
   use _ <- result.try(insert(connection.connection(store), entry, encoded))
+  use _ <- result.try(
+    budget.reserve_in_transaction(store, entry.intent, entry.accepted_at)
+    |> result.map_error(BudgetFailed),
+  )
   Ok(version)
 }
 

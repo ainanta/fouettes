@@ -208,6 +208,25 @@ fn expiring_goal_ids(
   |> result.map_error(SqlError)
 }
 
+/// Summary: closes any live approval gate after a budget intervention.
+/// 预算干预后关闭仍存活的人工闸门。
+/// Returns: True only for an awaiting or approved to failed-unresolved transition.
+/// 仅 awaiting 或 approved 实际迁移为 failed-unresolved 时返回 True。
+/// Concurrency: caller must hold BEGIN IMMEDIATE. 调用方必须持有 BEGIN IMMEDIATE。
+pub fn fail_unresolved_in_transaction(
+  store: Store,
+  goal_id: String,
+  updated_at: Int,
+) -> Result(Bool, sqlight.Error) {
+  sqlight.query(
+    "UPDATE goal_approvals SET status = 'failed-unresolved', updated_at = ? WHERE goal_id = ? AND status IN ('awaiting-approval', 'approved') RETURNING goal_id",
+    on: connection.connection(store),
+    with: [sqlight.int(updated_at), sqlight.text(goal_id)],
+    expecting: decode.at([0], decode.string),
+  )
+  |> result.map(fn(rows) { !list.is_empty(rows) })
+}
+
 /// Summary: marks an approved continuation complete after its successful terminal response.
 /// 批准续作成功终态到达后将闸门标记为完成。
 /// Returns: True only for an actual approved-to-completed transition.

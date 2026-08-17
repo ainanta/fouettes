@@ -6,11 +6,13 @@ import gleam/dynamic/decode
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import goal/budget
 import intent
 import qid
 import sqlight.{type Connection}
 import store/approval
 import store/audit
+import store/budget as budget_store
 import store/connection.{type Store}
 import store/goal as goal_store
 
@@ -30,6 +32,7 @@ pub type ResponseError {
   ConflictingResponse
   InvalidAuditPath(reason: qid.PathError)
   GoalFailed(error: goal_store.GoalError)
+  BudgetFailed(error: budget_store.BudgetError)
   AuditFailed(error: audit.AuditError)
 }
 
@@ -102,7 +105,16 @@ fn record_in_transaction(
   use _ <- result.try(require_response_node(work_order, node_name))
   case response {
     intent.ResponseAck(_) -> Ok(Nil)
-    intent.ResponseRejected(_, _) -> Ok(Nil)
+    intent.ResponseRejected(intent_id, _) ->
+      budget_store.settle_in_transaction(
+        store,
+        intent_id,
+        work_order.goal_id,
+        budget.Rejected,
+        received_at,
+      )
+      |> result.map_error(BudgetFailed)
+      |> result.replace(Nil)
     intent.ResponseResult(_, result) ->
       record_terminal(
         store,
@@ -175,6 +187,22 @@ fn record_terminal(
         terminal,
         received_at,
       ))
+      let settlement = case response {
+        intent.ResponseResult(_, _) -> budget.Result
+        intent.ResponseFailure(_, _) -> budget.Failure
+        intent.ResponseUncertain(_, _) -> budget.Uncertain
+        _ -> budget.Rejected
+      }
+      use _ <- result.try(
+        budget_store.settle_in_transaction(
+          store,
+          response_intent_id(response),
+          work_order.goal_id,
+          settlement,
+          received_at,
+        )
+        |> result.map_error(BudgetFailed),
+      )
       use _ <- result.try(record_gate(
         store,
         response,
@@ -205,6 +233,44 @@ fn is_data_rollback(work_order: intent.Intent) -> Bool {
 }
 
 fn record_gate(
+  store: Store,
+  response: intent.IntentResponse,
+  work_order: intent.Intent,
+  actor: String,
+  received_at: Int,
+  occurred_at: String,
+) -> Result(Nil, ResponseError) {
+  case work_order.goal_id {
+    "" ->
+      record_gate_for_active_goal(
+        store,
+        response,
+        work_order,
+        actor,
+        received_at,
+        occurred_at,
+      )
+    goal_id -> {
+      use is_finished <- result.try(
+        goal_store.is_finished(store, goal_id) |> result.map_error(GoalFailed),
+      )
+      case is_finished {
+        True -> Ok(Nil)
+        False ->
+          record_gate_for_active_goal(
+            store,
+            response,
+            work_order,
+            actor,
+            received_at,
+            occurred_at,
+          )
+      }
+    }
+  }
+}
+
+fn record_gate_for_active_goal(
   store: Store,
   response: intent.IntentResponse,
   work_order: intent.Intent,
@@ -269,15 +335,19 @@ fn record_gate(
       case work_order.goal_id {
         "" -> Ok(Nil)
         goal_id ->
-          goal_store.transition_in_transaction(
-            store:,
-            goal_id:,
-            status: "uncertain",
-            actor:,
-            occurred_at:,
-            changed_at: received_at,
-          )
-          |> result.map_error(GoalFailed)
+          case
+            goal_store.transition_in_transaction(
+              store:,
+              goal_id:,
+              status: "uncertain",
+              actor:,
+              occurred_at:,
+              changed_at: received_at,
+            )
+          {
+            Ok(Nil) | Error(goal_store.AlreadyFinished(_)) -> Ok(Nil)
+            Error(error) -> Error(GoalFailed(error))
+          }
       }
     _ -> Ok(Nil)
   }

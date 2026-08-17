@@ -10,12 +10,17 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
 import goal/approval
+import goal/budget
+import goal/engine
+import goal/playbook
 import goal_fixtures
 import intent
+import manifest/types
 import namespace/projection
 import qid
 import sqlight
 import store/approval as approval_store
+import store/budget as budget_store
 import store/connection
 import store/journal
 import store/migrate
@@ -386,6 +391,116 @@ pub fn approval_when_quarantine_restore_requires_review_uses_same_gate_test() {
   })
 }
 
+pub fn approval_when_continuation_send_fails_settles_reservation_test() {
+  with_store(fn(store) {
+    register_node(store)
+    let goal_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    append_rollback(store, goal_id, 7, 4_000_000_000_000)
+    require_approval(store, 7, 10)
+    let dependencies =
+      approval.Dependencies(..fixed_dependencies(20, 20), sender: fn(_, _) {
+        Error(agent_channel.ChannelUnavailable("injected continuation failure"))
+      })
+    let result =
+      approval.execute(
+        store,
+        goal_id,
+        assigned(identity.Operations, "a"),
+        cbor.encode(cbor.Map([])),
+        dependencies,
+      )
+    assert result
+      == Error(
+        approval.SendFailed(agent_channel.ChannelUnavailable(
+          "injected continuation failure",
+        )),
+      )
+    let assert Ok(entry) = budget_store.get(store, goal_id)
+    assert entry.ledger.actions_reserved == 0
+    assert entry.ledger.actions_settled == 2
+    let assert Ok(reservation) =
+      budget_store.get_reservation(store, <<20, 0:120>>)
+    assert reservation.settlement == Some(budget.DispatchFailed)
+  })
+}
+
+pub fn approval_when_continuation_exceeds_actions_fails_goal_test() {
+  with_store(fn(store) {
+    register_node(store)
+    let goal_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    goal_fixtures.ensure_with_budget(
+      store,
+      goal_id,
+      types.BudgetLimits(..rollback_limits(), max_actions: 1),
+    )
+    append_rollback(store, goal_id, 7, 4_000_000_000_000)
+    require_approval(store, 7, 10)
+    let result =
+      approval.execute(
+        store,
+        goal_id,
+        assigned(identity.Operations, "a"),
+        cbor.encode(cbor.Map([])),
+        fixed_dependencies(20, 20),
+      )
+    assert result == Error(approval.BudgetExceeded(budget.MaxActions))
+    let assert Ok(entry) = budget_store.get(store, goal_id)
+    assert entry.finished_at != None
+    assert entry.ledger.actions_reserved == 0
+    assert entry.ledger.actions_settled == 1
+    assert count_rows(store, "audit WHERE action = 'goal.budget_exceeded'") == 1
+    let assert Ok(Some(gate)) = approval_store.get(store, goal_id)
+    assert gate.status == approval_store.FailedUnresolved
+    let assert Ok(Nil) =
+      approval_store.expire(
+        store,
+        4_000_000_000_001,
+        "2026-11-19T00:00:00.000Z",
+      )
+    Nil
+  })
+}
+
+pub fn approval_when_budget_expires_continuation_rejects_late_gate_reopen_test() {
+  with_store(fn(store) {
+    register_node(store)
+    let goal_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    append_rollback(store, goal_id, 7, 4_000_000_000_000)
+    require_approval(store, 7, 10)
+    let assert Ok(accepted) =
+      approval.execute(
+        store,
+        goal_id,
+        assigned(identity.Operations, "a"),
+        cbor.encode(cbor.Map([])),
+        fixed_dependencies(20, 20),
+      )
+    let assert Ok([_]) =
+      engine.expire(store, 4_000_000_000_000, "2026-11-19T00:00:00.000Z")
+    let assert Ok(Nil) =
+      response.record(
+        store:,
+        response: intent.ResponseFailure(
+          accepted.intent.intent_id,
+          intent.ExecutionError(
+            code: "human_approval_required",
+            message: "late concurrent write",
+          ),
+        ),
+        node_name: "web",
+        actor: "node-fingerprint",
+        received_at: 4_000_000_000_001,
+        occurred_at: "2026-11-19T00:00:00.000Z",
+      )
+    let assert Ok(Some(gate)) = approval_store.get(store, goal_id)
+    assert gate.status == approval_store.FailedUnresolved
+    let assert Ok(entry) = budget_store.get(store, goal_id)
+    assert entry.finished_at != None
+    assert entry.ledger.actions_reserved == 0
+    assert entry.ledger.actions_settled == 2
+  })
+}
+
 pub fn approval_when_body_or_goal_is_invalid_rejects_before_mutation_test() {
   with_store(fn(store) {
     let operations = assigned(identity.Operations, "c")
@@ -467,7 +582,7 @@ fn append_rollback_verb(
   deadline: Int,
   verb: String,
 ) -> Nil {
-  goal_fixtures.ensure(store, goal_id)
+  goal_fixtures.ensure_with_budget(store, goal_id, rollback_limits())
   let fields = case verb {
     "quarantine-restore" -> [
       #(cbor.Text("service"), cbor.Text("web")),
@@ -506,6 +621,13 @@ fn append_rollback_verb(
       ),
     )
   Nil
+}
+
+fn rollback_limits() -> types.BudgetLimits {
+  types.BudgetLimits(
+    ..playbook.default_limits(),
+    deadline: types.Duration(milliseconds: 4_000_000_000_000),
+  )
 }
 
 fn register_node(store: connection.Store) -> Nil {

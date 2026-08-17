@@ -689,6 +689,8 @@ fn pipeline_errno(error: pipeline.PipelineError) -> Int {
     pipeline.PreconditionMalformed(..) -> e_inval
     pipeline.PreconditionFailed(..) -> e_perm
     pipeline.TargetLockFailed(..) -> e_busy
+    pipeline.BudgetExceeded(..) -> e_perm
+    pipeline.BudgetFailed(..) | pipeline.InterventionFailed(..) -> e_io
     pipeline.FencingFailed(node_identity.NodeNotFound(..))
     | pipeline.FencingFailed(node_identity.NodeUnavailable(..))
     | pipeline.FencingFailed(node_identity.NodeIdentityMismatch(..)) -> e_noent
@@ -714,6 +716,9 @@ fn approval_errno(error: goal_approval.ApprovalError) -> Int {
     goal_approval.StoreError(approval_store.NotAwaiting)
     | goal_approval.StoreError(approval_store.DeadlineExceeded) -> e_perm
     goal_approval.StoreError(..) | goal_approval.SendFailed(..) -> e_io
+    goal_approval.BudgetExceeded(..) -> e_perm
+    goal_approval.BudgetFailed(..) | goal_approval.InterventionFailed(..) ->
+      e_io
     goal_approval.FencingFailed(..) -> e_noent
   }
 }

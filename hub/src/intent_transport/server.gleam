@@ -4,6 +4,7 @@
 import gleam/option.{Some}
 import gleam/result
 import goal/approval_notifier
+import goal/engine
 import intent
 import security/tls
 import store/approval as approval_store
@@ -329,6 +330,10 @@ fn reaper_loop(store: store_connection.Store) -> Nil {
   case approval_store.expire(store, now, rfc3339_now()) {
     Ok(Nil) -> Nil
     Error(_) -> log_transport("approval expiry pass failed")
+  }
+  case engine.expire(store, now, rfc3339_now()) {
+    Ok(_) -> Nil
+    Error(_) -> log_transport("goal budget expiry pass failed")
   }
   reaper_loop(store)
 }

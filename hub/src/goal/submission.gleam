@@ -16,9 +16,11 @@ import gleam/option.{None}
 import gleam/result
 import gleam/string
 import goal/m0_rejection
+import goal/playbook
 import goal/rejection.{type Rejection, Rejection}
 import goal/runtime
 import manifest/cbor as manifest_cbor
+import manifest/narrow
 import manifest/parser
 import manifest/types
 import namespace/projection
@@ -66,6 +68,11 @@ pub type RejectionClock =
 pub type MetadataSource =
   fn() -> runtime.Metadata
 
+/// Summary: internal playbook source; clients cannot supply or loosen these defaults.
+/// 内部 playbook 来源；客户端不能提供或放宽这些默认值。
+pub type PlaybookSource =
+  fn() -> types.PlaybookDefaults
+
 /// Summary: replaceable infrastructure boundaries for submission tests and production.
 /// 提交测试与生产使用的可替换基础设施边界。
 pub type Dependencies {
@@ -73,6 +80,7 @@ pub type Dependencies {
     nodes: NodeSource,
     rejection_clock: RejectionClock,
     metadata: MetadataSource,
+    playbook: PlaybookSource,
   )
 }
 
@@ -105,6 +113,7 @@ pub fn default_dependencies() -> Dependencies {
     nodes: live_nodes,
     rejection_clock: runtime.occurred_at,
     metadata: runtime.metadata,
+    playbook: playbook.defaults,
   )
 }
 
@@ -375,6 +384,7 @@ fn accept(
   node: Node,
 ) -> Result(Accepted, SubmissionError) {
   let metadata = dependencies.metadata()
+  let narrowed = narrow.merge_defaults(dependencies.playbook(), manifest)
   let actor = identity.fingerprint(request.connection_identity)
   let goal =
     goal_store.Goal(
@@ -385,6 +395,7 @@ fn accept(
       target_node: node.name,
       manifest_cbor: encoded,
       manifest_hash: hash.value,
+      budget: narrowed.budget,
       status: "accepted",
       created_at: metadata.created_at,
     )

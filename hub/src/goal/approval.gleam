@@ -8,11 +8,15 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
+import goal/budget
+import goal/engine
 import intent
 import qid
 import store/approval as approval_store
 import store/audit
+import store/budget as budget_store
 import store/connection.{type Store}
+import store/journal
 import store/node_identity
 import verb/agent_channel
 import verb/runtime
@@ -45,6 +49,9 @@ pub type ApprovalError {
   InvalidArguments
   InvalidControlPath
   StoreError(error: approval_store.ApprovalError)
+  BudgetExceeded(dimension: budget.Dimension)
+  BudgetFailed(error: budget_store.BudgetError)
+  InterventionFailed(error: engine.EngineError)
   FencingFailed(error: node_identity.IdentityError)
   IntentEncodingFailed(error: intent.IntentError)
   SendFailed(error: agent_channel.SendError)
@@ -114,30 +121,62 @@ pub fn execute(
     _ -> audit.Info
   }
   use approved <- result.try(
-    approval_store.approve(
-      store,
-      goal_id,
-      continuation,
-      dependencies.fencing_token,
-      node_name,
-      identity.fingerprint(actor),
-      metadata.occurred_at,
-      severity,
-      metadata.accepted_at,
-    )
-    |> result.map_error(fn(error) {
-      case error {
-        approval_store.FencingFailed(error) -> FencingFailed(error)
-        _ -> StoreError(error)
-      }
-    }),
+    case
+      approval_store.approve(
+        store,
+        goal_id,
+        continuation,
+        dependencies.fencing_token,
+        node_name,
+        identity.fingerprint(actor),
+        metadata.occurred_at,
+        severity,
+        metadata.accepted_at,
+      )
+    {
+      Ok(approved) -> Ok(approved)
+      Error(approval_store.JournalError(journal.BudgetFailed(budget_store.LimitExceeded(
+        dimension,
+      )))) ->
+        case
+          engine.intervene(
+            store,
+            goal_id,
+            dimension,
+            identity.fingerprint(actor),
+            metadata.occurred_at,
+            metadata.accepted_at,
+          )
+        {
+          Ok(_) -> Error(BudgetExceeded(dimension:))
+          Error(error) -> Error(InterventionFailed(error:))
+        }
+      Error(error) ->
+        Error(case error {
+          approval_store.FencingFailed(error) -> FencingFailed(error)
+          _ -> StoreError(error)
+        })
+    },
   )
   use encoded <- result.try(
     intent.encode(approved) |> result.map_error(IntentEncodingFailed),
   )
-  use _ <- result.try(
-    dependencies.sender(node_name, encoded) |> result.map_error(SendFailed),
-  )
+  use _ <- result.try(case dependencies.sender(node_name, encoded) {
+    Ok(Nil) -> Ok(Nil)
+    Error(send_error) ->
+      case
+        budget_store.settle(
+          store,
+          approved.intent_id,
+          goal_id,
+          budget.DispatchFailed,
+          metadata.accepted_at,
+        )
+      {
+        Ok(_) -> Error(SendFailed(error: send_error))
+        Error(error) -> Error(BudgetFailed(error:))
+      }
+  })
   Ok(Accepted(
     intent: approved,
     node_name:,

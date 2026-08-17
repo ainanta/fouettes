@@ -5,9 +5,11 @@ import cbor
 import gleam/dynamic/decode
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import manifest/types.{type BudgetLimits}
 import qid
 import sqlight.{type Connection}
 import store/audit
+import store/budget as budget_store
 import store/connection.{type Store}
 import store/qid_versions
 
@@ -28,6 +30,7 @@ pub type Goal {
     target_node: String,
     manifest_cbor: BitArray,
     manifest_hash: String,
+    budget: BudgetLimits,
     status: String,
     created_at: Int,
   )
@@ -63,6 +66,7 @@ pub type GoalError {
   InvalidPath(reason: qid.PathError)
   VersionError(error: qid_versions.VersionError)
   SqlError(error: sqlight.Error)
+  BudgetFailed(error: budget_store.BudgetError)
   NotFound(goal_id: String)
   AlreadyFinished(goal_id: String)
 }
@@ -89,6 +93,15 @@ pub fn record_accepted(
       |> result.map_error(VersionError),
     )
     use _ <- result.try(insert_goal(conn, goal) |> result.map_error(SqlError))
+    use _ <- result.try(
+      budget_store.initialize_in_transaction(
+        store,
+        goal.id,
+        goal.budget,
+        goal.created_at,
+      )
+      |> result.map_error(BudgetFailed),
+    )
     use _ <- result.try(bump(store, "/goal"))
     use _ <- result.try(bump(store, path))
     use _ <- result.try(append_event(
@@ -381,6 +394,15 @@ fn load(store: Store, goal_id: String) -> Result(GoalState, GoalError) {
     [] -> Error(NotFound(goal_id:))
     _ -> Error(SqlError(multiple_rows("goal primary key")))
   }
+}
+
+/// Summary: reports whether one goal has reached any terminal state.
+/// 报告一个 Goal 是否已进入任一终态。
+/// Errors: NotFound when the authoritative goal row is absent.
+/// 权威 Goal 行不存在时返回 NotFound。
+pub fn is_finished(store: Store, goal_id: String) -> Result(Bool, GoalError) {
+  use current <- result.try(load(store, goal_id))
+  Ok(current.finished_at != None)
 }
 
 fn update_state(

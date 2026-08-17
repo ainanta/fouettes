@@ -13,9 +13,13 @@ import gleam/option
 import gleam/result
 import gleam/string
 import goal/approval as goal_approval
+import goal/budget
+import goal/engine
+import goal/runtime as goal_runtime
 import intent
 import namespace/projection
 import qid
+import store/budget as budget_store
 import store/connection.{type Store}
 import store/journal
 import store/node_identity
@@ -56,6 +60,7 @@ pub type Dependencies {
     fencing_token: node_identity.TokenSource,
     journal: journal.Writer,
     sender: agent_channel.Sender,
+    occurred_at: fn() -> String,
   )
 }
 
@@ -83,6 +88,9 @@ pub type PipelineError {
   TargetLockFailed(error: target_lock.LockError)
   FencingFailed(error: node_identity.IdentityError)
   JournalFailed(error: journal.JournalError)
+  BudgetExceeded(dimension: budget.Dimension)
+  BudgetFailed(error: budget_store.BudgetError)
+  InterventionFailed(error: engine.EngineError)
   IntentEncodingFailed(error: intent.IntentError)
   SendFailed(error: agent_channel.SendError)
 }
@@ -104,6 +112,7 @@ pub fn default_dependencies() -> Dependencies {
     fencing_token: node_identity.next_fencing_token,
     journal: journal.append,
     sender: agent_channel.in_process_stub,
+    occurred_at: goal_runtime.occurred_at,
   )
 }
 
@@ -220,16 +229,43 @@ fn execute_service(
       intent: work_order,
       accepted_at: context.accepted_at,
     )
-  use _ <- result.try(
-    dependencies.journal(store, entry) |> result.map_error(JournalFailed),
-  )
+  use _ <- result.try(case dependencies.journal(store, entry) {
+    Ok(Nil) -> Ok(Nil)
+    Error(journal.BudgetFailed(budget_store.LimitExceeded(dimension))) ->
+      case
+        engine.intervene(
+          store,
+          work_order.goal_id,
+          dimension,
+          identity.fingerprint(request.connection_identity),
+          dependencies.occurred_at(),
+          context.accepted_at,
+        )
+      {
+        Ok(_) -> Error(BudgetExceeded(dimension:))
+        Error(error) -> Error(InterventionFailed(error:))
+      }
+    Error(error) -> Error(JournalFailed(error:))
+  })
   use encoded <- result.try(
     intent.encode(work_order) |> result.map_error(IntentEncodingFailed),
   )
-  use _ <- result.try(
-    dependencies.sender(route.node_name, encoded)
-    |> result.map_error(SendFailed),
-  )
+  use _ <- result.try(case dependencies.sender(route.node_name, encoded) {
+    Ok(Nil) -> Ok(Nil)
+    Error(send_error) ->
+      case
+        budget_store.settle(
+          store,
+          work_order.intent_id,
+          work_order.goal_id,
+          budget.DispatchFailed,
+          context.accepted_at,
+        )
+      {
+        Ok(_) -> Error(SendFailed(error: send_error))
+        Error(error) -> Error(BudgetFailed(error:))
+      }
+  })
   Ok(Accepted(
     intent: work_order,
     before_image:,

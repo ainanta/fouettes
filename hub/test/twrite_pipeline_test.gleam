@@ -4,13 +4,18 @@ import cbor
 import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/list
-import gleam/option.{None}
+import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
+import goal/budget
+import goal/playbook
+import goal_fixtures
 import intent
+import manifest/types
 import namespace/projection
 import reviewer_fixtures
 import sqlight
+import store/budget as budget_store
 import store/connection
 import store/journal
 import store/migrate
@@ -209,6 +214,85 @@ pub fn execute_when_send_fails_returns_error_after_durable_journal_test() {
   })
 }
 
+pub fn execute_when_goal_send_fails_settles_dispatch_reservation_test() {
+  with_store(fn(store) {
+    reset_trace()
+    register_verb(store, "svc.stop", <<0xA0>>, "true")
+    let goal_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    goal_fixtures.ensure(store, goal_id)
+    let context =
+      runtime.IntentContext(
+        ..fixed_context_with_id(<<21:128>>),
+        goal_id:,
+        accepted_at: 100,
+        idempotency_key: "goal-send-failure",
+      )
+    let dependencies =
+      pipeline.Dependencies(
+        ..default_dependencies(),
+        context: fn(_, _) { context },
+        sender: fn(_, _) {
+          Error(agent_channel.ChannelUnavailable("injected goal send failure"))
+        },
+      )
+    let result = execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
+    assert result
+      == Error(
+        pipeline.SendFailed(agent_channel.ChannelUnavailable(
+          "injected goal send failure",
+        )),
+      )
+    let assert Ok(entry) = budget_store.get(store, goal_id)
+    assert entry.ledger.actions_reserved == 0
+    assert entry.ledger.actions_settled == 1
+    assert budget.has_balanced_actions(entry.ledger)
+    let assert Ok(reservation) = budget_store.get_reservation(store, <<21:128>>)
+    assert reservation.settlement == Some(budget.DispatchFailed)
+  })
+}
+
+pub fn execute_when_goal_action_limit_is_full_fails_goal_without_second_send_test() {
+  with_store(fn(store) {
+    reset_trace()
+    register_verb(store, "svc.stop", <<0xA0>>, "true")
+    let goal_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    goal_fixtures.ensure_with_budget(
+      store,
+      goal_id,
+      types.BudgetLimits(..playbook.default_limits(), max_actions: 1),
+    )
+    let first =
+      pipeline.Dependencies(..default_dependencies(), context: fn(_, _) {
+        runtime.IntentContext(
+          ..fixed_context_with_id(<<31:128>>),
+          goal_id:,
+          accepted_at: 100,
+          idempotency_key: "goal-action-one",
+        )
+      })
+    let assert Ok(_) = execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, first)
+    let second =
+      pipeline.Dependencies(..default_dependencies(), context: fn(_, _) {
+        runtime.IntentContext(
+          ..fixed_context_with_id(<<32:128>>),
+          goal_id:,
+          accepted_at: 100,
+          idempotency_key: "goal-action-two",
+        )
+      })
+    let result = execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, second)
+    assert result == Error(pipeline.BudgetExceeded(budget.MaxActions))
+    assert journal_count(store) == 1
+    assert list.length(sent_messages()) == 1
+    let assert Ok(entry) = budget_store.get(store, goal_id)
+    assert entry.finished_at != None
+    assert entry.ledger.actions_reserved == 0
+    assert entry.ledger.actions_settled == 1
+    let assert Ok(reservation) = budget_store.get_reservation(store, <<31:128>>)
+    assert reservation.settlement == Some(budget.Intervened)
+  })
+}
+
 pub fn execute_when_all_stages_pass_persists_before_sending_test() {
   with_store(fn(store) {
     reset_trace()
@@ -368,13 +452,14 @@ fn default_dependencies() -> pipeline.Dependencies {
       record_stage("send")
       Ok(Nil)
     },
+    occurred_at: fn() { "2026-11-22T00:00:00.000Z" },
   )
 }
 
 fn fixed_context_with_id(intent_id: BitArray) -> runtime.IntentContext {
   runtime.IntentContext(
     intent_id:,
-    goal_id: "goal-test",
+    goal_id: "",
     idempotency_key: "fixed-idempotency-key",
     accepted_at: 1_762_000_000_000,
     deadline: 1_762_000_030_000,

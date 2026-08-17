@@ -9,6 +9,7 @@ import gleam/dynamic/decode
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
+import goal/playbook
 import goal/runtime
 import goal/submission
 import manifest/cbor as manifest_cbor
@@ -17,6 +18,7 @@ import manifest/types
 import namespace/projection
 import reviewer_fixtures
 import sqlight
+import store/budget as budget_store
 import store/connection
 import store/goal as goal_store
 import store/migrate
@@ -45,6 +47,28 @@ pub fn submit_when_delivery_is_absent_accepts_and_persists_goal_test() {
 
 pub fn submit_when_delivery_is_explicit_immediate_accepts_test() {
   assert_accepted(manifest_with("delivery: immediate\n"), [node_a()], "node-a")
+}
+
+pub fn submit_when_budget_is_narrowed_persists_effective_limits_test() {
+  with_store(fn(store) {
+    let source =
+      manifest_with(
+        "budget: { max-actions: 2, max-replans: 9, deadline: 1m, replan-cooldown: 0, plan-commit-window: 9 }\n",
+      )
+    let assert Ok(_) = execute(store, source, [node_a()])
+    let assert Ok(entry) = budget_store.get(store, fixed_goal_id)
+    assert entry.ledger.limits
+      == types.BudgetLimits(
+        max_actions: 2,
+        max_replans: 2,
+        deadline: types.Duration(milliseconds: 60_000),
+        replan_cooldown: 3,
+        plan_commit_window: 9,
+      )
+    assert entry.ledger.deadline_at == 1_762_000_060_000
+    assert entry.ledger.actions_reserved == 0
+    assert entry.ledger.actions_settled == 0
+  })
 }
 
 pub fn submit_when_m0_reserved_field_is_present_rejects_and_audits_test() {
@@ -252,6 +276,7 @@ pub fn record_accepted_when_goal_insert_fails_rolls_back_qid_and_audit_test() {
         target_node: "node-a",
         manifest_cbor: <<0xA0>>,
         manifest_hash: "not-a-sha256-hash",
+        budget: playbook.default_limits(),
         status: "accepted",
         created_at: 1_762_000_000_000,
       )
@@ -436,6 +461,7 @@ fn execute_with_key_class(
           created_at: 1_762_000_000_000,
         )
       },
+      playbook: playbook.defaults,
     ),
   )
 }
