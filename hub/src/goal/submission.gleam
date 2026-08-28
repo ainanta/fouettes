@@ -409,17 +409,38 @@ fn accept(
         #(cbor.Text("target_service"), cbor.Text(manifest.target.svc)),
       ]),
     )
-  goal_store.record_accepted(
-    store:,
-    goal:,
-    occurred_at: metadata.occurred_at,
-    detail:,
-  )
-  |> result.map_error(StoreFailed)
-  |> result.replace(Accepted(
-    goal_id: metadata.goal_id,
-    body_size: bit_array.byte_size(request.body),
-  ))
+  case
+    goal_store.record_accepted(
+      store:,
+      goal:,
+      occurred_at: metadata.occurred_at,
+      detail:,
+    )
+  {
+    Ok(Nil) ->
+      Ok(Accepted(
+        goal_id: metadata.goal_id,
+        body_size: bit_array.byte_size(request.body),
+      ))
+    // NOTE: M0 rejects conflicting submissions instead of queueing; queueing
+    // arrives with delivery: queue in M1. 冲突提交在 M0 直接拒绝而非排队；
+    // 排队语义随 M1 的 delivery: queue 到来。
+    Error(goal_store.TargetLocked(target)) ->
+      reject_parsed(
+        store,
+        request,
+        dependencies,
+        hash,
+        Rejection(
+          code: "target_locked",
+          field: "target",
+          reason: "target intersects a lock held by another live goal: "
+            <> target,
+          reserved_until: None,
+        ),
+      )
+    Error(error) -> Error(StoreFailed(error: error))
+  }
 }
 
 fn goal_kind_text(goal: types.Goal) -> String {

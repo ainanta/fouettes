@@ -1,5 +1,5 @@
-//// Ordered Twrite pipeline: authorize, dispatch, lock, journal, encode, send.
-//// 有序 Twrite 管道：鉴权、调度、锁检查、journal、编码、发送。
+//// Ordered Twrite pipeline: authorize, dispatch, journal with target-lock check,
+//// encode, send. 有序 Twrite 管道：鉴权、调度、journal（内含目标锁检查）、编码、发送。
 ////
 //// NOTE: returning Accepted never means the agent finished execution.
 //// 返回 Accepted 绝不表示 agent 已完成执行。
@@ -24,11 +24,11 @@ import store/connection.{type Store}
 import store/journal
 import store/node_identity
 import store/registry
+import store/target_lock
 import verb/agent_channel
 import verb/precondition
 import verb/runtime
 import verb/schema
-import verb/target_lock
 
 /// Summary: maximum complete Twrite body size (64 KiB). Twrite 完整 body 上限（64 KiB）。
 pub const max_body_size = 65_536
@@ -56,7 +56,6 @@ pub type Dependencies {
   Dependencies(
     conditions: ConditionSource,
     context: runtime.Source,
-    target_lock: target_lock.Check,
     fencing_token: node_identity.TokenSource,
     journal: journal.Writer,
     sender: agent_channel.Sender,
@@ -99,25 +98,32 @@ type Route {
   Route(target: String, node_name: String, verb: String)
 }
 
-/// Summary: production dependencies with in-process channel and lock stubs.
-/// 使用进程内通道桩与锁桩的生产依赖。
+/// Summary: production dependencies with the target-lock check inside the
+/// journal transaction. 生产依赖，目标锁检查位于 journal 事务内。
 /// Side effects: journal and context sources perform storage/clock/entropy IO;
-/// the sender and lock stubs do not create remote execution or lock state.
-/// 副作用：journal 与上下文来源执行存储、时钟和熵 IO；发送与锁桩不创建远端执行或锁状态。
+/// the sender stub does not create remote execution. The authoritative lock
+/// check and the journal state change share one BEGIN IMMEDIATE transaction.
+/// 副作用：journal 与上下文来源执行存储、时钟和熵 IO；发送桩不创建远端执行。
+/// 权威锁检查与 journal 状态变更共享一个 BEGIN IMMEDIATE 事务。
 pub fn default_dependencies() -> Dependencies {
   Dependencies(
     conditions: live_conditions,
     context: runtime.standalone,
-    target_lock: target_lock.allow,
     fencing_token: node_identity.next_fencing_token,
-    journal: journal.append,
+    journal: fn(store, entry) {
+      journal.append_with_target_lock(
+        store,
+        entry,
+        target_lock.check_ctl_in_transaction,
+      )
+    },
     sender: agent_channel.in_process_stub,
     occurred_at: goal_runtime.occurred_at,
   )
 }
 
-/// Summary: production dependencies with an explicit transport sender and lock stub.
-/// 使用显式传输 sender 与锁桩的生产依赖。
+/// Summary: production dependencies with an explicit transport sender.
+/// 使用显式传输 sender 的生产依赖。
 /// Side effects: journal/context sources perform IO; sender waits only for channel acceptance.
 /// 副作用：journal 与上下文来源执行 IO；sender 只等待通道接受。
 pub fn dependencies_with_sender(sender: agent_channel.Sender) -> Dependencies {
@@ -210,10 +216,6 @@ fn execute_service(
     False -> Error(PreconditionFailed(expression: registered.preconditions))
   })
   let context = dependencies.context(registered, route.target)
-  use _ <- result.try(
-    dependencies.target_lock(route.target, context.goal_id)
-    |> result.map_error(TargetLockFailed),
-  )
   use fencing_token <- result.try(
     dependencies.fencing_token(store, route.node_name, context.accepted_at)
     |> result.map_error(FencingFailed),
@@ -231,6 +233,7 @@ fn execute_service(
     )
   use _ <- result.try(case dependencies.journal(store, entry) {
     Ok(Nil) -> Ok(Nil)
+    Error(journal.TargetLocked(error)) -> Error(TargetLockFailed(error))
     Error(journal.BudgetFailed(budget_store.LimitExceeded(dimension))) ->
       case
         engine.intervene(

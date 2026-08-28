@@ -124,7 +124,7 @@ CREATE TABLE verbs (
 Twrite → 解出 (qid, 连接上下文身份, body)
   → 视图鉴权: fid 的 (path, 可见性) 查表
   → 动词调度: 注册项 → CBOR schema 校验 → 前置条件求值
-  → 目标锁检查
+  → 目标锁检查（与 journal 落盘同一 BEGIN IMMEDIATE 事务）
   → journal: before-image + 意图先落盘(WAL),未落盘不许执行
   → intent 编码 → 发 agent
   → Rwrite 返回"已受理"
@@ -206,7 +206,7 @@ rollback: { scope: failed-stage, approval: human-if-data-written }  # 默认人�
   - `status` 使用确定性 CBOR；存在不确定结果时顶层必须包含 `uncertain: true` 与 `details` 数组，每项包含 `intent_id` 和供人工审查的 `reason`，不得以一般完成状态掩盖。人工闸门另外包含 `state`、`awaiting_approval`、`failed_unresolved` 与 `approval_deadline`，醒目展示 `awaiting-approval` 和 `failed-unresolved`。
   - `audit-trail` 是 audit 表在本 goal 范围的**投影视图**（只读），不是第二份存储：审计的唯一事实源在 SQLite，命名空间只放投影，两边不存在同步问题。Goal 关联只是 audit 行内的可空索引列；每次读取仍实时查询 audit 表。
   - 除不可变 `spec` 外，各成员的 QID version 在自身内容或可见性变化时与对应状态写入同事务递增。
-- **目标锁**：goal 期间锁定目标服务/节点集合，同目标 ctl 串行。
+- **目标锁**：goal 接受时在同一 `BEGIN IMMEDIATE` 事务内获取 `target_locks` 锁，粒度 = 服务 + 节点集合，禁止全局大锁。目标集合与既有存活锁交集非空即冲突，**M0 语义为拒绝**：提交返回 `target_locked` 结构化拒绝、写 `goal.rejected` 审计并映射 Rerror(EBUSY)；排队语义随 `delivery: queue` 在 M1 启用。goal 外独立 ctl 与锁冲突时 Rerror(EBUSY)，其权威锁检查与 journal 落盘共享同一事务，禁止先查后改；goal 内 ctl 在本 goal 持锁时放行，同目标 ctl 由事务串行化按序执行。goal 进入终态时同事务释放锁；需补偿的失败 goal 其释放点后移到补偿完成，由补偿模块接线。Hub 启动时对账锁表与 goals 状态：已完结 goal 的残留锁清除并写 `goal.lock_reconciled` 审计，存活 goal 缺失的锁同事务补回，补锁冲突中止启动。
 - **完成 7 天后转冷**：移出命名空间（热视图 = `finished_at > now()-7d`），audit 永久保留，`fouettes goal show <id>` 从 audit 渲染。
 - **异步语义**：Twrite 返回“已受理”，结果走 status/events 轮询。禁止同步等待 agent——在 9P 调用中隐藏 RPC 超时可能引发连锁故障。
 

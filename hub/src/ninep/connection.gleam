@@ -665,6 +665,7 @@ fn submission_errno(error: submission.SubmissionError) -> Int {
     submission.Rejected(rejection:) ->
       case rejection.code {
         "service_unregistered" | "verb_unknown" -> e_noent
+        "target_locked" -> e_busy
         _ -> e_inval
       }
     submission.ProjectionFailed(error:) -> projection_errno(error)

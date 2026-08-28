@@ -8,6 +8,7 @@ import sqlight.{type Connection}
 import store/budget
 import store/connection.{type Store}
 import store/qid_versions
+import store/target_lock
 
 /// Summary: one accepted write and its hub-visible before-image.
 /// 一次已受理写入及其 Hub 可见的 before-image。
@@ -28,6 +29,7 @@ pub type Entry {
 pub type JournalError {
   IntentEncoding(error: intent.IntentError)
   BudgetFailed(error: budget.BudgetError)
+  TargetLocked(error: target_lock.LockError)
   Version(error: qid_versions.VersionError)
   SqlError(error: sqlight.Error)
 }
@@ -51,6 +53,45 @@ pub fn append(
   let conn = connection.connection(store)
   use _ <- result.try(exec(conn, "BEGIN IMMEDIATE"))
   let outcome = {
+    use _version <- result.try(append_in_transaction(store, entry))
+    Ok(Nil)
+  }
+  case outcome {
+    Ok(Nil) ->
+      case exec(conn, "COMMIT") {
+        Ok(Nil) -> Ok(Nil)
+        Error(error) -> {
+          let _ = sqlight.exec("ROLLBACK", on: conn)
+          Error(error)
+        }
+      }
+    Error(error) -> {
+      let _ = sqlight.exec("ROLLBACK", on: conn)
+      Error(error)
+    }
+  }
+}
+
+/// Summary: appends one Intent with the authoritative target-lock check in the
+/// same transaction. 在同一事务内完成权威目标锁检查并追加一个 Intent。
+/// Invariants: the lock check and the durable journal state change commit or roll
+/// back together; a busy target leaves no journal row and no QID increment.
+/// 不变量：锁检查与持久 journal 状态变更同提交或同回滚；目标忙时不留 journal 行
+/// 也不递增 QID。
+/// Side effects: one BEGIN IMMEDIATE transaction; COMMIT must succeed before Ok.
+/// 副作用：一个 BEGIN IMMEDIATE 事务；COMMIT 成功后才返回 Ok。
+pub fn append_with_target_lock(
+  store store: Store,
+  entry entry: Entry,
+  check check: target_lock.Check,
+) -> Result(Nil, JournalError) {
+  let conn = connection.connection(store)
+  use _ <- result.try(exec(conn, "BEGIN IMMEDIATE"))
+  let outcome = {
+    use _ <- result.try(
+      check(store, entry.intent.target, entry.intent.goal_id)
+      |> result.map_error(TargetLocked),
+    )
     use _version <- result.try(append_in_transaction(store, entry))
     Ok(Nil)
   }

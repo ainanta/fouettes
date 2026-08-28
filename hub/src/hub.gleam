@@ -1,10 +1,12 @@
 import gleam/io
 import gleam/result
+import goal/runtime as goal_runtime
 import intent_transport/server as intent_server
 import ninep/server
 import security/tls
 import store/connection
 import store/migrate
+import store/target_lock
 import verb/agent_channel
 
 const default_ninep_port = 5640
@@ -48,27 +50,45 @@ fn run_hub(
           io.println("error: " <> message)
         }
         Ok(Nil) -> {
-          let manager = agent_channel.start()
-          case intent_server.start(intent_port, store, manager, tls_config) {
-            Error(message) -> io.println("error: " <> message)
-            Ok(running_intent) -> {
-              intent_server.announce(running_intent)
+          // NOTE: crash recovery reconciles lock rows with authoritative goal
+          // states before serving; a failed reconciliation aborts startup.
+          // 崩溃恢复在对外服务前对账锁表与权威 Goal 状态；对账失败则中止启动。
+          case
+            target_lock.reconcile(
+              store:,
+              occurred_at: goal_runtime.occurred_at(),
+            )
+          {
+            Error(_) -> {
+              let _ = connection.close(store)
+              io.println("error: could not reconcile target locks")
+            }
+            Ok(_) -> {
+              let manager = agent_channel.start()
               case
-                server.run(
-                  port,
-                  store,
-                  agent_channel.sender(manager),
-                  tls_config,
-                )
+                intent_server.start(intent_port, store, manager, tls_config)
               {
-                Ok(Nil) -> Nil
                 Error(message) -> io.println("error: " <> message)
+                Ok(running_intent) -> {
+                  intent_server.announce(running_intent)
+                  case
+                    server.run(
+                      port,
+                      store,
+                      agent_channel.sender(manager),
+                      tls_config,
+                    )
+                  {
+                    Ok(Nil) -> Nil
+                    Error(message) -> io.println("error: " <> message)
+                  }
+                  intent_server.stop(running_intent)
+                }
               }
-              intent_server.stop(running_intent)
+              let _ = connection.close(store)
+              Nil
             }
           }
-          let _ = connection.close(store)
-          Nil
         }
       }
   }

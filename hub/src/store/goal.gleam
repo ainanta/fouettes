@@ -12,6 +12,7 @@ import store/audit
 import store/budget as budget_store
 import store/connection.{type Store}
 import store/qid_versions
+import store/target_lock
 
 const hot_window_ms: Int = 604_800_000
 
@@ -67,12 +68,17 @@ pub type GoalError {
   VersionError(error: qid_versions.VersionError)
   SqlError(error: sqlight.Error)
   BudgetFailed(error: budget_store.BudgetError)
+  /// Another live goal already locks an intersecting target. 另一存活 Goal 已锁定相交目标。
+  TargetLocked(target: String)
   NotFound(goal_id: String)
   AlreadyFinished(goal_id: String)
 }
 
-/// Summary: inserts one goal, its first event, acceptance audit and QID increments atomically.
-/// 原子插入一个 Goal、其首条事件、接受审计与 QID 增量。
+/// Summary: inserts one goal, its target lock, first event, acceptance audit and
+/// QID increments atomically. 原子插入一个 Goal、其目标锁、首条事件、接受审计与 QID 增量。
+/// Errors: TargetLocked when the target intersects another live goal's lock; the
+/// whole acceptance rolls back and no goal row survives. 目标与其他存活 Goal 的锁
+/// 相交时返回 TargetLocked；整个接受回滚，不留任何 Goal 行。
 /// Side effects: one BEGIN IMMEDIATE transaction; any failure rolls back every write.
 /// 副作用：一个 BEGIN IMMEDIATE 事务；任何失败都会回滚全部写入。
 pub fn record_accepted(
@@ -93,6 +99,15 @@ pub fn record_accepted(
       |> result.map_error(VersionError),
     )
     use _ <- result.try(insert_goal(conn, goal) |> result.map_error(SqlError))
+    use _ <- result.try(
+      target_lock.acquire_in_transaction(
+        store:,
+        goal_id: goal.id,
+        service: goal.target_service,
+        node: goal.target_node,
+      )
+      |> result.map_error(map_lock_error),
+    )
     use _ <- result.try(
       budget_store.initialize_in_transaction(
         store,
@@ -274,6 +289,16 @@ fn apply_transition(
         changed_at,
         completion,
       ))
+      // NOTE: terminal transitions release the goal's target locks in the same
+      // transaction; compensation-aware release deferral belongs to the P32
+      // compensation boundary. 终态迁移在同一事务内释放 Goal 目标锁；
+      // 感知补偿的释放延后由 P32 补偿边界负责。
+      use _ <- result.try(case completion {
+        Some(_) ->
+          target_lock.release_in_transaction(store:, goal_id:)
+          |> result.map_error(map_lock_error)
+        None -> Ok(Nil)
+      })
       let path = "/goal/" <> goal_id
       use _ <- result.try(bump(store, path))
       use _ <- result.try(bump(store, path <> "/status"))
@@ -533,6 +558,15 @@ fn insert_goal(conn: Connection, goal: Goal) -> Result(Nil, sqlight.Error) {
 fn bump(store: Store, path: String) -> Result(Int, GoalError) {
   qid_versions.bump_on_write_in_transaction(store:, path:)
   |> result.map_error(VersionError)
+}
+
+fn map_lock_error(error: target_lock.LockError) -> GoalError {
+  case error {
+    target_lock.TargetBusy(target) -> TargetLocked(target)
+    target_lock.InvalidPath(reason) -> InvalidPath(reason:)
+    target_lock.AuditFailed(error) -> map_audit_error(error)
+    target_lock.SqlError(error) -> SqlError(error)
+  }
 }
 
 fn map_audit_error(error: audit.AuditError) -> GoalError {

@@ -265,6 +265,50 @@ pub fn submit_when_identity_cannot_submit_rejects_and_audits_test() {
   })
 }
 
+pub fn submit_when_target_is_locked_rejects_then_accepts_after_release_test() {
+  with_store(fn(store) {
+    let source = minimal_manifest()
+    let assert Ok(_) = execute(store, source, [node_a()])
+    let second_id = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+    let result = execute_with_goal_id(store, source, [node_a()], second_id)
+    let assert Error(submission.Rejected(actual)) = result
+    assert actual.code == "target_locked"
+    assert actual.field == "target"
+    assert actual.reserved_until == None
+    assert goal_count(store) == 1
+    let assert Ok(rows) =
+      sqlight.query(
+        "SELECT detail FROM audit WHERE action = 'goal.rejected'",
+        on: connection.connection(store),
+        with: [],
+        expecting: decode.at([0], decode.bit_array),
+      )
+    let assert [detail] = rows
+    let assert Ok(cbor.Map(fields)) = cbor.decode(detail)
+    let assert Ok(cbor.Map(rejection_fields)) =
+      list.key_find(fields, cbor.Text("rejection"))
+    let assert Ok(cbor.Text("target_locked")) =
+      list.key_find(rejection_fields, cbor.Text("code"))
+    let assert Ok(version) =
+      qid_versions.current_version(store:, path: submission.submission_path)
+    assert version == 1
+    let assert Ok(Nil) =
+      goal_store.complete(
+        store:,
+        goal_id: fixed_goal_id,
+        status: "success",
+        result_bytes: <<0xA0>>,
+        actor: "planner",
+        occurred_at:,
+        finished_at: 2,
+      )
+    let assert Ok(accepted) =
+      execute_with_goal_id(store, source, [node_a()], second_id)
+    assert accepted.goal_id == second_id
+    assert goal_count(store) == 2
+  })
+}
+
 pub fn record_accepted_when_goal_insert_fails_rolls_back_qid_and_audit_test() {
   with_store(fn(store) {
     let goal =
@@ -439,6 +483,25 @@ fn execute_with_key_class(
   nodes: List(submission.Node),
   key_class: identity.KeyClass,
 ) -> Result(submission.Accepted, submission.SubmissionError) {
+  execute_with(store, source, nodes, key_class, fixed_goal_id)
+}
+
+fn execute_with_goal_id(
+  store: connection.Store,
+  source: String,
+  nodes: List(submission.Node),
+  goal_id: String,
+) -> Result(submission.Accepted, submission.SubmissionError) {
+  execute_with(store, source, nodes, identity.Development, goal_id)
+}
+
+fn execute_with(
+  store: connection.Store,
+  source: String,
+  nodes: List(submission.Node),
+  key_class: identity.KeyClass,
+  goal_id: String,
+) -> Result(submission.Accepted, submission.SubmissionError) {
   let assert Ok(connection_identity) =
     identity.assign("developer", key_class, "people", actor_fingerprint())
   submission.execute(
@@ -455,11 +518,7 @@ fn execute_with_key_class(
       nodes: fn(_) { Ok(nodes) },
       rejection_clock: fn() { occurred_at },
       metadata: fn() {
-        runtime.Metadata(
-          goal_id: fixed_goal_id,
-          occurred_at:,
-          created_at: 1_762_000_000_000,
-        )
+        runtime.Metadata(goal_id:, occurred_at:, created_at: 1_762_000_000_000)
       },
       playbook: playbook.defaults,
     ),

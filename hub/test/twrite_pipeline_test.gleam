@@ -22,11 +22,11 @@ import store/migrate
 import store/node_identity
 import store/qid_versions
 import store/registry
+import store/target_lock
 import verb/agent_channel
 import verb/pipeline
 import verb/precondition
 import verb/runtime
-import verb/target_lock
 
 @external(erlang, "store_ffi", "make_temp_dir")
 fn make_temp_dir(prefix: String) -> String
@@ -117,15 +117,12 @@ pub fn execute_when_target_is_locked_rejects_before_journal_test() {
   with_store(fn(store) {
     reset_trace()
     register_verb(store, "svc.stop", <<0xA0>>, "true")
-    let dependencies =
-      pipeline.Dependencies(..default_dependencies(), target_lock: fn(_, _) {
-        record_stage("lock")
-        Error(target_lock.TargetBusy("/svc/web"))
-      })
-    let result = execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
+    goal_fixtures.ensure(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
+    let result =
+      execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, default_dependencies())
     assert result
       == Error(pipeline.TargetLockFailed(target_lock.TargetBusy("/svc/web")))
-    assert call_trace() == ["conditions", "context", "lock"]
+    assert call_trace() == ["conditions", "context", "journal"]
     assert journal_count(store) == 0
     assert sent_messages() == []
   })
@@ -148,7 +145,7 @@ pub fn execute_when_journal_commit_fails_produces_no_agent_traffic_test() {
       })
     let result = execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
     assert result == Error(pipeline.JournalFailed(journal.SqlError(failure)))
-    assert call_trace() == ["conditions", "context", "lock", "journal"]
+    assert call_trace() == ["conditions", "context", "journal"]
     assert journal_count(store) == 0
     assert sent_messages() == []
   })
@@ -188,7 +185,7 @@ pub fn execute_when_intent_encoding_fails_after_journal_stub_does_not_send_test(
     let assert Error(pipeline.IntentEncodingFailed(intent.InvalidField(
       "intent_id",
     ))) = result
-    assert call_trace() == ["conditions", "lock", "journal"]
+    assert call_trace() == ["conditions", "journal"]
     assert sent_messages() == []
   })
 }
@@ -304,7 +301,7 @@ pub fn execute_when_all_stages_pass_persists_before_sending_test() {
     )
     let assert Ok(accepted) =
       execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, default_dependencies())
-    assert call_trace() == ["conditions", "context", "lock", "journal", "send"]
+    assert call_trace() == ["conditions", "context", "journal", "send"]
     assert accepted.body_size == 1
     assert accepted.intent.verb == "svc.stop"
     assert accepted.intent.target == "/svc/web"
@@ -386,7 +383,7 @@ pub fn execute_when_lease_is_expired_fences_and_does_not_journal_test() {
     assert result
       == Error(pipeline.FencingFailed(node_identity.NodeUnavailable("web")))
     let assert Ok(3) = node_identity.allocate_epoch(store:, name: "web")
-    assert call_trace() == ["conditions", "context", "lock"]
+    assert call_trace() == ["conditions", "context"]
     assert journal_count(store) == 0
     assert sent_messages() == []
   })
@@ -438,14 +435,14 @@ fn default_dependencies() -> pipeline.Dependencies {
         15,
       >>)
     },
-    target_lock: fn(_, _) {
-      record_stage("lock")
-      Ok(Nil)
-    },
     fencing_token: fn(_, _, _) { Ok(7) },
     journal: fn(store, entry) {
       record_stage("journal")
-      journal.append(store:, entry:)
+      journal.append_with_target_lock(
+        store,
+        entry,
+        target_lock.check_ctl_in_transaction,
+      )
     },
     sender: fn(_node_name, bytes) {
       record_send(bytes)
