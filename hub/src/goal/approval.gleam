@@ -18,6 +18,7 @@ import store/budget as budget_store
 import store/connection.{type Store}
 import store/journal
 import store/node_identity
+import store/orchestration as orchestration_store
 import verb/agent_channel
 import verb/runtime
 
@@ -161,7 +162,19 @@ pub fn execute(
   use encoded <- result.try(
     intent.encode(approved) |> result.map_error(IntentEncodingFailed),
   )
-  use _ <- result.try(case dependencies.sender(node_name, encoded) {
+  let send_result = dependencies.sender(node_name, encoded)
+  let dispatch_status = case send_result {
+    Ok(Nil) -> orchestration_store.Sent
+    Error(_) -> orchestration_store.Failed
+  }
+  let _ =
+    orchestration_store.mark_dispatch(
+      store,
+      approved.intent_id,
+      dispatch_status,
+      metadata.accepted_at,
+    )
+  use _ <- result.try(case send_result {
     Ok(Nil) -> Ok(Nil)
     Error(send_error) ->
       case

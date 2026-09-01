@@ -248,7 +248,7 @@ pub fn execute_when_goal_send_fails_settles_dispatch_reservation_test() {
   })
 }
 
-pub fn execute_when_goal_action_limit_is_full_fails_goal_without_second_send_test() {
+pub fn execute_when_goal_action_limit_is_full_marks_compensation_without_second_send_test() {
   with_store(fn(store) {
     reset_trace()
     register_verb(store, "svc.stop", <<0xA0>>, "true")
@@ -282,7 +282,7 @@ pub fn execute_when_goal_action_limit_is_full_fails_goal_without_second_send_tes
     assert journal_count(store) == 1
     assert list.length(sent_messages()) == 1
     let assert Ok(entry) = budget_store.get(store, goal_id)
-    assert entry.finished_at != None
+    assert entry.finished_at == None
     assert entry.ledger.actions_reserved == 0
     assert entry.ledger.actions_settled == 1
     let assert Ok(reservation) = budget_store.get_reservation(store, <<31:128>>)

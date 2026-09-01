@@ -171,30 +171,76 @@ pub fn execute(
             body_size: accepted.body_size,
           ))
         }
-        option.None -> execute_service(store, services, request, dependencies)
+        option.None ->
+          execute_service(
+            store,
+            services,
+            request.path,
+            request.body,
+            dependencies,
+            identity.name(request.connection_identity),
+            identity.fingerprint(request.connection_identity),
+          )
       }
     }
+  }
+}
+
+/// Summary: executes the ordinary registered-verb pipeline for a trusted Hub-internal goal.
+/// 为受信 Hub 内部 Goal 执行普通注册动词管道。
+/// Invariants: external view authorization is replaced by the internal caller boundary;
+/// registry, schema, preconditions, target locks, budget, journal and transport are unchanged.
+/// 不变量：外部视图鉴权由内部调用边界替代；注册表、schema、前置条件、目标锁、预算、
+/// journal 与传输保持原有语义。
+pub fn execute_internal(
+  store store: Store,
+  services services: projection.ServiceSource,
+  path path: String,
+  body body: BitArray,
+  actor actor: String,
+  dependencies dependencies: Dependencies,
+) -> Result(Accepted, PipelineError) {
+  let body_size = bit_array.byte_size(body)
+  case body_size > max_body_size {
+    True -> Error(BodyTooLarge(size: body_size, limit: max_body_size))
+    False ->
+      case goal_approval.goal_id_from_path(path) {
+        option.Some(_) -> Error(InvalidTarget(path:))
+        option.None ->
+          execute_service(
+            store,
+            services,
+            path,
+            body,
+            dependencies,
+            actor,
+            actor,
+          )
+      }
   }
 }
 
 fn execute_service(
   store: Store,
   services: projection.ServiceSource,
-  request: Request,
+  path: String,
+  body: BitArray,
   dependencies: Dependencies,
+  actor_name: String,
+  actor_fingerprint: String,
 ) -> Result(Accepted, PipelineError) {
-  use route <- result.try(parse_route(request.path))
+  use route <- result.try(parse_route(path))
   use registered <- result.try(
     registry.lookup(store:, name: route.verb)
     |> result.map_error(RegistryFailed),
   )
   use current <- result.try(
-    projection.resolve_from(store:, path: request.path, services:)
+    projection.resolve_from(store:, path:, services:)
     |> result.map_error(ProjectionFailed),
   )
   use _ <- result.try(require_applicable(registered))
   use arguments <- result.try(
-    cbor.decode(request.body) |> result.map_error(ArgumentsMalformed),
+    cbor.decode(body) |> result.map_error(ArgumentsMalformed),
   )
   use _ <- result.try(
     schema.validate(
@@ -221,12 +267,12 @@ fn execute_service(
     |> result.map_error(FencingFailed),
   )
   let work_order =
-    to_intent(registered, route.target, request.body, context, fencing_token)
+    to_intent(registered, route.target, body, context, fencing_token)
   let before_image = encode_before_image(current, route.target)
   let entry =
     journal.Entry(
-      actor: identity.name(request.connection_identity),
-      path: request.path,
+      actor: actor_name,
+      path:,
       before_image:,
       intent: work_order,
       accepted_at: context.accepted_at,
@@ -240,7 +286,7 @@ fn execute_service(
           store,
           work_order.goal_id,
           dimension,
-          identity.fingerprint(request.connection_identity),
+          actor_fingerprint,
           dependencies.occurred_at(),
           context.accepted_at,
         )
@@ -272,7 +318,7 @@ fn execute_service(
   Ok(Accepted(
     intent: work_order,
     before_image:,
-    body_size: bit_array.byte_size(request.body),
+    body_size: bit_array.byte_size(body),
   ))
 }
 

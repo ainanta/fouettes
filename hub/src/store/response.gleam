@@ -15,6 +15,7 @@ import store/audit
 import store/budget as budget_store
 import store/connection.{type Store}
 import store/goal as goal_store
+import store/orchestration as orchestration_store
 
 /// Summary: one human-review item exposed by goal status.
 /// goal status 暴露的一条人工审查详情。
@@ -105,16 +106,20 @@ fn record_in_transaction(
   use _ <- result.try(require_response_node(work_order, node_name))
   case response {
     intent.ResponseAck(_) -> Ok(Nil)
-    intent.ResponseRejected(intent_id, _) ->
-      budget_store.settle_in_transaction(
-        store,
-        intent_id,
-        work_order.goal_id,
-        budget.Rejected,
-        received_at,
+    intent.ResponseRejected(intent_id, _) -> {
+      use _ <- result.try(
+        budget_store.settle_in_transaction(
+          store,
+          intent_id,
+          work_order.goal_id,
+          budget.Rejected,
+          received_at,
+        )
+        |> result.map_error(BudgetFailed),
       )
-      |> result.map_error(BudgetFailed)
-      |> result.replace(Nil)
+      orchestration_store.mark_rejected(store, intent_id, received_at)
+      |> result.map_error(SqlError)
+    }
     intent.ResponseResult(_, result) ->
       record_terminal(
         store,
@@ -319,16 +324,25 @@ fn record_gate_for_active_goal(
       )
       case completed {
         False -> Ok(Nil)
-        True ->
-          goal_store.transition_in_transaction(
-            store:,
-            goal_id: work_order.goal_id,
-            status: "completed",
-            actor:,
-            occurred_at:,
-            changed_at: received_at,
+        True -> {
+          use orchestrated <- result.try(
+            orchestration_store.get_state(store, work_order.goal_id)
+            |> result.map_error(SqlError),
           )
-          |> result.map_error(GoalFailed)
+          case orchestrated {
+            Some(_) -> Ok(Nil)
+            None ->
+              goal_store.transition_in_transaction(
+                store:,
+                goal_id: work_order.goal_id,
+                status: "completed",
+                actor:,
+                occurred_at:,
+                changed_at: received_at,
+              )
+              |> result.map_error(GoalFailed)
+          }
+        }
       }
     }
     intent.ResponseUncertain(_, _) ->
@@ -546,7 +560,12 @@ pub fn encode_goal_status(
           True,
           cbor.Uint(deadline),
         )
-        approval.Completed -> #("completed", False, False, cbor.Uint(deadline))
+        approval.Completed -> #(
+          current_state,
+          False,
+          False,
+          cbor.Uint(deadline),
+        )
       }
     None -> #(current_state, False, False, cbor.Null)
   }

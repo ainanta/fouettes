@@ -116,7 +116,7 @@ CREATE TABLE verbs (
 );
 ```
 
-“无逆操作不注册”由 DDL 层强制执行：DDL 层面不存在 NULL，应用层无需额外检查。“不存在通用 SQL/文件级动词”由注册评审环节保证，签名评审直接否决此类注册。
+“无逆操作不注册”由 DDL 层强制执行：DDL 层面不存在 NULL，应用层无需额外检查。“不存在通用 SQL/文件级动词”由注册评审环节保证，签名评审直接否决此类注册。`policy_default` 只接受封闭的 `abort` / `rollback`，其他值在验签与落库前拒绝。
 
 ### 3.3 Twrite 管道（hub 内）
 
@@ -189,13 +189,21 @@ rollback: { scope: failed-stage, approval: human-if-data-written }  # 默认人�
 
 **两个切换点绑定能力前提**：`strategy.canary` ↔ 多节点 saga 编排；`delivery: queue` ↔ 离线节点队列与 intent 投递（见 §4.5）。M1 同步切换。
 
+**探活与补偿编排（M0）**：Goal 动作由 Hub 内部 planner 边界按普通注册动词管道派发，同时持久化逆操作参数；planner 明确通知全部动作成功后才进入验证，不新增客户端控制路径。逆操作名称必须与注册表 `inverse` 一致；五个编译内置恢复能力可以作为 inverse 目标，不视为悬空引用。非法逆操作声明在动作受理时拒绝；补偿时仍无法形成合法参数或安全执行路径的，不猜测、不试执行，Goal 进入 `failed-unresolved`。
+
+- 每个 success criterion 在观察窗开始时立即派发一次 probe，之后固定每 60 秒一次；只有 `next_probe_at < started_at + duration` 且已到调度点才派发。即使首次调度被延迟到观察窗之后，也必须先取得至少一次成功 probe，禁止零探活成功。criterion 按 manifest 顺序串行，同一 Goal 同时至多一个在途 probe。到达观察窗终点且至少一次成功、所有已派发 probe 均成功即通过；空 success 列表在动作完成后直接成功。probe 参数为空确定性 CBOR map，仍经过 registry/schema/precondition/journal/fencing/Agent 管道并计入 `max-actions`，发送或准入失败同样按失败处理。
+- 任一 probe 确定失败都停止后续探活。只有 manifest 显式声明 rollback 且所有相关已派发动作与 probe 的 `policy_default` 都为 `rollback` 时才自动补偿；`abort` 或未知策略不能被 Goal 放宽。未启用自动补偿的失败进入 `failed-unresolved`。
+- 补偿只覆盖成功执行的普通动作，严格按执行逆序逐动作派发；probe 自身不补偿。数据动作只允许经 `snapshot-replace` / `quarantine-restore` 进入既有对账与人工批准路径，注册 inverse 自身碰数据但绕过该路径时同样拒绝。补偿确定失败、参数拒绝或补偿预算耗尽都停止剩余补偿并进入 `failed-unresolved`；任何 `uncertain` 都优先停止全部自动工作。
+- `awaiting-approval` 是中间状态，批准 continuation 只完成当前补偿步骤，不提前完结 Goal；全部逆操作成功后为 `failed-rolled-back`，全部 probe 通过后为 `success`。每次状态、result、events 与 audit 原子写入，目标锁仅在最终完结时释放。
+- 编排游标、工作角色与派发状态持久化。崩溃后未确认发送的工作按 journal 原 Intent 字节重发，不分配新 ID、不重复预扣；`uncertain` 或已完结 Goal 不重发。重复终态响应只驱动一次后续状态迁移。
+
 ### 4.3 预算记账
 
 预算五件套由 Goal Engine 运行时强制执行（**准入 → 预扣 → 结算 → 干预**四段记账），不暴露为可选参数。后两件（cooldown / commit-window）用于防止 planning churn：默认值由 playbook 声明、goal 只能收窄。M0 内置 playbook 默认值为 `max-actions: 8`、`max-replans: 2`、`deadline: 10m`、`replan-cooldown: 3`、`plan-commit-window: 5`；接受 Goal 时持久化收窄后的生效值，而非每次派发重新解释 manifest。
 
 - `max-actions` 在 Intent journal 的同一 `BEGIN IMMEDIATE` 事务内复查余量并预扣一步，直接调用底层 journal 也不能绕过。账务恒等式为“累计预扣 = 已结算 + 在途”；`ack` 保持在途，`result / failure / uncertain / rejected` 到达后幂等结算。**每个已派发 Intent 固定消耗一步，失败不退还**；发送失败按 `dispatch_failed` 结算，Goal 失败干预将剩余在途统一按 `intervened` 结算，任何路径都不得遗留未结算预扣。
-- replan 的“步”是已结算动作数，初始计划锚定第 0 步。只有被接受的内部 replan 才消耗一次 `max-replans` 并重置计划锚点；距上次 replan 小于 cooldown，或当前计划执行不足 commit-window，均只拒绝本次 replan。`max-replans` 耗尽后再次请求则 Goal 失败。M0 的外部 replan 不等价于修改原 Goal，而是提交一个新 Goal，重新经过提交校验、预算收窄与目标锁检查。
-- `deadline_at = created_at + deadline`，`now >= deadline_at` 即到期；派发时 `accepted_at` 已到期也会在 journal 事务内拒绝并干预，不依赖 reaper 的调度间隙。动作或 replan 次数超限、deadline 到期均将未完结 Goal 判为 `failed`，写入 `goal.budget_exceeded` audit，并产生 `compensation_required` 的 P32 补偿干预；仍存活的人工闸门同步转为 `failed-unresolved`，迟到响应可幂等结算账务但不得重开 Goal。实际逆序补偿与终态编排由 P32 负责。
+- replan 的“步”是已结算动作数，初始计划锚定第 0 步。只有被接受的内部 replan 才消耗一次 `max-replans` 并重置计划锚点；距上次 replan 小于 cooldown，或当前计划执行不足 commit-window，均只拒绝本次 replan。`max-replans` 耗尽后再次请求则触发失败干预。M0 的外部 replan 不等价于修改原 Goal，而是提交一个新 Goal，重新经过提交校验、预算收窄与目标锁检查。
+- `deadline_at = created_at + deadline`，`now >= deadline_at` 即到期；派发时 `accepted_at` 已到期也会在 journal 事务内拒绝并干预，不依赖 reaper 的调度间隙。动作或 replan 次数超限、deadline 到期均结算剩余在途并写入 `goal.budget_exceeded` audit。需要补偿时 Goal 先进入非终态 `compensation-required`，保留目标锁并产生 `compensation_required` 的补偿干预，由补偿编排完成后再写终态；仍存活的人工闸门或补偿途中再次超限则直接转为 `failed-unresolved`。迟到响应可幂等结算账务但不得重开 Goal，重复 reaper 扫描不得重复干预。
 
 ### 4.4 生命周期
 
@@ -305,7 +313,7 @@ snapshot_id + 对账基线写 journal before-image 行
 - 通知双通道：MCP MRTR（`input_required`）+ CLI/9P 常态可达。MRTR 只是通知载体，批准动作始终是同一把密钥对同一个 qid 的同一次鉴权。
 - 人员到 deadline 未批 → goal 标记为 `failed-unresolved`，**永不自动回滚滚过人工数据**。
 
-Agent 以既有 `failure` 响应的 `human_approval_required` 稳定错误码打开闸门，不新增协议消息。一个 goal 同时至多有一个自动审批闸门；同一 original Intent 重放幂等，后续不同 original Intent 的同类失败响应仍须持久化；除当前已批准 continuation 因新并发写入可重开同一闸门外，不得覆盖或改变既有闸门，也不得产生第二个并行 continuation，该响应本身保持 `human_approval_required`。批准后 Hub 在同一 `BEGIN IMMEDIATE` goal 事务中完成 fencing token 分配、continuation 构造、状态迁移、批准审计、QID 递增和 continuation journal；continuation 使用新的 `intent_id`、幂等键与严格递增的 fencing token，保留原 deadline，并经现有 Intent 通道异步发送。重复批准复用同一 continuation 且不再次分配 token；已完成、失败终态与超时批准均不分配 token。已批准或已完成状态不会被 deadline 扫描改判。原失败 Intent 永远重报缓存失败，不得借批准重放原工作。
+Agent 以既有 `failure` 响应的 `human_approval_required` 稳定错误码打开闸门，不新增协议消息。一个 goal 同时至多有一个自动审批闸门；同一 original Intent 重放幂等，后续不同 original Intent 的同类失败响应仍须持久化；活跃闸门不得被独立 original 覆盖；当前已批准 continuation 因新并发写入可重开同一闸门，已完成闸门允许下一个串行补偿步骤重开；任何情况都不得产生第二个并行 continuation，该响应本身保持 `human_approval_required`。批准后 Hub 在同一 `BEGIN IMMEDIATE` goal 事务中完成 fencing token 分配、continuation 构造、状态迁移、批准审计、QID 递增和 continuation journal；continuation 使用新的 `intent_id`、幂等键与严格递增的 fencing token，保留原 deadline，并经现有 Intent 通道异步发送。重复批准复用同一 continuation 且不再次分配 token；已完成、失败终态与超时批准均不分配 token。已批准或已完成状态不会被 deadline 扫描改判。原失败 Intent 永远重报缓存失败，不得借批准重放原工作。编排中的 Goal 在 continuation 成功后仅将当前补偿步骤标记完成，由补偿游标继续下一步或写最终 `failed-rolled-back`，不得提前显示整体 `completed`。
 
 ### 6.5 快照 retention
 

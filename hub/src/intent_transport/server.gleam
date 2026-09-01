@@ -5,7 +5,9 @@ import gleam/option.{Some}
 import gleam/result
 import goal/approval_notifier
 import goal/engine
+import goal/orchestration
 import intent
+import namespace/projection
 import security/tls
 import store/approval as approval_store
 import store/connection as store_connection
@@ -309,33 +311,54 @@ fn close_connection(state: ConnectionState) -> Nil {
   Nil
 }
 
-/// Summary: expires durable leases and unapproved rollback gates using one IO-boundary clock reading.
-/// 使用 IO 边界的一次时钟读取过期持久租约与未批准回滚闸门。
+/// Summary: expires leases and gates, then advances durable probe and compensation schedules.
+/// 过期租约与闸门，并推进持久 probe 与补偿日程。
+/// Params: manager supplies authenticated asynchronous delivery; no Agent result is awaited.
+/// manager 提供经鉴权的异步投递；不等待 Agent 执行结果。
 /// Invariants: disconnect is not an input; lease and approval expiry depend only on deadline <= now.
 /// 不变量：断连不是输入；租约与批准过期仅取决于 deadline <= now。
-pub fn run_reaper(database_path: String) -> Nil {
+pub fn run_reaper(
+  database_path: String,
+  manager: agent_channel.Manager,
+) -> Nil {
   case store_connection.open(database_path) {
     Error(_) -> log_transport("could not open lease reaper store")
-    Ok(store) -> reaper_loop(store)
+    Ok(store) -> reaper_loop(store, manager)
   }
 }
 
-fn reaper_loop(store: store_connection.Store) -> Nil {
+fn reaper_loop(
+  store: store_connection.Store,
+  manager: agent_channel.Manager,
+) -> Nil {
   sleep(lease_reaper_interval_ms)
   let now = unix_time_ms()
+  let occurred_at = rfc3339_now()
   case node_identity.expire_leases(store:, now:) {
     Ok(_) -> Nil
     Error(_) -> log_transport("lease expiry pass failed")
   }
-  case approval_store.expire(store, now, rfc3339_now()) {
+  case approval_store.expire(store, now, occurred_at) {
     Ok(Nil) -> Nil
     Error(_) -> log_transport("approval expiry pass failed")
   }
-  case engine.expire(store, now, rfc3339_now()) {
+  case engine.expire(store, now, occurred_at) {
     Ok(_) -> Nil
     Error(_) -> log_transport("goal budget expiry pass failed")
   }
-  reaper_loop(store)
+  case
+    orchestration.advance_all(
+      store,
+      projection.list_services,
+      now,
+      occurred_at,
+      orchestration.dependencies(agent_channel.sender(manager)),
+    )
+  {
+    Ok(Nil) -> Nil
+    Error(_) -> log_transport("goal orchestration pass failed")
+  }
+  reaper_loop(store, manager)
 }
 
 @external(erlang, "intent_server_ffi", "start_listener")

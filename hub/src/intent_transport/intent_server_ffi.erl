@@ -63,7 +63,7 @@ acceptor(Port, DatabasePath, Manager, CaCertificate, ServerCertificate, ServerKe
     case ssl:listen(Port, Options) of
         {ok, Socket} ->
             {ok, {_, BoundPort}} = ssl:sockname(Socket),
-            spawn_link(fun() -> 'intent_transport@server':run_reaper(DatabasePath) end),
+            spawn_link(fun() -> 'intent_transport@server':run_reaper(DatabasePath, Manager) end),
             Parent ! {self(), {ok, BoundPort}},
             accept_loop(Socket, DatabasePath, Manager);
         {error, Reason} ->

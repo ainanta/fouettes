@@ -14,6 +14,7 @@ import store/connection.{type Store}
 import store/goal as goal_store
 import store/journal
 import store/node_identity
+import store/orchestration as orchestration_store
 
 /// Summary: durable approval states exposed by goal status.
 /// goal status 暴露的持久批准状态。
@@ -45,6 +46,7 @@ pub type ApprovalError {
   JournalError(error: journal.JournalError)
   InvalidQid(error: qid.QidError)
   NotAwaiting
+  AutomationBlocked
   DeadlineExceeded
   InvalidContinuation
   FencingFailed(error: node_identity.IdentityError)
@@ -60,13 +62,14 @@ pub fn control_path(goal_id: String) -> String {
 
 /// Summary: opens the only automatic gate entry for a data rollback failure.
 /// 为数据回滚失败打开唯一的自动闸门入口。
-/// Invariants: independent originals never replace an existing gate; only its currently approved
-/// continuation may reopen the same goal after a fresh concurrent write. Every terminal response persists.
-/// 独立 original Intent 绝不替换既有闸门；仅当前已批准 continuation 遇到新并发写入时可重开同一 goal。
-/// 每个终态响应均可持久化。
+/// Invariants: an active gate is never replaced by an independent original; only its current
+/// approved continuation may reopen after a concurrent write. A completed gate may advance to
+/// the next serial compensation step. Every terminal response persists.
+/// 活跃闸门绝不替换独立 original；仅当前已批准 continuation 遇到新并发写入时可重开。
+/// 已完成闸门允许进入下一个串行补偿步骤。每个终态响应均可持久化。
 /// Returns: True only when a gate was inserted or reopened; an independent original
-/// leaves the existing gate unchanged and returns False. 仅实际插入或重开闸门返回 True；
-/// 独立 original 不改变既有闸门并返回 False。
+/// leaves an active gate unchanged and returns False. 仅实际插入或重开闸门返回 True；
+/// 独立 original 不改变活跃闸门并返回 False。
 /// Side effects: at most one INSERT or conditional reopen inside the caller's response transaction.
 /// 副作用：在调用方响应事务内至多执行一次 INSERT 或条件重开。
 pub fn open(
@@ -83,8 +86,9 @@ pub fn open(
        continuation_intent_id = NULL,
        status = 'awaiting-approval',
        updated_at = excluded.updated_at
-     WHERE goal_approvals.status = 'approved'
-       AND goal_approvals.continuation_intent_id = excluded.original_intent_id
+     WHERE (goal_approvals.status = 'approved'
+       AND goal_approvals.continuation_intent_id = excluded.original_intent_id)
+       OR goal_approvals.status = 'completed'
      RETURNING goal_id",
     on: connection.connection(store),
     with: [
@@ -363,6 +367,7 @@ fn approve_in_transaction(
       Error(DeadlineExceeded)
     }
     AwaitingApproval -> {
+      use _ <- result.try(require_automation_allowed(store, gate.goal_id))
       use original <- result.try(load_intent(store, gate.original_intent_id))
       use token <- result.try(
         fencing_token(store, node_name, now) |> result.map_error(FencingFailed),
@@ -381,6 +386,15 @@ fn approve_in_transaction(
       use version <- result.try(
         journal.append_in_transaction(store, entry)
         |> result.map_error(JournalError),
+      )
+      use _ <- result.try(
+        orchestration_store.continue_in_transaction(
+          store,
+          original.intent_id,
+          continuation.intent_id,
+          now,
+        )
+        |> result.map_error(SqlError),
       )
       use _ <- result.try(mark_approved(
         store,
@@ -447,6 +461,26 @@ fn validate_continuation(
   case valid {
     True -> Ok(Nil)
     False -> Error(InvalidContinuation)
+  }
+}
+
+fn require_automation_allowed(
+  store: Store,
+  goal_id: String,
+) -> Result(Nil, ApprovalError) {
+  use rows <- result.try(
+    sqlight.query(
+      "SELECT COUNT(*) FROM intent_responses WHERE goal_id = ? AND status = 'uncertain'",
+      on: connection.connection(store),
+      with: [sqlight.text(goal_id)],
+      expecting: decode.at([0], decode.int),
+    )
+    |> result.map_error(SqlError),
+  )
+  case rows {
+    [0] -> Ok(Nil)
+    [_] -> Error(AutomationBlocked)
+    _ -> Error(SqlError(invalid_data("uncertainty guard returned no row")))
   }
 }
 
@@ -591,6 +625,10 @@ fn gate_decoder() -> decode.Decoder(Gate) {
         "approval status",
       )
   }
+}
+
+fn invalid_data(message: String) -> sqlight.Error {
+  sqlight.SqlightError(code: sqlight.GenericError, message:, offset: -1)
 }
 
 fn exec(conn: Connection, sql: String) -> Result(Nil, ApprovalError) {

@@ -99,6 +99,28 @@ fn assert_registration_left_no_rows(store: Store) -> Nil {
   assert rows == []
 }
 
+pub fn register_when_policy_default_is_unknown_rejects_without_rows_test() {
+  let #(store, dir) = migrated_store()
+  let result =
+    register_one(
+      store,
+      registry.Verb(
+        ..sample_verb("svc.stop", "svc.stop"),
+        policy_default: "loose",
+      ),
+    )
+  assert result == Error(registry.InvalidPolicyDefault(name: "svc.stop"))
+  assert_registration_left_no_rows(store)
+  cleanup(store, dir)
+}
+
+pub fn register_when_inverse_is_compiled_capability_accepts_reference_test() {
+  let #(store, dir) = migrated_store()
+  let assert Ok(Nil) =
+    register_one(store, sample_verb("db.write", "snapshot-replace"))
+  cleanup(store, dir)
+}
+
 pub fn register_when_verb_is_valid_inserts_row_and_writes_audit_test() {
   let #(store, dir) = migrated_store()
 

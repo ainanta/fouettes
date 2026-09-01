@@ -501,6 +501,40 @@ pub fn approval_when_budget_expires_continuation_rejects_late_gate_reopen_test()
   })
 }
 
+pub fn approval_when_goal_has_uncertainty_rejects_new_continuation_test() {
+  with_store(fn(store) {
+    register_node(store)
+    append_rollback(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", 40, 1000)
+    require_approval(store, 40, 10)
+    append_rollback(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", 41, 1000)
+    let assert Ok(Nil) =
+      response.record(
+        store:,
+        response: intent.ResponseUncertain(<<41, 0:120>>, "outcome unknown"),
+        node_name: "web",
+        actor: "node-fingerprint",
+        received_at: 11,
+        occurred_at: "2026-11-19T00:00:00.000Z",
+      )
+    let epoch_before_approval = stored_epoch(store, "web")
+    let result =
+      approval.execute(
+        store,
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        assigned(identity.Operations, "a"),
+        cbor.encode(cbor.Map([])),
+        fixed_dependencies(42, 200),
+      )
+    assert result
+      == Error(approval.StoreError(approval_store.AutomationBlocked))
+    assert stored_epoch(store, "web") == epoch_before_approval
+    assert count_rows(store, "twrite_journal") == 2
+    let assert Ok(Some(gate)) =
+      approval_store.get(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
+    assert gate.status == approval_store.AwaitingApproval
+  })
+}
+
 pub fn approval_when_body_or_goal_is_invalid_rejects_before_mutation_test() {
   with_store(fn(store) {
     let operations = assigned(identity.Operations, "c")

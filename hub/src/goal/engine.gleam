@@ -103,10 +103,11 @@ pub fn request_replan(
   })
 }
 
-/// Summary: fails one live goal, closes all in-flight accounting and appends audit.
-/// 完结一个存活 Goal 为失败，结算全部在途账务并追加审计。
-/// Returns: None when the goal was already finished; otherwise a P32 compensation signal.
-/// Goal 已完结时返回 None；否则返回 P32 补偿信号。
+/// Summary: settles in-flight accounting and either requests compensation or closes unresolved work.
+/// 结算在途账务，并请求补偿或关闭无法继续的工作。
+/// Returns: None when the goal was already finished or an intervention is already pending;
+/// otherwise the durable intervention and whether compensation is required.
+/// Goal 已完结或已有待处理干预时返回 None；否则返回持久干预及是否需要补偿。
 pub fn intervene(
   store: Store,
   goal_id: String,
@@ -172,72 +173,101 @@ fn intervene_in_transaction(
   case entry.finished_at {
     Some(_) -> Ok(None)
     None -> {
-      use _ <- result.try(
-        budget_store.settle_all_in_transaction(store, goal_id, changed_at)
-        |> result.map_error(BudgetFailed),
+      use current <- result.try(
+        goal_store.get_hot(store:, goal_id:, now: changed_at)
+        |> result.map_error(SqlError)
+        |> result.try(fn(current) {
+          option.to_result(current, GoalFailed(goal_store.NotFound(goal_id:)))
+        }),
       )
-      use _ <- result.try(
-        approval_store.fail_unresolved_in_transaction(
-          store,
-          goal_id,
-          changed_at,
-        )
-        |> result.map_error(SqlError),
-      )
-      let result_bytes =
-        cbor.encode(
-          cbor.Map([
-            #(
-              cbor.Text("dimension"),
-              cbor.Text(budget.dimension_name(dimension)),
-            ),
-            #(cbor.Text("reason"), cbor.Text("budget_exceeded")),
-          ]),
-        )
-      use _ <- result.try(
-        goal_store.complete_in_transaction(
-          store:,
-          goal_id:,
-          status: "failed",
-          result_bytes:,
-          actor:,
-          occurred_at:,
-          finished_at: changed_at,
-        )
-        |> result.map_error(GoalFailed),
-      )
-      use hash <- result.try(
-        qid.hash_path("/goal/" <> goal_id)
-        |> result.map_error(fn(reason) { InvalidPath(reason:) }),
-      )
-      let detail =
-        cbor.encode(
-          cbor.Map([
-            #(cbor.Text("compensation_required"), cbor.Bool(True)),
-            #(
-              cbor.Text("dimension"),
-              cbor.Text(budget.dimension_name(dimension)),
-            ),
-            #(cbor.Text("goal_id"), cbor.Text(goal_id)),
-          ]),
-        )
-      use _ <- result.try(
-        audit.insert_for_goal(
-          store:,
-          entry: audit.Entry(
-            occurred_at:,
-            actor:,
-            action: "goal.budget_exceeded",
-            path: "/goal/" <> goal_id,
-            qid_path: qid.path_hash_to_signed(hash),
-            detail:,
-          ),
-          goal_id:,
-          severity: audit.Error,
-        )
-        |> result.map_error(AuditFailed),
-      )
-      Ok(Some(Intervention(goal_id:, dimension:, compensation_required: True)))
+      case current.status {
+        "compensation-required" | "uncertain" -> Ok(None)
+        _ -> {
+          use _ <- result.try(
+            budget_store.settle_all_in_transaction(store, goal_id, changed_at)
+            |> result.map_error(BudgetFailed),
+          )
+          use gate_closed <- result.try(
+            approval_store.fail_unresolved_in_transaction(
+              store,
+              goal_id,
+              changed_at,
+            )
+            |> result.map_error(SqlError),
+          )
+          let compensation_required =
+            !gate_closed && current.status != "compensating"
+          use _ <- result.try(case compensation_required {
+            True ->
+              goal_store.transition_in_transaction(
+                store:,
+                goal_id:,
+                status: "compensation-required",
+                actor:,
+                occurred_at:,
+                changed_at:,
+              )
+              |> result.map_error(GoalFailed)
+            False -> {
+              let result_bytes =
+                cbor.encode(
+                  cbor.Map([
+                    #(
+                      cbor.Text("dimension"),
+                      cbor.Text(budget.dimension_name(dimension)),
+                    ),
+                    #(cbor.Text("reason"), cbor.Text("budget_exceeded")),
+                  ]),
+                )
+              goal_store.complete_in_transaction(
+                store:,
+                goal_id:,
+                status: "failed-unresolved",
+                result_bytes:,
+                actor:,
+                occurred_at:,
+                finished_at: changed_at,
+              )
+              |> result.map_error(GoalFailed)
+            }
+          })
+          use hash <- result.try(
+            qid.hash_path("/goal/" <> goal_id)
+            |> result.map_error(fn(reason) { InvalidPath(reason:) }),
+          )
+          let detail =
+            cbor.encode(
+              cbor.Map([
+                #(
+                  cbor.Text("compensation_required"),
+                  cbor.Bool(compensation_required),
+                ),
+                #(
+                  cbor.Text("dimension"),
+                  cbor.Text(budget.dimension_name(dimension)),
+                ),
+                #(cbor.Text("goal_id"), cbor.Text(goal_id)),
+              ]),
+            )
+          use _ <- result.try(
+            audit.insert_for_goal(
+              store:,
+              entry: audit.Entry(
+                occurred_at:,
+                actor:,
+                action: "goal.budget_exceeded",
+                path: "/goal/" <> goal_id,
+                qid_path: qid.path_hash_to_signed(hash),
+                detail:,
+              ),
+              goal_id:,
+              severity: audit.Error,
+            )
+            |> result.map_error(AuditFailed),
+          )
+          Ok(Some(Intervention(goal_id:, dimension:, compensation_required:)))
+        }
+      }
     }
   }
 }

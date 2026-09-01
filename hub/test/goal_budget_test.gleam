@@ -60,7 +60,7 @@ pub fn action_budget_when_direct_dispatch_bypasses_pipeline_rejects_overdraft_te
       )
     assert intervention.compensation_required
     let entry = ledger(store)
-    assert entry.finished_at != None
+    assert entry.finished_at == None
     assert entry.ledger.actions_reserved == 0
     assert entry.ledger.actions_settled == 1
     assert budget.has_balanced_actions(entry.ledger)
@@ -149,7 +149,7 @@ pub fn replan_when_steps_reach_boundaries_enforces_cooldown_window_and_limit_tes
       request_replan(store, 106)
     assert replans_used(store) == 1
     assert intervention_audit_count(store) == 1
-    assert ledger(store).finished_at != None
+    assert ledger(store).finished_at == None
     assert budget.has_balanced_actions(ledger(store).ledger)
   })
 }
@@ -176,7 +176,7 @@ pub fn deadline_when_now_reaches_limit_closes_inflight_exactly_once_test() {
     assert intervention.dimension == budget.Deadline
     assert intervention.compensation_required
     assert_counts(store, reserved: 0, settled: 2)
-    assert ledger(store).finished_at == Some(100)
+    assert ledger(store).finished_at == None
     let assert Ok(reservation) =
       budget_store.get_reservation(store, intent_id(1))
     assert reservation.settlement == Some(budget.Intervened)
@@ -215,7 +215,7 @@ pub fn deadline_when_it_is_one_millisecond_early_does_not_expire_test() {
     let assert Ok([]) = engine.expire(store, 0, occurred_at)
     assert ledger(store).finished_at == None
     let assert Ok([_]) = engine.expire(store, 1, occurred_at)
-    assert ledger(store).finished_at == Some(1)
+    assert ledger(store).finished_at == None
   })
 }
 
@@ -236,7 +236,7 @@ pub fn deadline_when_replan_arrives_at_limit_rejects_before_reaper_test() {
     let assert Ok(engine.ReplanRejected(budget.BudgetExceeded(budget.Deadline))) =
       request_replan(store, 100)
     assert replans_used(store) == 1
-    assert ledger(store).finished_at == Some(100)
+    assert ledger(store).finished_at == None
     assert intervention_audit_count(store) == 1
   })
 }

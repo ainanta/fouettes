@@ -189,6 +189,9 @@ pub type RegisterError {
   DanglingInverse(name: String, inverse: String)
   /// touches_data is neither 0 nor 1. touches_data 不是 0 或 1。
   InvalidTouchesData(name: String)
+  /// policy_default is outside the closed abort/rollback set.
+  /// policy_default 不在封闭的 abort/rollback 集合内。
+  InvalidPolicyDefault(name: String)
   /// registered_at cannot be represented by the audit CBOR unsigned integer.
   /// registered_at 无法由审计 CBOR 无符号整数表示。
   InvalidRegisteredAt(name: String)
@@ -218,10 +221,10 @@ const mask64: Int = 0xFFFF_FFFF_FFFF_FFFF
 /// Errors: any rejection aborts the batch and rolls back; nothing is persisted.
 /// 任一拒绝即中止并回滚，不落任何数据。
 /// Invariants: validation order is reserved-name rejection -> timestamp and unsigned-numeric
-/// ranges -> schema parse -> data flag and snapshot hook -> signature -> dangling inverse; numeric
-/// range checks always precede CBOR signing and no NULL-inverse fallback exists.
+/// ranges -> schema parse -> data flag and snapshot hook -> rollback policy -> signature ->
+/// dangling inverse; numeric range checks always precede CBOR signing and no NULL-inverse fallback exists.
 /// 校验顺序：保留名拒绝 → 时间戳与无符号数值范围 → schema 解析 → 数据标志与 snapshot hook →
-/// 验签 → inverse 悬空；数值范围校验先于 CBOR 签名，不存在 inverse 为空的兜底放行。
+/// 回滚策略 → 验签 → inverse 悬空；数值范围校验先于 CBOR 签名，不存在 inverse 为空的兜底放行。
 /// Side effects: one transaction with verb INSERTs and audit INSERTs.
 /// 副作用：单事务内执行动词与审计的 INSERT。
 pub fn register(
@@ -289,6 +292,14 @@ fn validate_batch(
             _ -> Error(MissingSnapshotHook(name: verb.name))
           }
         _ -> Error(InvalidTouchesData(name: verb.name))
+      }
+    }),
+  )
+  use _ <- result.try(
+    list.try_fold(verbs, Nil, fn(_, verb) {
+      case verb.policy_default {
+        "abort" | "rollback" -> Ok(Nil)
+        _ -> Error(InvalidPolicyDefault(name: verb.name))
       }
     }),
   )
@@ -398,23 +409,27 @@ fn check_inverse(
   verb: Verb,
   batch: List(Verb),
 ) -> Result(Nil, RegisterError) {
-  case list.any(batch, fn(v) { v.name == verb.inverse }) {
+  case is_builtin_name(verb.inverse) {
     True -> Ok(Nil)
-    False -> {
-      use rows <- result.try(
-        sqlight.query(
-          "SELECT name FROM verbs WHERE name = ?",
-          on: conn,
-          with: [sqlight.text(verb.inverse)],
-          expecting: decode.at([0], decode.string),
-        )
-        |> result.map_error(SqlError),
-      )
-      case rows {
-        [_] -> Ok(Nil)
-        _ -> Error(DanglingInverse(name: verb.name, inverse: verb.inverse))
+    False ->
+      case list.any(batch, fn(v) { v.name == verb.inverse }) {
+        True -> Ok(Nil)
+        False -> {
+          use rows <- result.try(
+            sqlight.query(
+              "SELECT name FROM verbs WHERE name = ?",
+              on: conn,
+              with: [sqlight.text(verb.inverse)],
+              expecting: decode.at([0], decode.string),
+            )
+            |> result.map_error(SqlError),
+          )
+          case rows {
+            [_] -> Ok(Nil)
+            _ -> Error(DanglingInverse(name: verb.name, inverse: verb.inverse))
+          }
+        }
       }
-    }
   }
 }
 
