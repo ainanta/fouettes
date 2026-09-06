@@ -1,6 +1,9 @@
-use std::ffi::OsString;
+mod goal_show;
 
-use fouettes_proto::{Qid, QidType};
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use fouettes_proto::{Qid, QidType, Ulid};
 
 fn main() {
     std::process::exit(run());
@@ -15,14 +18,78 @@ fn run() -> i32 {
             0
         }
         Some(command) if command == "qid" => run_qid(args.next(), args.next()),
+        Some(command) if command == "goal" => run_goal(args.collect()),
         Some(command) if command == "--help" || command == "-h" => {
-            println!("usage: fouettes [qid <path>]");
+            println!("usage: fouettes [qid <path> | goal show <id> [--json]]");
             0
         }
         Some(command) => {
             eprintln!("error: unknown command: {}", command.to_string_lossy());
-            eprintln!("usage: fouettes [qid <path>]");
+            print_usage();
             2
+        }
+    }
+}
+
+fn run_goal(args: Vec<OsString>) -> i32 {
+    let args = match args
+        .into_iter()
+        .map(OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(args) => args,
+        Err(_) => {
+            eprintln!("error: goal arguments must be valid UTF-8");
+            return 2;
+        }
+    };
+    let (goal_id, json) = match args.as_slice() {
+        [command, goal_id] if command == "show" => (goal_id, false),
+        [command, goal_id, flag] if command == "show" && flag == "--json" => (goal_id, true),
+        _ => {
+            eprintln!("error: goal accepts show <id> [--json]");
+            print_usage();
+            return 2;
+        }
+    };
+    let goal_id = match Ulid::parse(goal_id) {
+        Ok(parsed) => parsed.to_string(),
+        Err(error) => {
+            eprintln!("error: invalid goal id: {error}");
+            return 2;
+        }
+    };
+    let database_path = std::env::var_os("FOUETTES_HUB_DB_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("fouettes-hub.db"));
+    if database_path.as_os_str().is_empty() {
+        eprintln!("error: FOUETTES_HUB_DB_PATH must not be empty");
+        return 2;
+    }
+    let report = match goal_show::load(&database_path, &goal_id) {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 1;
+        }
+    };
+    let rendered = if json {
+        goal_show::render_json(&report)
+    } else {
+        goal_show::render_human(&report)
+    };
+    match rendered {
+        Ok(rendered) if json => {
+            println!("{rendered}");
+            0
+        }
+        Ok(rendered) => {
+            print!("{rendered}");
+            0
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            1
         }
     }
 }
@@ -56,6 +123,10 @@ fn run_qid(path: Option<OsString>, extra: Option<OsString>) -> i32 {
             2
         }
     }
+}
+
+fn print_usage() {
+    eprintln!("usage: fouettes [qid <path> | goal show <id> [--json]]");
 }
 
 fn print_banner() {

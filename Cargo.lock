@@ -372,6 +372,10 @@ name = "fouettes"
 version = "0.1.0"
 dependencies = [
  "fouettes-proto",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

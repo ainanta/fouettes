@@ -196,8 +196,11 @@ pub fn goal_projection_when_finished_goal_turns_cold_preserves_audit_and_events_
       )
     let hot_deadline = finished_at + 604_800_000
     let assert Ok(warm) =
-      resolve(store, "/goal/" <> goal_id <> "/status", hot_deadline - 1)
+      resolve(store, "/goal/" <> goal_id <> "/status", hot_deadline - 1000)
     assert_status_state(warm.content, "success")
+    let assert Ok(warm_goals) =
+      read_directory(store, "/goal", hot_deadline - 1000)
+    assert list.map(warm_goals, fn(child) { child.name }) == [goal_id, "new"]
     let assert Ok(before_audit) = audit.list_for_goal(store:, goal_id:)
     let assert Ok(before_events) = goal_store.list_events(store:, goal_id:)
 
@@ -205,8 +208,13 @@ pub fn goal_projection_when_finished_goal_turns_cold_preserves_audit_and_events_
       == Error(projection.NotFound)
     assert resolve(store, "/goal/" <> goal_id <> "/spec", hot_deadline)
       == Error(projection.NotFound)
+    assert resolve(store, "/goal/" <> goal_id, hot_deadline + 1000)
+      == Error(projection.NotFound)
     let assert Ok(goals) = read_directory(store, "/goal", hot_deadline)
     assert list.map(goals, fn(child) { child.name }) == ["new"]
+    let assert Ok(cold_goals) =
+      read_directory(store, "/goal", hot_deadline + 1000)
+    assert list.map(cold_goals, fn(child) { child.name }) == ["new"]
     let assert Ok(after_audit) = audit.list_for_goal(store:, goal_id:)
     let assert Ok(after_events) = goal_store.list_events(store:, goal_id:)
     assert after_audit == before_audit

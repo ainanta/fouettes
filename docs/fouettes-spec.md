@@ -215,7 +215,7 @@ rollback: { scope: failed-stage, approval: human-if-data-written }  # 默认人�
   - `audit-trail` 是 audit 表在本 goal 范围的**投影视图**（只读），不是第二份存储：审计的唯一事实源在 SQLite，命名空间只放投影，两边不存在同步问题。Goal 关联只是 audit 行内的可空索引列；每次读取仍实时查询 audit 表。
   - 除不可变 `spec` 外，各成员的 QID version 在自身内容或可见性变化时与对应状态写入同事务递增。
 - **目标锁**：goal 接受时在同一 `BEGIN IMMEDIATE` 事务内获取 `target_locks` 锁，粒度 = 服务 + 节点集合，禁止全局大锁。目标集合与既有存活锁交集非空即冲突，**M0 语义为拒绝**：提交返回 `target_locked` 结构化拒绝、写 `goal.rejected` 审计并映射 Rerror(EBUSY)；排队语义随 `delivery: queue` 在 M1 启用。goal 外独立 ctl 与锁冲突时 Rerror(EBUSY)，其权威锁检查与 journal 落盘共享同一事务，禁止先查后改；goal 内 ctl 在本 goal 持锁时放行，同目标 ctl 由事务串行化按序执行。goal 进入终态时同事务释放锁；需补偿的失败 goal 其释放点后移到补偿完成，由补偿模块接线。Hub 启动时对账锁表与 goals 状态：已完结 goal 的残留锁清除并写 `goal.lock_reconciled` 审计，存活 goal 缺失的锁同事务补回，补锁冲突中止启动。
-- **完成 7 天后转冷**：移出命名空间（热视图 = `finished_at > now()-7d`），audit 永久保留，`fouettes goal show <id>` 从 audit 渲染。
+- **完成 7 天后转冷**：移出命名空间（热视图 = `finished_at IS NULL OR finished_at > now()-7d`；恰好满 7 天即转冷，终态时间统一取持久化的 `finished_at`），audit 永久保留且转冷不修改任何审计行。`fouettes goal show <id>` 与 `fouettes goal show <id> --json` 通过 `FOUETTES_HUB_DB_PATH`（默认 `fouettes-hub.db`）以只读 SQL 快照渲染：audit 是时间线主轴，Goal spec、Intent/结果、预算、锁与闸门从对应权威表补齐，不依赖命名空间或 Hub 在线；缺失数据库不得被空库替代。
 - **异步语义**：Twrite 返回“已受理”，结果走 status/events 轮询。禁止同步等待 agent——在 9P 调用中隐藏 RPC 超时可能引发连锁故障。
 
 ### 4.5 投递语义
