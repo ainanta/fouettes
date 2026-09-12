@@ -862,6 +862,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn supervisor_when_gleam_executor_hot_reloads_preserves_protocol_and_new_verb() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        let directory = TempDir::new().expect("temporary directory");
+        let plugins = directory.path().join("plugins");
+        std::fs::create_dir(&plugins).expect("plugin directory");
+        let project = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../executors/gleam-ref");
+        let status = std::process::Command::new("gleam")
+            .args(["export", "escript"])
+            .current_dir(&project)
+            .status()
+            .expect("export Gleam reference executor");
+        assert!(status.success(), "Gleam escript export failed: {status}");
+        let launch = ExecutorLaunch {
+            name: "gleam-ref".to_owned(),
+            program: project.join("fouettes_gleam_ref"),
+            args: vec![
+                "--executor".to_owned(),
+                "gleam-ref".to_owned(),
+                "--verbs".to_owned(),
+                "demo.echo,demo.undo,demo.late".to_owned(),
+                "--hot-reload-dir".to_owned(),
+                plugins.to_string_lossy().into_owned(),
+                "--health-interval-ms".to_owned(),
+                "50".to_owned(),
+                "--reload-interval-ms".to_owned(),
+                "50".to_owned(),
+            ],
+            verbs: vec![
+                "demo.echo".to_owned(),
+                "demo.undo".to_owned(),
+                "demo.late".to_owned(),
+            ],
+        };
+        let mut config = settings(vec![launch], 0);
+        config.handshake_timeout = Duration::from_secs(10);
+        config.health_timeout = Duration::from_secs(2);
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let mut supervisor = ExecutorSupervisor::start_test(&config, events)
+            .expect("start Gleam reference executor");
+        let output = vec![0xa1, 0x61, 0x78, 0x01];
+        let echoed = invoke(&supervisor, intent(30, "demo.echo", output.clone(), 10_000)).await;
+        assert!(
+            matches!(
+                &echoed,
+                ResultOutcome::Success { output: actual, .. } if actual == &output
+            ),
+            "unexpected Gleam echo outcome: {echoed:?}"
+        );
+        let unloaded = invoke(&supervisor, intent(31, "demo.late", output.clone(), 10_000)).await;
+        assert_eq!(error_code(unloaded), "verb_not_registered");
+        let source = r#"pub fn verbs() -> List(#(String, String)) {
+  [#("demo.late", "demo.undo")]
+}
+
+pub fn invoke(
+  _verb: String,
+  _target: String,
+  args: BitArray,
+  _deadline: Int,
+  _intent_id: BitArray,
+) -> Result(BitArray, #(String, String)) {
+  Ok(args)
+}
+"#;
+        std::fs::write(plugins.join("late.gleam"), source).expect("write hot-reload source");
+        let started = Instant::now();
+        let reloaded = loop {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "hot reload timed out"
+            );
+            let outcome =
+                invoke(&supervisor, intent(32, "demo.late", output.clone(), 10_000)).await;
+            match outcome {
+                ResultOutcome::Success { output: actual, .. } => {
+                    assert_eq!(actual, output);
+                    break actual;
+                }
+                ResultOutcome::Failure { error } => {
+                    assert_eq!(error.code, "verb_not_registered");
+                    sleep(Duration::from_millis(50)).await;
+                }
+            }
+        };
+        assert_eq!(reloaded, output);
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn supervisor_when_deadline_expires_kills_child_and_stops_at_budget() {
         let directory = TempDir::new().expect("temporary directory");
         let record = directory.path().join("calls.log");

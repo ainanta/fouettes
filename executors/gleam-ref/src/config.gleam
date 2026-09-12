@@ -1,0 +1,100 @@
+//// Literal command-line configuration with bounded timing defaults.
+//// 字面命令行配置与有界定时的默认值。
+
+import gleam/int
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/result
+import gleam/set
+import gleam/string
+
+const default_executor = "gleam-ref"
+
+const default_verbs = "demo.echo,demo.undo"
+
+const default_health_interval_ms = 500
+
+const default_reload_interval_ms = 200
+
+/// Summary: executor implementation version reported during registration.
+/// register 握手上报的 executor 实现版本。
+pub const executor_version = "1.0.0"
+
+/// Summary: validated process configuration without environment or shell expansion.
+/// 经校验的进程配置，不展开环境变量或 shell。
+pub type Config {
+  Config(
+    executor: String,
+    verbs: List(String),
+    hot_reload_directory: Option(String),
+    health_interval_ms: Int,
+    reload_interval_ms: Int,
+  )
+}
+
+/// Summary: parses literal executor arguments and rejects duplicates or unknown flags.
+/// 解析 executor 字面参数，拒绝重复项与未知选项。
+/// Errors: returns a stable non-secret configuration diagnostic.
+/// 返回稳定的非机密配置诊断。
+pub fn parse(arguments: List(String)) -> Result(Config, String) {
+  let defaults =
+    Config(
+      executor: default_executor,
+      verbs: string.split(default_verbs, ","),
+      hot_reload_directory: None,
+      health_interval_ms: default_health_interval_ms,
+      reload_interval_ms: default_reload_interval_ms,
+    )
+  use config <- result.try(parse_flags(arguments, defaults))
+  use Nil <- result.try(case config.executor == "" {
+    True -> Error("executor name must not be empty")
+    False -> Ok(Nil)
+  })
+  use Nil <- result.try(case config.verbs {
+    [] -> Error("verb allowlist must not be empty")
+    _ -> Ok(Nil)
+  })
+  use Nil <- result.try(
+    list.try_each(config.verbs, fn(verb) {
+      case verb == "" {
+        True -> Error("verb allowlist contains an empty verb")
+        False -> Ok(Nil)
+      }
+    }),
+  )
+  case set.size(set.from_list(config.verbs)) == list.length(config.verbs) {
+    True -> Ok(config)
+    False -> Error("verb allowlist contains duplicates")
+  }
+}
+
+fn parse_flags(
+  arguments: List(String),
+  config: Config,
+) -> Result(Config, String) {
+  case arguments {
+    [] -> Ok(config)
+    ["--executor", value, ..rest] ->
+      parse_flags(rest, Config(..config, executor: value))
+    ["--verbs", value, ..rest] ->
+      parse_flags(rest, Config(..config, verbs: string.split(value, ",")))
+    ["--hot-reload-dir", value, ..rest] if value != "" ->
+      parse_flags(rest, Config(..config, hot_reload_directory: Some(value)))
+    ["--health-interval-ms", value, ..rest] -> {
+      use parsed <- result.try(positive_duration(value))
+      parse_flags(rest, Config(..config, health_interval_ms: parsed))
+    }
+    ["--reload-interval-ms", value, ..rest] -> {
+      use parsed <- result.try(positive_duration(value))
+      parse_flags(rest, Config(..config, reload_interval_ms: parsed))
+    }
+    [flag, ..] -> Error("unknown or incomplete executor argument: " <> flag)
+  }
+}
+
+fn positive_duration(value: String) -> Result(Int, String) {
+  case int.parse(value) {
+    Ok(duration) if duration > 0 -> Ok(duration)
+    _ -> Error("timing intervals must be positive integer milliseconds")
+  }
+}

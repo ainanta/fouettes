@@ -1,4 +1,5 @@
 *.beam
 *.ez
 /build
+/fouettes_gleam_ref
 erl_crash.dump
