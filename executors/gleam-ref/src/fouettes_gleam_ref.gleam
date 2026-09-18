@@ -11,8 +11,9 @@ import hot_reload.{type HotReload}
 import protocol.{
   type ExecutorMessage, type InvokeMessage, Failure, Health, HealthMessage,
   Healthy, Invoke, Progress, ProgressMessage, Register, RegisterMessage, Result,
-  ResultMessage, Success, Unhealthy,
+  ResultMessage, Unhealthy,
 }
+import sample_verbs
 
 type RuntimeMessage {
   ReaderFrame(BitArray)
@@ -76,7 +77,16 @@ fn run_registered(configuration: config.Config) -> Nil {
     process.spawn_unlinked(fn() {
       health_loop(writer, configuration.health_interval_ms)
     })
-  let base = dispatcher.new(configuration.verbs)
+  let sample = case
+    configuration.sample_root,
+    configuration.sample_runtime,
+    configuration.sample_server
+  {
+    option.Some(root), option.Some(runtime), option.Some(server) ->
+      option.Some(sample_verbs.Config(root:, runtime:, server:))
+    _, _, _ -> option.None
+  }
+  let base = dispatcher.new(configuration.verbs, sample)
   let #(registry, watcher, events) = case configuration.hot_reload_directory {
     Some(directory) -> {
       let #(state, events) = hot_reload.scan(hot_reload.new(directory, base))
@@ -152,7 +162,7 @@ fn handle_invoke(
   )
   let outcome = dispatcher.dispatch(registry, invocation, hot_reload.invoke)
   case outcome {
-    Ok(output) -> {
+    Ok(outcome) -> {
       send(
         writer,
         Progress(ProgressMessage(
@@ -163,10 +173,7 @@ fn handle_invoke(
       )
       send(
         writer,
-        Result(ResultMessage(
-          intent_id: invocation.intent_id,
-          outcome: Success(output:, data_write_proof: None),
-        )),
+        Result(ResultMessage(intent_id: invocation.intent_id, outcome:)),
       )
     }
     Error(error) ->

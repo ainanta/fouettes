@@ -7,6 +7,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/set
 import gleam/string
+import sample_verbs
 
 const default_executor = "gleam-ref"
 
@@ -29,6 +30,9 @@ pub type Config {
     hot_reload_directory: Option(String),
     health_interval_ms: Int,
     reload_interval_ms: Int,
+    sample_root: Option(String),
+    sample_runtime: Option(String),
+    sample_server: Option(String),
   )
 }
 
@@ -44,6 +48,9 @@ pub fn parse(arguments: List(String)) -> Result(Config, String) {
       hot_reload_directory: None,
       health_interval_ms: default_health_interval_ms,
       reload_interval_ms: default_reload_interval_ms,
+      sample_root: None,
+      sample_runtime: None,
+      sample_server: None,
     )
   use config <- result.try(parse_flags(arguments, defaults))
   use Nil <- result.try(case config.executor == "" {
@@ -62,10 +69,44 @@ pub fn parse(arguments: List(String)) -> Result(Config, String) {
       }
     }),
   )
-  case set.size(set.from_list(config.verbs)) == list.length(config.verbs) {
-    True -> Ok(config)
-    False -> Error("verb allowlist contains duplicates")
+  use Nil <- result.try(
+    case set.size(set.from_list(config.verbs)) == list.length(config.verbs) {
+      True -> Ok(Nil)
+      False -> Error("verb allowlist contains duplicates")
+    },
+  )
+  use Nil <- result.try(validate_sample(config))
+  Ok(config)
+}
+
+fn validate_sample(config: Config) -> Result(Nil, String) {
+  case
+    list.any(config.verbs, sample_verbs.is_sample_verb),
+    config.sample_root,
+    config.sample_runtime,
+    config.sample_server
+  {
+    False, None, None, None -> Ok(Nil)
+    True, Some(root), Some(runtime), Some(server) ->
+      case
+        is_absolute(root)
+        && is_absolute(runtime)
+        && is_absolute(server)
+        && root != "/"
+      {
+        True -> Ok(Nil)
+        False ->
+          Error("sample paths must be absolute and the root must not be /")
+      }
+    _, _, _, _ ->
+      Error(
+        "sample verbs and --sample-root/--sample-runtime/--sample-server must be configured together",
+      )
   }
+}
+
+fn is_absolute(path: String) -> Bool {
+  string.starts_with(path, "/") && string.length(path) > 1
 }
 
 fn parse_flags(
@@ -80,6 +121,12 @@ fn parse_flags(
       parse_flags(rest, Config(..config, verbs: string.split(value, ",")))
     ["--hot-reload-dir", value, ..rest] if value != "" ->
       parse_flags(rest, Config(..config, hot_reload_directory: Some(value)))
+    ["--sample-root", value, ..rest] ->
+      parse_flags(rest, Config(..config, sample_root: Some(value)))
+    ["--sample-runtime", value, ..rest] ->
+      parse_flags(rest, Config(..config, sample_runtime: Some(value)))
+    ["--sample-server", value, ..rest] ->
+      parse_flags(rest, Config(..config, sample_server: Some(value)))
     ["--health-interval-ms", value, ..rest] -> {
       use parsed <- result.try(positive_duration(value))
       parse_flags(rest, Config(..config, health_interval_ms: parsed))

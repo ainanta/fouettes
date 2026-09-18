@@ -1,0 +1,19 @@
+[Unit]
+Description=Fouettes sample HTTP service
+After=network.target
+
+[Service]
+Type=simple
+User=fouettes-exec
+Group=fouettes-exec
+ExecStart=/usr/bin/python3 /opt/fouettes/examples/web_server.py --config /var/lib/fouettes/executor/gleam-ref/examples/current/config.json --state /run/fouettes-sample-web/web.json
+RuntimeDirectory=fouettes-sample-web
+RuntimeDirectoryMode=0700
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

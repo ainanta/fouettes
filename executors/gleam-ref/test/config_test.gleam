@@ -33,3 +33,20 @@ pub fn config_when_flag_is_unknown_rejects_arguments_test() {
   assert config.parse(["--unknown"])
     == Error("unknown or incomplete executor argument: --unknown")
 }
+
+pub fn config_when_sample_verbs_have_local_paths_accepts_them_test() {
+  let assert Ok(parsed) =
+    config.parse([
+      "--verbs", "svc.deploy,db.write", "--sample-root", "/srv/sample",
+      "--sample-runtime", "/opt/fouettes/sample_runtime.py", "--sample-server",
+      "/opt/fouettes/web_server.py",
+    ])
+  assert parsed.sample_root == Some("/srv/sample")
+  assert parsed.sample_runtime == Some("/opt/fouettes/sample_runtime.py")
+  assert parsed.sample_server == Some("/opt/fouettes/web_server.py")
+}
+
+pub fn config_when_sample_paths_are_incomplete_rejects_arguments_test() {
+  let assert Error(_) = config.parse(["--verbs", "svc.deploy"])
+  let assert Error(_) = config.parse(["--sample-root", "/srv/sample"])
+}

@@ -1,7 +1,8 @@
 import dispatcher
 import gleam/erlang/process
+import gleam/option.{None}
 import hot_reload.{Applied, RolledBack}
-import protocol.{type InvokeMessage, InvokeMessage}
+import protocol.{type InvokeMessage, InvokeMessage, Success}
 import simplifile
 
 fn invocation(verb: String, args: BitArray) -> InvokeMessage {
@@ -43,7 +44,7 @@ fn write_source(directory: String, module: String, source: String) -> Nil {
 
 pub fn hot_reload_when_source_is_new_makes_predeclared_verb_visible_test() {
   let directory = temporary_directory()
-  let state = hot_reload.new(directory, dispatcher.new(["demo.success"]))
+  let state = hot_reload.new(directory, dispatcher.new(["demo.success"], None))
   let before =
     dispatcher.dispatch(
       hot_reload.registry(state),
@@ -68,7 +69,7 @@ pub fn hot_reload_when_source_is_new_makes_predeclared_verb_visible_test() {
       invocation("demo.success", <<0xa0>>),
       hot_reload.invoke,
     )
-  assert output == Ok(<<0xa0>>)
+  assert output == Ok(Success(output: <<0xa0>>, data_write_proof: None))
   let #(_, second_events) = hot_reload.scan(state)
   assert second_events == []
   remove_directory(directory)
@@ -76,7 +77,7 @@ pub fn hot_reload_when_source_is_new_makes_predeclared_verb_visible_test() {
 
 pub fn hot_reload_when_compilation_fails_keeps_previous_implementation_test() {
   let directory = temporary_directory()
-  let state = hot_reload.new(directory, dispatcher.new(["demo.rollback"]))
+  let state = hot_reload.new(directory, dispatcher.new(["demo.rollback"], None))
   write_source(
     directory,
     "rollback_source",
@@ -96,7 +97,7 @@ pub fn hot_reload_when_compilation_fails_keeps_previous_implementation_test() {
       invocation("demo.rollback", <<0xa0>>),
       hot_reload.invoke,
     )
-  assert output == Ok(<<1>>)
+  assert output == Ok(Success(output: <<1>>, data_write_proof: None))
   write_source(
     directory,
     "rollback_source",
@@ -110,13 +111,13 @@ pub fn hot_reload_when_compilation_fails_keeps_previous_implementation_test() {
       invocation("demo.rollback", <<0xa0>>),
       hot_reload.invoke,
     )
-  assert output == Ok(<<2>>)
+  assert output == Ok(Success(output: <<2>>, data_write_proof: None))
   remove_directory(directory)
 }
 
 pub fn hot_reload_when_inverse_changes_restores_previous_beam_test() {
   let directory = temporary_directory()
-  let state = hot_reload.new(directory, dispatcher.new(["demo.guarded"]))
+  let state = hot_reload.new(directory, dispatcher.new(["demo.guarded"], None))
   write_source(
     directory,
     "inverse_guard",
@@ -140,7 +141,7 @@ pub fn hot_reload_when_inverse_changes_restores_previous_beam_test() {
       invocation("demo.guarded", <<0xa0>>),
       hot_reload.invoke,
     )
-  assert output == Ok(<<3>>)
+  assert output == Ok(Success(output: <<3>>, data_write_proof: None))
   assert dispatcher.inverse(hot_reload.registry(state), "demo.guarded")
     == Ok("demo.undo")
   remove_directory(directory)
@@ -156,7 +157,7 @@ pub fn hot_reload_when_beam_is_supplied_loads_without_source_test() {
   let assert Ok(beam) = compile_source(compilation, "binary_late", source)
   let assert Ok(Nil) =
     simplifile.write_bits(watched <> "/binary_late.beam", beam)
-  let state = hot_reload.new(watched, dispatcher.new(["demo.binary"]))
+  let state = hot_reload.new(watched, dispatcher.new(["demo.binary"], None))
   let #(state, events) = hot_reload.scan(state)
   assert events == [Applied("binary_late")]
   let output =
@@ -165,7 +166,7 @@ pub fn hot_reload_when_beam_is_supplied_loads_without_source_test() {
       invocation("demo.binary", <<0xa0>>),
       hot_reload.invoke,
     )
-  assert output == Ok(<<5>>)
+  assert output == Ok(Success(output: <<5>>, data_write_proof: None))
   remove_directory(root)
 }
 
@@ -176,7 +177,7 @@ pub fn hot_reload_when_module_name_overlaps_runtime_rejects_candidate_test() {
     "protocol",
     module_source("demo.core", "demo.undo", "args"),
   )
-  let state = hot_reload.new(directory, dispatcher.new(["demo.core"]))
+  let state = hot_reload.new(directory, dispatcher.new(["demo.core"], None))
   let #(state, events) = hot_reload.scan(state)
   assert events
     == [
@@ -209,7 +210,7 @@ pub fn hot_reload_when_requests_arrive_during_scan_preserves_mailbox_order_test(
     "queued_module",
     module_source("demo.queued", "demo.undo", "args"),
   )
-  let state = hot_reload.new(directory, dispatcher.new(["demo.queued"]))
+  let state = hot_reload.new(directory, dispatcher.new(["demo.queued"], None))
   let #(state, events) = hot_reload.scan(state)
   assert events == [Applied("queued_module")]
   let assert Ok(first) = process.receive(requests, 0)
@@ -218,8 +219,8 @@ pub fn hot_reload_when_requests_arrive_during_scan_preserves_mailbox_order_test(
     dispatcher.dispatch(hot_reload.registry(state), first, hot_reload.invoke)
   let second_output =
     dispatcher.dispatch(hot_reload.registry(state), second, hot_reload.invoke)
-  assert first_output == Ok(<<1>>)
-  assert second_output == Ok(<<2>>)
+  assert first_output == Ok(Success(output: <<1>>, data_write_proof: None))
+  assert second_output == Ok(Success(output: <<2>>, data_write_proof: None))
   remove_directory(directory)
 }
 

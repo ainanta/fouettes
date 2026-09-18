@@ -75,6 +75,26 @@ executor 不保存业务状态或 journal，全部输出经 result 返回，重�
 Protocol and isolation contracts are in `proto/executor-protocol.md` and `docs/adr/0002-executor-sandbox.md`.
 协议与隔离契约见 `proto/executor-protocol.md` 和 `docs/adr/0002-executor-sandbox.md`。
 
+## Sample services 示例服务
+
+The closed sample set adds `svc.deploy`, `svc.rollback-deploy`, `svc.stop`, `svc.start`, `svc.healthy` and `db.write`. All three local paths must be configured together and are never accepted from an Intent. The Python helpers provide only real process, loopback HTTP and fixed prepared-statement SQLite primitives; they do not expose SQL or shell execution.
+封闭示例集增加上述六个动词。三个本地路径必须同时配置，绝不从 Intent 接收。Python helper 只提供真实进程、回环 HTTP 与固定 prepared statement SQLite 原语，不暴露 SQL 或 shell 执行。
+
+```sh
+./fouettes_gleam_ref \
+  --executor gleam-sample \
+  --verbs svc.deploy,svc.rollback-deploy,svc.stop,svc.start,svc.healthy,db.write \
+  --sample-root /var/lib/fouettes/executor/gleam-ref/examples \
+  --sample-runtime /opt/fouettes/examples/sample_runtime.py \
+  --sample-server /opt/fouettes/examples/web_server.py
+```
+
+The root contains versioned `releases/`, an atomic `current` symlink, private runtime state and `db.sqlite3`. `examples/fouettes-sample-web.service` is the systemd template. Register `examples/verbs.json` through `scripts/register-verbs.sh`; the data contract is `docs/adapter-contract.md`.
+根目录包含版本化 `releases/`、原子 `current` 符号链接、私有运行状态与 `db.sqlite3`。systemd 模板及注册数据位于 `examples/`，数据合同见 `docs/adapter-contract.md`。
+
+Registration requires `FOUETTES_HUB_DB_PATH`, `FOUETTES_HUB_REVIEWER_CERT_DIR`, `FOUETTES_HUB_TLS_CA_CERT`, `FOUETTES_HUB_TLS_REVOCATIONS` and the server-only `FOUETTES_REVIEWER_PRIVATE_KEY`. The optional first script argument selects another definition file. Repeating the command skips identical rows; a changed existing name is rejected.
+注册需要上述 Hub 数据库、reviewer 证书、CA、吊销列表及仅服务端的私钥路径环境变量。脚本首个可选参数选择其他定义文件；重复命令跳过相同记录，同名变更会被拒绝。
+
 ## Tests 测试
 
 ```sh

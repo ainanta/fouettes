@@ -3,15 +3,21 @@
 
 import gleam/dict.{type Dict}
 import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/set
 import gleam/string
-import protocol.{type ExecutionError, type InvokeMessage, ExecutionError}
+import protocol.{
+  type ExecutionError, type InvokeMessage, type ResultOutcome, ExecutionError,
+  Success,
+}
+import sample_verbs.{type Config as SampleConfig}
 
 /// Summary: built-in reference verbs with fixed inverse relationships.
 /// 具有固定 inverse 关系的内置参考 verb。
 pub type BuiltinVerb {
   Echo
+  Sample
 }
 
 /// Summary: resolved implementation for one registered verb.
@@ -29,6 +35,7 @@ pub type Registry {
     handlers: Dict(String, Handler),
     inverses: Dict(String, String),
     module_verbs: Dict(String, List(String)),
+    sample: Option(SampleConfig),
   )
 }
 
@@ -47,17 +54,24 @@ pub type RegistryError {
 /// 创建仅包含已允许内置 verb 的注册表。
 /// Invariants: the allowed order is preserved for the register handshake.
 /// 不变量：允许列表顺序原样保留用于 register 握手。
-pub fn new(allowed: List(String)) -> Registry {
+pub fn new(allowed: List(String), sample: Option(SampleConfig)) -> Registry {
   let empty =
     Registry(
       allowed: allowed,
       handlers: dict.new(),
       inverses: dict.new(),
       module_verbs: dict.new(),
+      sample: sample,
     )
   empty
   |> install_builtin("demo.echo", "demo.undo", Echo)
   |> install_builtin("demo.undo", "demo.echo", Echo)
+  |> install_builtin("svc.deploy", "svc.rollback-deploy", Sample)
+  |> install_builtin("svc.rollback-deploy", "svc.deploy", Sample)
+  |> install_builtin("svc.stop", "svc.start", Sample)
+  |> install_builtin("svc.start", "svc.stop", Sample)
+  |> install_builtin("svc.healthy", "svc.healthy", Sample)
+  |> install_builtin("db.write", "snapshot-replace", Sample)
 }
 
 /// Summary: returns the configured verb allowlist in handshake order.
@@ -80,7 +94,7 @@ pub fn dispatch(
   registry: Registry,
   invoke: InvokeMessage,
   external: fn(String, InvokeMessage) -> Result(BitArray, ExecutionError),
-) -> Result(BitArray, ExecutionError) {
+) -> Result(ResultOutcome, ExecutionError) {
   use handler <- result.try(
     dict.get(registry.handlers, invoke.verb)
     |> result.replace_error(ExecutionError(
@@ -89,8 +103,20 @@ pub fn dispatch(
     )),
   )
   case handler {
-    Builtin(Echo) -> Ok(invoke.args)
-    External(module) -> external(module, invoke)
+    Builtin(Echo) -> Ok(Success(output: invoke.args, data_write_proof: None))
+    Builtin(Sample) ->
+      case registry.sample {
+        Some(config) -> sample_verbs.invoke(config, invoke)
+        None ->
+          Error(ExecutionError(
+            code: "sample_not_configured",
+            message: "sample verb paths are not configured",
+          ))
+      }
+    External(module) ->
+      result.map(external(module, invoke), fn(output) {
+        Success(output:, data_write_proof: None)
+      })
   }
 }
 

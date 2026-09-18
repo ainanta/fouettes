@@ -1,0 +1,84 @@
+{
+  "registered_at": 1767225600,
+  "reviewers": "operations-key",
+  "verbs": [
+    {
+      "name": "svc.deploy",
+      "node_classes": "people",
+      "applies_to": "svc",
+      "request_schema_hex": "a364706f72746475696e74666d65737361676564746578746776657273696f6e6474657874",
+      "preconditions": "true",
+      "inverse": "svc.rollback-deploy",
+      "touches_data": 0,
+      "snapshot_hook": null,
+      "timeout_ms": 30000,
+      "policy_default": "rollback",
+      "idempotent": 1
+    },
+    {
+      "name": "svc.rollback-deploy",
+      "node_classes": "people",
+      "applies_to": "svc",
+      "request_schema_hex": "a364706f72746475696e74666d65737361676564746578746776657273696f6e6474657874",
+      "preconditions": "true",
+      "inverse": "svc.deploy",
+      "touches_data": 0,
+      "snapshot_hook": null,
+      "timeout_ms": 30000,
+      "policy_default": "rollback",
+      "idempotent": 1
+    },
+    {
+      "name": "svc.stop",
+      "node_classes": "people",
+      "applies_to": "svc",
+      "request_schema_hex": "a0",
+      "preconditions": "true",
+      "inverse": "svc.start",
+      "touches_data": 0,
+      "snapshot_hook": null,
+      "timeout_ms": 30000,
+      "policy_default": "rollback",
+      "idempotent": 1
+    },
+    {
+      "name": "svc.start",
+      "node_classes": "people",
+      "applies_to": "svc",
+      "request_schema_hex": "a0",
+      "preconditions": "true",
+      "inverse": "svc.stop",
+      "touches_data": 0,
+      "snapshot_hook": null,
+      "timeout_ms": 30000,
+      "policy_default": "rollback",
+      "idempotent": 1
+    },
+    {
+      "name": "svc.healthy",
+      "node_classes": "people",
+      "applies_to": "svc",
+      "request_schema_hex": "a0",
+      "preconditions": "true",
+      "inverse": "svc.healthy",
+      "touches_data": 0,
+      "snapshot_hook": null,
+      "timeout_ms": 5000,
+      "policy_default": "rollback",
+      "idempotent": 1
+    },
+    {
+      "name": "db.write",
+      "node_classes": "people",
+      "applies_to": "svc",
+      "request_schema_hex": "a16576616c75656474657874",
+      "preconditions": "true",
+      "inverse": "snapshot-replace",
+      "touches_data": 1,
+      "snapshot_hook": "sqlite.snapshot",
+      "timeout_ms": 30000,
+      "policy_default": "rollback",
+      "idempotent": 0
+    }
+  ]
+}

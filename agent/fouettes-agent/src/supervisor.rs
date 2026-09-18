@@ -766,12 +766,23 @@ async fn sleep_until(deadline: Instant) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
 
-    use fouettes_proto::{Saga, Ulid};
+    use fouettes_agent_core::reconciliation::decode_snapshot_baseline;
+    use fouettes_proto::{encode, IntentResponse, Saga, Ulid, Value};
     use tempfile::TempDir;
 
     use super::*;
+    use crate::journal::Journal;
+    use crate::snapshot::{test_retention_policy, SqliteBeforeImage};
+    use crate::state_machine::StateMachine;
+
+    static GLEAM_EXPORT: Mutex<()> = Mutex::new(());
 
     fn fixture(mode: &str, record: &str, name: &str, verbs: &str) -> ExecutorLaunch {
         let script =
@@ -788,6 +799,84 @@ mod tests {
             ],
             verbs: verbs.split(',').map(str::to_owned).collect(),
         }
+    }
+
+    fn export_gleam(project: &Path) {
+        let _guard = GLEAM_EXPORT.lock().expect("Gleam export lock");
+        let status = std::process::Command::new("gleam")
+            .args(["export", "escript"])
+            .current_dir(project)
+            .status()
+            .expect("export Gleam reference executor");
+        assert!(status.success(), "Gleam escript export failed: {status}");
+    }
+
+    fn sample_launch(root: &Path) -> ExecutorLaunch {
+        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let project = repository.join("executors/gleam-ref");
+        export_gleam(&project);
+        let examples = repository.join("examples");
+        let verbs = "svc.deploy,svc.rollback-deploy,svc.stop,svc.start,svc.healthy,db.write";
+        ExecutorLaunch {
+            name: "gleam-sample".to_owned(),
+            program: project.join("fouettes_gleam_ref"),
+            args: vec![
+                "--executor".to_owned(),
+                "gleam-sample".to_owned(),
+                "--verbs".to_owned(),
+                verbs.to_owned(),
+                "--sample-root".to_owned(),
+                root.to_string_lossy().into_owned(),
+                "--sample-runtime".to_owned(),
+                examples
+                    .join("sample_runtime.py")
+                    .to_string_lossy()
+                    .into_owned(),
+                "--sample-server".to_owned(),
+                examples
+                    .join("web_server.py")
+                    .to_string_lossy()
+                    .into_owned(),
+                "--health-interval-ms".to_owned(),
+                "50".to_owned(),
+            ],
+            verbs: verbs.split(',').map(str::to_owned).collect(),
+        }
+    }
+
+    fn deploy_args(version: &str, message: &str) -> Vec<u8> {
+        encode(&Value::Map(vec![
+            (
+                Value::Text("message".to_owned()),
+                Value::Text(message.to_owned()),
+            ),
+            (Value::Text("port".to_owned()), Value::Uint(0)),
+            (
+                Value::Text("version".to_owned()),
+                Value::Text(version.to_owned()),
+            ),
+        ]))
+    }
+
+    fn state_port(root: &Path) -> u16 {
+        let state = fs::read_to_string(root.join("runtime/web.json")).expect("runtime state");
+        let start = state.find("\"port\":").expect("bound port") + 7;
+        let end = state[start..]
+            .find(|character: char| !character.is_ascii_digit())
+            .map(|offset| start + offset)
+            .expect("port terminator");
+        state[start..end].parse().expect("numeric bound port")
+    }
+
+    fn http_get(port: u16, path: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect sample listener");
+        write!(stream, "GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n")
+            .expect("write HTTP request");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("read HTTP response");
+        response
     }
 
     fn settings(launches: Vec<ExecutorLaunch>, max_restarts: u32) -> ExecutorConfig {
@@ -868,12 +957,7 @@ mod tests {
         let plugins = directory.path().join("plugins");
         std::fs::create_dir(&plugins).expect("plugin directory");
         let project = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../executors/gleam-ref");
-        let status = std::process::Command::new("gleam")
-            .args(["export", "escript"])
-            .current_dir(&project)
-            .status()
-            .expect("export Gleam reference executor");
-        assert!(status.success(), "Gleam escript export failed: {status}");
+        export_gleam(&project);
         let launch = ExecutorLaunch {
             name: "gleam-ref".to_owned(),
             program: project.join("fouettes_gleam_ref"),
@@ -948,6 +1032,144 @@ pub fn invoke(
         };
         assert_eq!(reloaded, output);
         supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_when_sample_verbs_run_real_service_and_snapshot_write() {
+        let directory = TempDir::new().expect("temporary directory");
+        let root = directory.path().join("sample");
+        std::fs::create_dir(&root).expect("sample root");
+        let launch = sample_launch(&root);
+        let mut config = settings(vec![launch], 0);
+        config.handshake_timeout = Duration::from_secs(10);
+        config.health_timeout = Duration::from_secs(2);
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let supervisor =
+            ExecutorSupervisor::start_test(&config, events).expect("start sample Gleam executor");
+
+        let deployed = invoke(
+            &supervisor,
+            intent(40, "svc.deploy", deploy_args("v1", "first"), 30_000),
+        )
+        .await;
+        assert!(matches!(deployed, ResultOutcome::Success { .. }));
+        let port = state_port(&root);
+        assert!(http_get(port, "/healthy").contains("\"version\":\"v1\""));
+        let healthy = invoke(&supervisor, intent(41, "svc.healthy", vec![0xa0], 5_000)).await;
+        assert!(matches!(healthy, ResultOutcome::Success { .. }));
+
+        let stopped = invoke(&supervisor, intent(42, "svc.stop", vec![0xa0], 30_000)).await;
+        assert!(matches!(stopped, ResultOutcome::Success { .. }));
+        let unhealthy = invoke(&supervisor, intent(43, "svc.healthy", vec![0xa0], 5_000)).await;
+        assert_eq!(error_code(unhealthy), "probe_failed");
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+
+        let started = invoke(&supervisor, intent(44, "svc.start", vec![0xa0], 30_000)).await;
+        assert!(matches!(started, ResultOutcome::Success { .. }));
+        let redeployed = invoke(
+            &supervisor,
+            intent(45, "svc.deploy", deploy_args("v2", "second"), 30_000),
+        )
+        .await;
+        assert!(matches!(redeployed, ResultOutcome::Success { .. }));
+        assert!(http_get(state_port(&root), "/").contains("\"version\":\"v2\""));
+        let rolled_back = invoke(
+            &supervisor,
+            intent(
+                46,
+                "svc.rollback-deploy",
+                deploy_args("v1", "first"),
+                30_000,
+            ),
+        )
+        .await;
+        assert!(matches!(rolled_back, ResultOutcome::Success { .. }));
+        assert!(http_get(state_port(&root), "/").contains("\"version\":\"v1\""));
+        let final_stop = invoke(&supervisor, intent(47, "svc.stop", vec![0xa0], 30_000)).await;
+        assert!(matches!(final_stop, ResultOutcome::Success { .. }));
+
+        let database = root.join("db.sqlite3");
+        let connection = rusqlite::Connection::open(&database).expect("open sample database");
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE items(value TEXT NOT NULL) STRICT;",
+            )
+            .expect("initialize sample database");
+        drop(connection);
+
+        let journal = Journal::open(&directory.path().join("agent.db")).expect("Agent journal");
+        let capture = SqliteBeforeImage::new(
+            BTreeMap::from([("db".to_owned(), database.clone())]),
+            directory.path().join("quarantine"),
+            test_retention_policy(),
+        );
+        let mut machine = StateMachine::new(journal, capture, supervisor, SystemClock);
+        machine.on_lease_grant(1).expect("calibrate fencing");
+        let mut write = intent(
+            48,
+            "db.write",
+            encode(&Value::Map(vec![(
+                Value::Text("value".to_owned()),
+                Value::Text("persisted".to_owned()),
+            )])),
+            30_000,
+        );
+        write.target = "/svc/db".to_owned();
+        write.touches_data = true;
+        write.idempotent = false;
+        let receipt = machine.receive(&write).expect("accept data write");
+        assert!(matches!(receipt.response, IntentResponse::Ack { .. }));
+        let response = machine
+            .advance(&write.idempotency_key)
+            .await
+            .expect("execute data write");
+        assert!(matches!(response, IntentResponse::Result { result, .. } if result == vec![0xa0]));
+
+        let entry = machine
+            .journal_for_test()
+            .load(&write.idempotency_key)
+            .expect("read journal")
+            .expect("journal entry");
+        let baseline = decode_snapshot_baseline(
+            entry
+                .before_image
+                .as_deref()
+                .expect("snapshot before-image"),
+            "db",
+        )
+        .expect("decode snapshot baseline")
+        .expect("data snapshot baseline");
+        assert!(directory
+            .path()
+            .join("quarantine/snapshots/db")
+            .join(format!("{}.db", baseline.snapshot_id))
+            .is_file());
+        let chain = machine
+            .journal_for_test()
+            .load_reconciliation_chain("db", &baseline.snapshot_id)
+            .expect("read reconciliation chain")
+            .expect("snapshot reconciliation chain");
+        assert_eq!(chain.attributed_writes.len(), 1);
+        assert_eq!(
+            chain.attributed_writes[0].idempotency_key,
+            write.idempotency_key
+        );
+        let connection = rusqlite::Connection::open(&database).expect("verify data write");
+        let item: String = connection
+            .query_row("SELECT value FROM items", [], |row| row.get(0))
+            .expect("inserted item");
+        assert_eq!(item, "persisted");
+        let marker: Vec<u8> = connection
+            .query_row(
+                "SELECT intent_id FROM _fouettes_write_attribution",
+                [],
+                |row| row.get(0),
+            )
+            .expect("Intent attribution marker");
+        assert_eq!(marker, write.intent_id.as_bytes());
+        drop(connection);
+        machine.shutdown().await;
     }
 
     #[tokio::test]
