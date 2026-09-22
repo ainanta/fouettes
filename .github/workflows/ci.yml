@@ -38,5 +38,8 @@ jobs:
       - name: prepare key material directory
         run: chmod 700 config
 
+      - name: install python SDK dependencies
+        run: python3 -m pip install --disable-pip-version-check -e sdks/python-executor
+
       - name: quality gate
         run: just ci

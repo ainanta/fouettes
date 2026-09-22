@@ -844,6 +844,25 @@ mod tests {
         }
     }
 
+    fn python_launch() -> ExecutorLaunch {
+        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let sdk = repository.join("sdks/python-executor");
+        ExecutorLaunch {
+            name: "python-example".to_owned(),
+            program: PathBuf::from("env"),
+            args: vec![
+                format!("PYTHONPATH={}", sdk.join("src").to_string_lossy()),
+                "python3".to_owned(),
+                sdk.join("examples/echo_executor.py")
+                    .to_string_lossy()
+                    .into_owned(),
+                "--health-interval-ms".to_owned(),
+                "25".to_owned(),
+            ],
+            verbs: vec!["demo.echo".to_owned(), "demo.undo".to_owned()],
+        }
+    }
+
     fn deploy_args(version: &str, message: &str) -> Vec<u8> {
         encode(&Value::Map(vec![
             (
@@ -1031,6 +1050,29 @@ pub fn invoke(
             }
         };
         assert_eq!(reloaded, output);
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_when_python_executor_runs_echo_and_undo_preserves_protocol() {
+        let mut config = settings(vec![python_launch()], 0);
+        config.handshake_timeout = Duration::from_secs(2);
+        config.health_timeout = Duration::from_millis(150);
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let mut supervisor =
+            ExecutorSupervisor::start_test(&config, events).expect("start Python example executor");
+        sleep(Duration::from_millis(250)).await;
+        let output = vec![0xa1, 0x61, 0x7a, 0x03];
+        let echoed = invoke(&supervisor, intent(60, "demo.echo", output.clone(), 5_000)).await;
+        assert!(matches!(
+            echoed,
+            ResultOutcome::Success { output: actual, .. } if actual == output
+        ));
+        let undone = invoke(&supervisor, intent(61, "demo.undo", output.clone(), 5_000)).await;
+        assert!(matches!(
+            undone,
+            ResultOutcome::Success { output: actual, .. } if actual == output
+        ));
         supervisor.shutdown().await;
     }
 

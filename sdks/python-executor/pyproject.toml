@@ -1,4 +1,4 @@
-# NOTE: stdlib-only at the skeleton stage; test runner is unittest, lint/format is ruff. 骨架阶段仅标准库；测试用 unittest，检查与格式化用 ruff。
+# NOTE: cbor2 supplies CBOR primitives; the SDK enforces deterministic encoding and strict rejection. cbor2 提供 CBOR 基础编解码；SDK 负责确定性编码与严格拒绝。
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
@@ -8,6 +8,7 @@ name = "fouettes-executor-sdk"
 version = "0.1.0"
 description = "SDK for writing fouettes executors that speak the stdio CBOR frame protocol."
 requires-python = ">=3.11"
+dependencies = ["cbor2>=5.8,<6"]
 authors = [{ name = "ainanta" }]
 license = "Apache-2.0"
 
