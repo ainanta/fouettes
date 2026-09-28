@@ -38,8 +38,65 @@ pub fn validate(
   use schema <- result.try(
     cbor.decode(schema_bytes) |> result.map_error(SchemaMalformed),
   )
+  use _ <- result.try(
+    validate_definition(schema) |> result.map_error(InvalidSchema),
+  )
   use _ <- result.try(validate_value(schema, argument, "$", 0))
   Ok(Nil)
+}
+
+/// Summary: validates every branch of one decoded schema before any argument matching.
+/// 在参数匹配前校验已解码 schema 的全部分支。
+/// Params: schema is one value from the strict deterministic-CBOR decoder.
+/// schema 为严格确定性 CBOR 解码器产出的一个值。
+/// Returns: Nil only when tuple items, choices, array items and record fields all
+/// belong to the closed M0 subset. 仅当 tuple、choice、array 与 record 的
+/// 全部子 schema 均属于封闭 M0 子集时返回 Nil。
+/// Errors: returns a stable reason for empty choices, non-text record keys or excess depth.
+/// 空 choice、非文本 record 键或过深嵌套返回稳定原因。
+/// Invariants: invalid branches are rejected even when no argument would select them.
+/// 即使参数不会选择某非法分支，也照样拒绝该分支。
+/// Side effects: none. 无副作用。
+pub fn validate_definition(schema: cbor.Value) -> Result(Nil, String) {
+  validate_definition_at(schema, 0)
+}
+
+fn validate_definition_at(
+  schema: cbor.Value,
+  depth: Int,
+) -> Result(Nil, String) {
+  case depth >= max_validation_depth {
+    True -> Error("schema nesting limit exceeded")
+    False ->
+      case schema {
+        cbor.Array(item_schemas) -> validate_definitions(item_schemas, depth)
+        cbor.Map([#(cbor.Text("const"), _literal)]) -> Ok(Nil)
+        cbor.Map([#(cbor.Text("array"), item_schema)]) ->
+          validate_definition_at(item_schema, depth + 1)
+        cbor.Map([#(cbor.Text("choice"), cbor.Array(options))]) ->
+          case options {
+            [] -> Error("choice must contain at least one option")
+            _ -> validate_definitions(options, depth)
+          }
+        cbor.Map(fields) ->
+          list.try_each(fields, fn(field) {
+            case field.0 {
+              cbor.Text(_) -> validate_definition_at(field.1, depth + 1)
+              _ -> Error("record field names must be text")
+            }
+          })
+        _literal -> Ok(Nil)
+      }
+  }
+}
+
+fn validate_definitions(
+  schemas: List(cbor.Value),
+  depth: Int,
+) -> Result(Nil, String) {
+  list.try_each(schemas, fn(schema) {
+    validate_definition_at(schema, depth + 1)
+  })
 }
 
 fn validate_value(
@@ -141,13 +198,25 @@ fn validate_choice(
 ) -> Result(Nil, SchemaError) {
   case options {
     [] -> Error(InvalidSchema("choice must contain at least one option"))
-    _ -> {
-      let matches =
-        list.any(options, fn(option) {
-          validate_value(option, argument, path, depth + 1) == Ok(Nil)
-        })
-      require(path, "choice", matches)
-    }
+    _ -> try_validate_choice(options, argument, path, depth)
+  }
+}
+
+fn try_validate_choice(
+  options: List(cbor.Value),
+  argument: cbor.Value,
+  path: String,
+  depth: Int,
+) -> Result(Nil, SchemaError) {
+  case options {
+    [] -> Error(ArgumentMismatch(path:, expected: "choice"))
+    [option, ..rest] ->
+      case validate_value(option, argument, path, depth + 1) {
+        Ok(Nil) -> Ok(Nil)
+        Error(ArgumentMismatch(..)) ->
+          try_validate_choice(rest, argument, path, depth)
+        Error(error) -> Error(error)
+      }
   }
 }
 

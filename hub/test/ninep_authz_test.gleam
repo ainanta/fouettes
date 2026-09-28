@@ -166,9 +166,9 @@ pub fn read_when_client_ignores_write_only_mode_returns_eperm_test() {
     let written =
       connection.handle_request(
         read.state,
-        wire.Write(tag: 6, fid: 2, offset: 0, data: <<0xA0>>),
+        wire.Write(tag: 6, fid: 2, offset: 0, data: <<"{}">>),
       )
-    assert written.response == wire.WriteReply(tag: 6, count: 1)
+    assert written.response == wire.WriteReply(tag: 6, count: 2)
   })
 }
 
@@ -213,7 +213,7 @@ pub fn write_when_offset_is_nonzero_returns_einval_test() {
     let written =
       connection.handle_request(
         walked.state,
-        wire.Write(tag: 4, fid: 2, offset: 1, data: <<0xA0>>),
+        wire.Write(tag: 4, fid: 2, offset: 1, data: <<"{}">>),
       )
     assert written.response == wire.ErrorReply(tag: 4, errno: 22)
   })

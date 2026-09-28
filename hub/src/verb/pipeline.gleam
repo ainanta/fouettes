@@ -6,6 +6,7 @@
 
 import authz/identity.{type Identity}
 import authz/view.{type View}
+import bridge
 import cbor
 import gleam/bit_array
 import gleam/list
@@ -64,7 +65,8 @@ pub type Dependencies {
 }
 
 /// Summary: successful asynchronous acceptance after channel handoff.
-/// 通道交接成功后的异步受理结果。
+/// body_size is the original external JSON size or internal CBOR size.
+/// 通道交接成功后的异步受理结果；body_size 为原始外部 JSON 或内部 CBOR 字节数。
 pub type Accepted {
   Accepted(intent: intent.Intent, before_image: BitArray, body_size: Int)
 }
@@ -80,6 +82,7 @@ pub type PipelineError {
   ProjectionFailed(error: projection.ProjectionError)
   VerbNotApplicable(verb: String, applies_to: String)
   ArgumentsMalformed(error: cbor.CborError)
+  BridgeFailed(error: bridge.BridgeError)
   ArgumentsRejected(error: schema.SchemaError)
   ConditionsUnavailable(error: projection.ProjectionError)
   PreconditionMalformed(error: precondition.ParseError)
@@ -96,6 +99,11 @@ pub type PipelineError {
 
 type Route {
   Route(target: String, node_name: String, verb: String)
+}
+
+type BodyEncoding {
+  Json
+  Cbor
 }
 
 /// Summary: production dependencies with the target-lock check inside the
@@ -130,8 +138,11 @@ pub fn dependencies_with_sender(sender: agent_channel.Sender) -> Dependencies {
   Dependencies(..default_dependencies(), sender:)
 }
 
-/// Summary: executes the seven Twrite stages in their semantic order.
-/// 按语义顺序执行 Twrite 的七个阶段。
+/// Summary: executes the external JSON Twrite stages in their semantic order.
+/// 按语义顺序执行外部 JSON Twrite 的各个阶段。
+/// Params: request.body is one complete JSON value; registry schema typing produces
+/// the CBOR bytes used by every later stage. request.body 为一个完整 JSON 值；
+/// 注册表 schema 定型产生后续所有阶段使用的 CBOR 字节。
 /// Returns: Accepted only after durable commit, Intent encoding and channel handoff.
 /// 仅在持久化提交、Intent 编码与通道交接成功后返回 Accepted。
 /// Errors: any earlier failure prevents every later side effect; no agent result is awaited.
@@ -152,12 +163,16 @@ pub fn execute(
       )
       case goal_approval.goal_id_from_path(request.path) {
         option.Some(goal_id) -> {
+          use body <- result.try(
+            bridge.encode(body: request.body, schema_bytes: <<0xA0>>)
+            |> result.map_error(BridgeFailed),
+          )
           use accepted <- result.try(
             goal_approval.execute(
               store,
               goal_id,
               request.connection_identity,
-              request.body,
+              body,
               goal_approval.dependencies(
                 dependencies.sender,
                 node_identity.next_fencing_token_in_transaction,
@@ -168,7 +183,7 @@ pub fn execute(
           Ok(Accepted(
             intent: accepted.intent,
             before_image: <<0xa0>>,
-            body_size: accepted.body_size,
+            body_size:,
           ))
         }
         option.None ->
@@ -177,6 +192,7 @@ pub fn execute(
             services,
             request.path,
             request.body,
+            Json,
             dependencies,
             identity.name(request.connection_identity),
             identity.fingerprint(request.connection_identity),
@@ -188,10 +204,11 @@ pub fn execute(
 
 /// Summary: executes the ordinary registered-verb pipeline for a trusted Hub-internal goal.
 /// 为受信 Hub 内部 Goal 执行普通注册动词管道。
-/// Invariants: external view authorization is replaced by the internal caller boundary;
+/// Invariants: body is deterministic CBOR and never enters the JSON bridge; external view
+/// authorization is replaced by the internal caller boundary;
 /// registry, schema, preconditions, target locks, budget, journal and transport are unchanged.
-/// 不变量：外部视图鉴权由内部调用边界替代；注册表、schema、前置条件、目标锁、预算、
-/// journal 与传输保持原有语义。
+/// 不变量：body 为确定性 CBOR，绝不进入 JSON 桥；外部视图鉴权由内部调用边界替代；
+/// 注册表、schema、前置条件、目标锁、预算、journal 与传输保持原有语义。
 pub fn execute_internal(
   store store: Store,
   services services: projection.ServiceSource,
@@ -212,6 +229,7 @@ pub fn execute_internal(
             services,
             path,
             body,
+            Cbor,
             dependencies,
             actor,
             actor,
@@ -225,10 +243,12 @@ fn execute_service(
   services: projection.ServiceSource,
   path: String,
   body: BitArray,
+  encoding: BodyEncoding,
   dependencies: Dependencies,
   actor_name: String,
   actor_fingerprint: String,
 ) -> Result(Accepted, PipelineError) {
+  let body_size = bit_array.byte_size(body)
   use route <- result.try(parse_route(path))
   use registered <- result.try(
     registry.lookup(store:, name: route.verb)
@@ -239,6 +259,12 @@ fn execute_service(
     |> result.map_error(ProjectionFailed),
   )
   use _ <- result.try(require_applicable(registered))
+  use body <- result.try(case encoding {
+    Json ->
+      bridge.encode(body:, schema_bytes: registered.request_schema)
+      |> result.map_error(BridgeFailed)
+    Cbor -> Ok(body)
+  })
   use arguments <- result.try(
     cbor.decode(body) |> result.map_error(ArgumentsMalformed),
   )
@@ -315,11 +341,7 @@ fn execute_service(
         Error(error) -> Error(BudgetFailed(error:))
       }
   })
-  Ok(Accepted(
-    intent: work_order,
-    before_image:,
-    body_size: bit_array.byte_size(body),
-  ))
+  Ok(Accepted(intent: work_order, before_image:, body_size:))
 }
 
 fn live_conditions(

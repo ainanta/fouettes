@@ -63,11 +63,7 @@ pub fn approval_when_operations_key_writes_ctl_resumes_once_and_completes_test()
 
     let development = assigned(identity.Development, "development")
     let development_request =
-      request(
-        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-        development,
-        cbor.encode(cbor.Map([])),
-      )
+      request("01ARZ3NDEKTSV4RRFFQ69G5FAV", development, <<"{}">>)
     let assert Error(pipeline.AuthorizationFailed(view.NotVisible)) =
       pipeline.execute(
         store:,
@@ -81,14 +77,11 @@ pub fn approval_when_operations_key_writes_ctl_resumes_once_and_completes_test()
       pipeline.execute(
         store:,
         services: projection.list_services,
-        request: request(
-          "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-          operations,
-          cbor.encode(cbor.Map([])),
-        ),
+        request: request("01ARZ3NDEKTSV4RRFFQ69G5FAV", operations, <<"{}">>),
         dependencies: pipeline.default_dependencies(),
       )
     assert accepted.intent.goal_id == "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    assert accepted.body_size == 2
     assert accepted.intent.deadline == 4_000_000_000_000
     assert accepted.intent.fencing_token > 1
     assert stored_epoch(store, "web") == accepted.intent.fencing_token
@@ -110,11 +103,7 @@ pub fn approval_when_operations_key_writes_ctl_resumes_once_and_completes_test()
       pipeline.execute(
         store:,
         services: projection.list_services,
-        request: request(
-          "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-          operations,
-          cbor.encode(cbor.Map([])),
-        ),
+        request: request("01ARZ3NDEKTSV4RRFFQ69G5FAV", operations, <<"{}">>),
         dependencies: pipeline.default_dependencies(),
       )
     assert replayed.intent.intent_id == accepted.intent.intent_id

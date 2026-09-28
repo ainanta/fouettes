@@ -357,6 +357,31 @@ Agent 以既有 `failure` 响应的 `human_approval_required` 稳定错误码打
 - 9P 线上 body = CBOR；**审计 hash 基于 CBOR 字节**。
 - 三层保证：约束解码保语法、schema 校验保语义、**qid 不存在保业务**（防止工具选择幻觉的主要手段）。
 
+**桥接边界与定型规则**：外部 ctl Twrite 的 body 是一个完整 UTF-8 JSON 值；Hub 在视图鉴权和注册表查询后，以该动词的 `request_schema` 完成定型并直接编码为确定性 CBOR。Goal 内部 planner、`execute_internal`、Intent 与 journal 不接收 JSON。`Rwrite(count)` 统计客户端提交的原始 JSON 字节数，Intent `args` 保存转换后的 CBOR；approve-rollback 的 schema 是封闭空 map，因此外部写 `{}`、内部保存 `a0`。
+
+JSON object 在任意嵌套层级都按**解码后的键字符串**拒绝重复键，包括 `"a"` 与 `"\u0061"` 的冲突。数字先保留原始 token，再按下表定型；整数判定不经过 f64，避免大整数先舍入再进入账本。所有浮点结果必须是有限 f64，NaN、Infinity 与溢出均拒绝。
+
+| schema 类型 | 接受的 JSON 输入与 CBOR 结果 | 拒绝边界 |
+| --- | --- | --- |
+| `any` | null/bool/text/array/object 原样递归；无小数/指数的 number 定型为 CBOR int，其余定型为 float | 整数超出 CBOR int 范围、浮点非有限、重复键 |
+| `uint` | 数学值为整数的 number（含 `1.0`、`1e3`），范围为 `0..=2^64-1`，编码 major type 0 | 负数、小数、越界、非 number |
+| `int` | 数学值为整数的 number，范围为 `-2^64..=2^64-1`，按符号编码 major type 0/1；`-0` 归一为 0 | 小数、越界、非 number |
+| `number` | 无小数/指数的 number 定型为 int，其余定型为有限 f64 float | int 越界、float 非有限、非 number |
+| `float` | 任意可表示为有限 f64 的 number，整数写法也转为 float | 非有限、非 number |
+| `text` | JSON string → UTF-8 text | 其他类型；不隐式转换 bytes |
+| `bytes` | 恰好一个字段的 `{"$bytes":"<hex>"}`，hex 为偶数个十六进制数字，大小写均可 | 普通 string、额外字段、奇数长度、非 hex |
+| `bool` | `true` / `false` | 其他类型 |
+| `null` | `null` | 其他类型 |
+| 封闭 record map | JSON object；每个 schema 字段必须出现且只出现一次，字段值递归定型 | 缺字段、`additionalProperties` 未定义字段、非文本 schema 键 |
+| tuple（CBOR array schema） | JSON array，长度完全相同，按下标递归定型 | 长度不符或任一元素不符 |
+| `{"array": schema}` | 任意长度 JSON array，所有元素按同一 schema 定型 | 非 array 或任一元素不符 |
+| `{"choice":[...]}` | 按 schema 声明顺序取第一个可成功定型的选项 | 空 choice 为非法 schema；全部不匹配则拒绝 |
+| `{"const": value}` 及其他字面量 | JSON 值按字面量类型定型后必须完全相等；整数字面量接受 `1.0` 等等价写法 | tag、undefined、simple、非文本键 map 等无 JSON 表示的字面量，以及值不相等 |
+
+schema 在参数定型或匹配前独立递归校验全部分支；未被输入选中的空 choice、非文本 record 键等非法结构同样拒绝，不得借后续 `any` 分支隐藏。
+
+桥接不生成规范 JSON，也不经过 JCS；对象键序、空白和等价整数写法不会进入 CBOR 字节。审计 `args`/`result` hash 固定为对相应确定性 CBOR 字节计算的 **SHA-256**，存储 32 字节原始 digest，十六进制仅用于展示；具体审计列由 P41 落表。
+
 ### 7.5 预算五件套
 
 `max-actions / max-replans / deadline / replan-cooldown / plan-commit-window`。后两项防止 planning churn，单位为**步**；默认值由 playbook 声明、goal 只能收窄。框架运行时强制执行，不暴露为可选参数。

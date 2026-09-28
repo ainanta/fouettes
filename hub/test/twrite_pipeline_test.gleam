@@ -66,7 +66,7 @@ pub fn execute_when_body_exceeds_limit_rejects_before_authorization_test() {
 pub fn execute_when_view_denies_write_rejects_before_dispatch_test() {
   with_store(fn(store) {
     reset_trace()
-    let result = execute(store, "/sys/status", <<0xA0>>, default_dependencies())
+    let result = execute(store, "/sys/status", <<"{}">>, default_dependencies())
     assert result == Error(pipeline.AuthorizationFailed(view.OperationDenied))
     assert call_trace() == []
     assert sent_messages() == []
@@ -77,7 +77,7 @@ pub fn execute_when_verb_is_unregistered_rejects_before_lock_test() {
   with_store(fn(store) {
     reset_trace()
     let result =
-      execute(store, "/svc/web/ctl/missing", <<0xA0>>, default_dependencies())
+      execute(store, "/svc/web/ctl/missing", <<"{}">>, default_dependencies())
     assert result
       == Error(pipeline.RegistryFailed(registry.VerbNotFound("missing")))
     assert call_trace() == []
@@ -91,11 +91,10 @@ pub fn execute_when_arguments_violate_schema_rejects_before_conditions_test() {
     let schema_bytes =
       cbor.encode(cbor.Map([#(cbor.Text("value"), cbor.Text("uint"))]))
     register_verb(store, "svc.deploy", schema_bytes, "true")
-    let args =
-      cbor.encode(cbor.Map([#(cbor.Text("value"), cbor.Text("wrong"))]))
+    let args = <<"{\"value\":\"wrong\"}">>
     let result =
       execute(store, "/svc/web/ctl/svc.deploy", args, default_dependencies())
-    let assert Error(pipeline.ArgumentsRejected(_)) = result
+    let assert Error(pipeline.BridgeFailed(_)) = result
     assert call_trace() == []
     assert sent_messages() == []
   })
@@ -106,7 +105,7 @@ pub fn execute_when_precondition_is_false_rejects_before_lock_test() {
     reset_trace()
     register_verb(store, "svc.stop", <<0xA0>>, "false")
     let result =
-      execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, default_dependencies())
+      execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, default_dependencies())
     assert result == Error(pipeline.PreconditionFailed(expression: "false"))
     assert call_trace() == ["conditions"]
     assert sent_messages() == []
@@ -119,7 +118,7 @@ pub fn execute_when_target_is_locked_rejects_before_journal_test() {
     register_verb(store, "svc.stop", <<0xA0>>, "true")
     goal_fixtures.ensure(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
     let result =
-      execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, default_dependencies())
+      execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, default_dependencies())
     assert result
       == Error(pipeline.TargetLockFailed(target_lock.TargetBusy("/svc/web")))
     assert call_trace() == ["conditions", "context", "journal"]
@@ -143,7 +142,7 @@ pub fn execute_when_journal_commit_fails_produces_no_agent_traffic_test() {
         record_stage("journal")
         Error(journal.SqlError(failure))
       })
-    let result = execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
+    let result = execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, dependencies)
     assert result == Error(pipeline.JournalFailed(journal.SqlError(failure)))
     assert call_trace() == ["conditions", "context", "journal"]
     assert journal_count(store) == 0
@@ -157,9 +156,9 @@ pub fn execute_when_real_journal_insert_conflicts_does_not_send_twice_test() {
     register_verb(store, "svc.stop", <<0xA0>>, "true")
     let dependencies = default_dependencies()
     let assert Ok(_) =
-      execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
+      execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, dependencies)
     let assert Error(pipeline.JournalFailed(_)) =
-      execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
+      execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, dependencies)
     assert list.length(sent_messages()) == 1
     assert journal_count(store) == 1
     let assert Ok(version) =
@@ -181,7 +180,7 @@ pub fn execute_when_intent_encoding_fails_after_journal_stub_does_not_send_test(
           Ok(Nil)
         },
       )
-    let result = execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
+    let result = execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, dependencies)
     let assert Error(pipeline.IntentEncodingFailed(intent.InvalidField(
       "intent_id",
     ))) = result
@@ -199,7 +198,7 @@ pub fn execute_when_send_fails_returns_error_after_durable_journal_test() {
         record_stage("send")
         Error(agent_channel.ChannelUnavailable("injected send failure"))
       })
-    let result = execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
+    let result = execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, dependencies)
     assert result
       == Error(
         pipeline.SendFailed(agent_channel.ChannelUnavailable(
@@ -232,7 +231,7 @@ pub fn execute_when_goal_send_fails_settles_dispatch_reservation_test() {
           Error(agent_channel.ChannelUnavailable("injected goal send failure"))
         },
       )
-    let result = execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
+    let result = execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, dependencies)
     assert result
       == Error(
         pipeline.SendFailed(agent_channel.ChannelUnavailable(
@@ -267,7 +266,7 @@ pub fn execute_when_goal_action_limit_is_full_marks_compensation_without_second_
           idempotency_key: "goal-action-one",
         )
       })
-    let assert Ok(_) = execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, first)
+    let assert Ok(_) = execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, first)
     let second =
       pipeline.Dependencies(..default_dependencies(), context: fn(_, _) {
         runtime.IntentContext(
@@ -277,7 +276,7 @@ pub fn execute_when_goal_action_limit_is_full_marks_compensation_without_second_
           idempotency_key: "goal-action-two",
         )
       })
-    let result = execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, second)
+    let result = execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, second)
     assert result == Error(pipeline.BudgetExceeded(budget.MaxActions))
     assert journal_count(store) == 1
     assert list.length(sent_messages()) == 1
@@ -300,9 +299,9 @@ pub fn execute_when_all_stages_pass_persists_before_sending_test() {
       "service_exists(\"web\") && state_equals(\"/svc/web\", \"running\") && node_online(\"node-a\")",
     )
     let assert Ok(accepted) =
-      execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, default_dependencies())
+      execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, default_dependencies())
     assert call_trace() == ["conditions", "context", "journal", "send"]
-    assert accepted.body_size == 1
+    assert accepted.body_size == 2
     assert accepted.intent.verb == "svc.stop"
     assert accepted.intent.target == "/svc/web"
     assert accepted.intent.args == <<0xA0>>
@@ -324,12 +323,64 @@ pub fn execute_when_all_stages_pass_persists_before_sending_test() {
   })
 }
 
+pub fn execute_when_external_json_is_typed_stores_canonical_cbor_test() {
+  with_store(fn(store) {
+    reset_trace()
+    register_verb(
+      store,
+      "svc.deploy",
+      cbor.encode(
+        cbor.Map([
+          #(cbor.Text("count"), cbor.Text("uint")),
+          #(cbor.Text("name"), cbor.Text("text")),
+        ]),
+      ),
+      "true",
+    )
+    let body = <<"{\"name\":\"web\",\"count\":1.0}">>
+    let assert Ok(accepted) =
+      execute(store, "/svc/web/ctl/svc.deploy", body, default_dependencies())
+    let expected =
+      cbor.encode(
+        cbor.Map([
+          #(cbor.Text("name"), cbor.Text("web")),
+          #(cbor.Text("count"), cbor.Uint(1)),
+        ]),
+      )
+    assert accepted.body_size == bit_array.byte_size(body)
+    assert accepted.intent.args == expected
+    assert bit_array.base16_encode(expected)
+      == "A2646E616D656377656265636F756E7401"
+    let assert [encoded] = sent_messages()
+    let assert Ok(decoded) = intent.decode(encoded)
+    assert decoded.args == expected
+  })
+}
+
+pub fn execute_when_internal_goal_receives_cbor_bypasses_json_bridge_test() {
+  with_store(fn(store) {
+    reset_trace()
+    register_verb(store, "svc.stop", <<0xA0>>, "true")
+    let assert Ok(accepted) =
+      pipeline.execute_internal(
+        store:,
+        services:,
+        path: "/svc/web/ctl/svc.stop",
+        body: <<0xA0>>,
+        actor: "planner",
+        dependencies: default_dependencies(),
+      )
+    assert accepted.body_size == 1
+    assert accepted.intent.args == <<0xA0>>
+  })
+}
+
 pub fn execute_when_registered_verb_touches_data_marks_outbound_intent_test() {
   with_store(fn(store) {
     reset_trace()
     register_data_verb(store, "db.write", <<0xA0>>, "true")
     let assert Ok(accepted) =
-      execute(store, "/svc/web/ctl/db.write", <<0xA0>>, default_dependencies())
+      execute(store, "/svc/web/ctl/db.write", <<"{}">>, default_dependencies())
     assert accepted.intent.touches_data == True
     let assert [encoded] = sent_messages()
     let assert Ok(decoded) = intent.decode(encoded)
@@ -349,7 +400,7 @@ pub fn execute_when_identity_layer_allocates_strictly_increasing_tokens_test() {
         fencing_token: node_identity.next_fencing_token,
       )
     let assert Ok(accepted) =
-      execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
+      execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, dependencies)
     assert accepted.intent.fencing_token == 3
     let second_dependencies =
       pipeline.Dependencies(..dependencies, context: fn(_, _) {
@@ -359,7 +410,7 @@ pub fn execute_when_identity_layer_allocates_strictly_increasing_tokens_test() {
         )
       })
     let assert Ok(next) =
-      execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, second_dependencies)
+      execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, second_dependencies)
     assert next.intent.fencing_token == 4
     let encoded = sent_messages()
     assert list.length(encoded) == 2
@@ -379,7 +430,7 @@ pub fn execute_when_lease_is_expired_fences_and_does_not_journal_test() {
         ..default_dependencies(),
         fencing_token: node_identity.next_fencing_token,
       )
-    let result = execute(store, "/svc/web/ctl/svc.stop", <<0xA0>>, dependencies)
+    let result = execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, dependencies)
     assert result
       == Error(pipeline.FencingFailed(node_identity.NodeUnavailable("web")))
     let assert Ok(3) = node_identity.allocate_epoch(store:, name: "web")
@@ -392,9 +443,9 @@ pub fn execute_when_lease_is_expired_fences_and_does_not_journal_test() {
 pub fn execute_when_body_is_exactly_64_kib_accepts_test() {
   with_store(fn(store) {
     reset_trace()
-    register_verb(store, "svc.deploy", cbor.encode(cbor.Text("bytes")), "true")
-    let payload = bit_array.from_string(string.repeat("x", 65_533))
-    let body = <<0x59, 65_533:big-size(16), payload:bits>>
+    register_verb(store, "svc.deploy", cbor.encode(cbor.Text("text")), "true")
+    let payload = bit_array.from_string(string.repeat("x", 65_534))
+    let body = <<34, payload:bits, 34>>
     let assert Ok(accepted) =
       execute(store, "/svc/web/ctl/svc.deploy", body, default_dependencies())
     assert accepted.body_size == 65_536

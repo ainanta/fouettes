@@ -685,7 +685,9 @@ fn pipeline_errno(error: pipeline.PipelineError) -> Int {
     pipeline.RegistryFailed(registry.LookupSqlError(..)) -> e_io
     pipeline.ProjectionFailed(error:) -> projection_errno(error)
     pipeline.VerbNotApplicable(..) -> e_inval
-    pipeline.ArgumentsMalformed(..) | pipeline.ArgumentsRejected(..) -> e_inval
+    pipeline.ArgumentsMalformed(..)
+    | pipeline.BridgeFailed(..)
+    | pipeline.ArgumentsRejected(..) -> e_inval
     pipeline.ConditionsUnavailable(..) -> e_io
     pipeline.PreconditionMalformed(..) -> e_inval
     pipeline.PreconditionFailed(..) -> e_perm

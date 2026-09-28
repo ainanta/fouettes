@@ -319,9 +319,9 @@ class AgentIntentTest(unittest.TestCase):
         )
         connection.sendall(request(110, 3, body))
         self.assertEqual(read_frame(connection)[0], 111)
-        connection.sendall(request(118, 4, u32(8) + u64(0) + u32(1) + b"\xa0"))
+        connection.sendall(request(118, 4, u32(8) + u64(0) + u32(2) + b"{}"))
         response = read_frame(connection)
-        self.assertEqual(response, bytes([119]) + u16(4) + u32(1))
+        self.assertEqual(response, bytes([119]) + u16(4) + u32(2))
 
     def test_intent_when_twrite_is_accepted_reaches_agent_and_returns_ack_then_result(
         self,

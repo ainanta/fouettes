@@ -83,3 +83,15 @@ pub fn validate_when_schema_is_malformed_or_unknown_rejects_test() {
     )
     == Error(schema.InvalidSchema("record field names must be text"))
 }
+
+pub fn validate_when_choice_hides_invalid_branch_rejects_before_any_matches_test() {
+  let empty_choice = cbor.Map([#(cbor.Text("choice"), cbor.Array([]))])
+  let schema_bytes =
+    cbor.encode(
+      cbor.Map([
+        #(cbor.Text("choice"), cbor.Array([empty_choice, cbor.Text("any")])),
+      ]),
+    )
+  assert schema.validate(schema_bytes:, argument: cbor.Null)
+    == Error(schema.InvalidSchema("choice must contain at least one option"))
+}
