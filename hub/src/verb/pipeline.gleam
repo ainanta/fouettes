@@ -164,7 +164,10 @@ pub fn execute(
       case goal_approval.goal_id_from_path(request.path) {
         option.Some(goal_id) -> {
           use body <- result.try(
-            bridge.encode(body: request.body, schema_bytes: <<0xA0>>)
+            bridge.encode(
+              body: request.body,
+              schema_bytes: goal_approval.request_schema(),
+            )
             |> result.map_error(BridgeFailed),
           )
           use accepted <- result.try(

@@ -21,7 +21,7 @@ pub fn static_projection_when_empty_lists_only_reserved_skeleton_test() {
   with_store(fn(store) {
     let assert Ok(root) = projection.read_directory(store:, path: "/")
     assert list.map(root, fn(child) { child.name })
-      == ["goal", "node", "svc", "sys"]
+      == ["goal", "intent", "node", "svc", "sys"]
     let assert Ok(goals) = projection.read_directory(store:, path: "/goal")
     assert list.map(goals, fn(child) { child.name }) == ["new"]
     assert list.all(goals, fn(child) { child.entry.kind == projection.File })

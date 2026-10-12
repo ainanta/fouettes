@@ -106,19 +106,36 @@ fn record_in_transaction(
   use _ <- result.try(require_response_node(work_order, node_name))
   case response {
     intent.ResponseAck(_) -> Ok(Nil)
-    intent.ResponseRejected(intent_id, _) -> {
-      use _ <- result.try(
-        budget_store.settle_in_transaction(
-          store,
-          intent_id,
-          work_order.goal_id,
-          budget.Rejected,
-          received_at,
-        )
-        |> result.map_error(BudgetFailed),
-      )
-      orchestration_store.mark_rejected(store, intent_id, received_at)
-      |> result.map_error(SqlError)
+    intent.ResponseRejected(intent_id, reason) -> {
+      use existing <- result.try(load_terminal(conn, intent_id))
+      case existing {
+        // NOTE: a terminal response is immutable; a late rejection is ignored without
+        // changing accounting, audit or projected event order. 终态响应不可变；迟到拒收直接忽略，
+        // 不改变账务、审计或投影事件顺序。
+        Some(_) -> Ok(Nil)
+        None -> {
+          use _ <- result.try(
+            budget_store.settle_in_transaction(
+              store,
+              intent_id,
+              work_order.goal_id,
+              budget.Rejected,
+              received_at,
+            )
+            |> result.map_error(BudgetFailed),
+          )
+          use _ <- result.try(record_rejection_audit(
+            store,
+            work_order,
+            journal,
+            actor,
+            occurred_at,
+            reason,
+          ))
+          orchestration_store.mark_rejected(store, intent_id, received_at)
+          |> result.map_error(SqlError)
+        }
+      }
     }
     intent.ResponseResult(_, result) ->
       record_terminal(
@@ -227,6 +244,58 @@ fn record_terminal(
             reason,
           )
         _ -> Ok(Nil)
+      }
+    }
+  }
+}
+
+fn record_rejection_audit(
+  store: Store,
+  work_order: intent.Intent,
+  journal: JournalRow,
+  actor: String,
+  occurred_at: String,
+  reason: String,
+) -> Result(Nil, ResponseError) {
+  let detail =
+    cbor.encode(
+      cbor.Map([
+        #(cbor.Text("goal_id"), cbor.Text(work_order.goal_id)),
+        #(cbor.Text("intent_id"), cbor.Bytes(work_order.intent_id)),
+        #(cbor.Text("reason"), cbor.Text(reason)),
+      ]),
+    )
+  use existing <- result.try(
+    sqlight.query(
+      "SELECT count(*) FROM audit WHERE action = 'intent.rejected' AND detail = ?",
+      on: connection.connection(store),
+      with: [sqlight.blob(detail)],
+      expecting: decode.at([0], decode.int),
+    )
+    |> result.map_error(SqlError),
+  )
+  case existing {
+    [count] if count > 0 -> Ok(Nil)
+    _ -> {
+      use hash <- result.try(
+        qid.hash_path(journal.path) |> result.map_error(InvalidAuditPath),
+      )
+      let entry =
+        audit.Entry(
+          occurred_at:,
+          actor:,
+          action: "intent.rejected",
+          path: journal.path,
+          qid_path: qid.path_hash_to_signed(hash),
+          detail:,
+        )
+      case work_order.goal_id {
+        "" ->
+          audit.insert(store:, entry:)
+          |> result.map_error(SqlError)
+        goal_id ->
+          audit.insert_for_goal(store:, entry:, goal_id:, severity: audit.Info)
+          |> result.map_error(map_audit_error)
       }
     }
   }
@@ -569,9 +638,15 @@ pub fn encode_goal_status(
       }
     None -> #(current_state, False, False, cbor.Null)
   }
+  let approval_intent_id = case gate {
+    Some(approval.Gate(original_intent_id:, ..)) ->
+      cbor.Bytes(original_intent_id)
+    None -> cbor.Null
+  }
   cbor.encode(
     cbor.Map([
       #(cbor.Text("approval_deadline"), deadline),
+      #(cbor.Text("approval_intent_id"), approval_intent_id),
       #(cbor.Text("awaiting_approval"), cbor.Bool(awaiting_approval)),
       #(
         cbor.Text("details"),

@@ -46,6 +46,7 @@ pub type ApprovalError {
   JournalError(error: journal.JournalError)
   InvalidQid(error: qid.QidError)
   NotAwaiting
+  OriginalChanged
   AutomationBlocked
   DeadlineExceeded
   InvalidContinuation
@@ -277,7 +278,9 @@ pub fn load_intent(
 /// Summary: atomically approves one awaiting goal and journals exactly one continuation.
 /// 原子批准一个等待中的 goal，并恰好记录一个续作。
 /// Params: actor is the authenticated public certificate fingerprint; all time values are injected.
+/// expected_original, when present, must equal the gate re-read inside this transaction.
 /// actor 为已认证公开证书指纹；所有时间值均由调用方注入。
+/// expected_original 若存在，必须等于本事务内重读的闸门 original。
 /// Invariants: BEGIN IMMEDIATE serializes goal transitions; expired approval commits failed-unresolved;
 /// an approved retry returns the original continuation without another token, journal or audit row.
 /// Token allocation and continuation construction run only for a live awaiting gate.
@@ -289,6 +292,7 @@ pub fn load_intent(
 pub fn approve(
   store: Store,
   goal_id: String,
+  expected_original: Option(BitArray),
   continuation: fn(Int) -> intent.Intent,
   fencing_token: node_identity.TokenSource,
   node_name: String,
@@ -303,6 +307,7 @@ pub fn approve(
     approve_in_transaction(
       store,
       goal_id,
+      expected_original,
       continuation,
       fencing_token,
       node_name,
@@ -335,6 +340,7 @@ pub fn approve(
 fn approve_in_transaction(
   store: Store,
   goal_id: String,
+  expected_original: Option(BitArray),
   continuation: fn(Int) -> intent.Intent,
   fencing_token: node_identity.TokenSource,
   node_name: String,
@@ -353,6 +359,7 @@ fn approve_in_transaction(
       }
     }),
   )
+  use _ <- result.try(require_expected_original(gate, expected_original))
   case gate.status {
     Approved -> {
       use continuation_id <- result.try(option.to_result(
@@ -437,6 +444,17 @@ fn approve_in_transaction(
       )
       Ok(continuation)
     }
+  }
+}
+
+fn require_expected_original(
+  gate: Gate,
+  expected: Option(BitArray),
+) -> Result(Nil, ApprovalError) {
+  case expected {
+    Some(identifier) if identifier != gate.original_intent_id ->
+      Error(OriginalChanged)
+    _ -> Ok(Nil)
   }
 }
 

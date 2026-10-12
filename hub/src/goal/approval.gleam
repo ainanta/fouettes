@@ -77,11 +77,31 @@ pub fn goal_id_from_path(path: String) -> option.Option(String) {
   }
 }
 
+/// Summary: external approval schema with an optional stale-guard Intent identifier.
+/// 外部批准 schema，可带防闸门换代的 Intent 标识。
+/// Invariants: `{}` remains valid for existing callers; the guarded form is a closed map.
+/// 不变量：`{}` 继续兼容既有调用方；带保护形式是封闭 map。
+pub fn request_schema() -> BitArray {
+  cbor.encode(
+    cbor.Map([
+      #(
+        cbor.Text("choice"),
+        cbor.Array([
+          cbor.Map([]),
+          cbor.Map([
+            #(cbor.Text("expected_intent_id"), cbor.Text("bytes")),
+          ]),
+        ]),
+      ),
+    ]),
+  )
+}
+
 /// Summary: authorizes an operations or emergency key, persists one continuation and dispatches it.
 /// 鉴权运维或紧急密钥，持久化一个续作并分发。
-/// Invariants: only an empty CBOR map is accepted; emergency approval uses emergency audit;
+/// Invariants: an optional expected original is rechecked in the approval transaction;
 /// repeated approval reuses the durable continuation and no Agent result is awaited.
-/// 仅接受空 CBOR map；紧急批准使用 emergency 审计；重复批准复用持久续作且不等待 Agent 结果。
+/// 可选 expected original 在批准事务内复核；重复批准复用持久续作且不等待 Agent 结果。
 pub fn execute(
   store: Store,
   goal_id: String,
@@ -90,7 +110,7 @@ pub fn execute(
   dependencies: Dependencies,
 ) -> Result(Accepted, ApprovalError) {
   use _ <- result.try(require_authorized(actor))
-  use _ <- result.try(require_empty_body(body))
+  use expected_original <- result.try(parse_expected_original(body))
   use gate <- result.try(
     approval_store.get(store, goal_id)
     |> result.map_error(fn(error) { StoreError(approval_store.SqlError(error)) })
@@ -126,6 +146,7 @@ pub fn execute(
       approval_store.approve(
         store,
         goal_id,
+        expected_original,
         continuation,
         dependencies.fencing_token,
         node_name,
@@ -204,9 +225,17 @@ fn require_authorized(actor: Identity) -> Result(Nil, ApprovalError) {
   }
 }
 
-fn require_empty_body(body: BitArray) -> Result(Nil, ApprovalError) {
+fn parse_expected_original(
+  body: BitArray,
+) -> Result(option.Option(BitArray), ApprovalError) {
   case cbor.decode(body) {
-    Ok(cbor.Map([])) -> Ok(Nil)
+    Ok(cbor.Map([])) -> Ok(None)
+    Ok(cbor.Map([
+      #(
+        cbor.Text("expected_intent_id"),
+        cbor.Bytes(<<identifier:bytes-size(16)>>),
+      ),
+    ])) -> Ok(Some(identifier))
     _ -> Error(InvalidBody)
   }
 }

@@ -108,6 +108,85 @@ pub const EXECUTION_ERROR_VISIBLE_FIELDS: [&str; 2] = ["code", "message"];
 pub const EXECUTOR_HEALTH_VISIBLE_FIELDS: [&str; 4] =
     ["protocol_version", "type", "status", "message"];
 
+/// Summary: fields visible in a connection-local accepted-write receipt.
+/// 连接本地写受理回执中可见的字段。
+pub const WRITE_RECEIPT_VISIBLE_FIELDS: [&str; 3] = ["goal_id", "intent_id", "path"];
+
+/// Summary: fields visible in live Goal status, including the correlated approval Intent.
+/// 实时 Goal 状态中可见的字段，包括关联的批准 Intent。
+pub const GOAL_STATUS_VISIBLE_FIELDS: [&str; 7] = [
+    "approval_deadline",
+    "approval_intent_id",
+    "awaiting_approval",
+    "details",
+    "failed_unresolved",
+    "state",
+    "uncertain",
+];
+
+/// Summary: fields visible in a live Intent status projection.
+/// 实时 Intent 状态投影中可见的字段。
+pub const INTENT_STATUS_VISIBLE_FIELDS: [&str; 6] = [
+    "intent_id",
+    "goal_id",
+    "state",
+    "result",
+    "reason",
+    "received_at",
+];
+
+/// Summary: fields visible in one Intent lifecycle event.
+/// 一条 Intent 生命周期事件中可见的字段。
+pub const INTENT_EVENT_VISIBLE_FIELDS: [&str; 7] = [
+    "action",
+    "detail",
+    "intent_id",
+    "goal_id",
+    "occurred_at",
+    "sequence",
+    "status",
+];
+
+/// Summary: fields visible in MCP task creation, polling and notification payloads.
+/// MCP 任务创建、轮询与通知载荷中可见的字段。
+pub const MCP_TASK_VISIBLE_FIELDS: [&str; 12] = [
+    "resultType",
+    "taskId",
+    "status",
+    "statusMessage",
+    "createdAt",
+    "lastUpdatedAt",
+    "ttlMs",
+    "pollIntervalMs",
+    "inputRequests",
+    "result",
+    "error",
+    "_meta",
+];
+
+/// Summary: fields visible in the four fixed MCP tool results.
+/// 四个固定 MCP 工具结果中可见的字段。
+pub const MCP_TOOL_RESULT_VISIBLE_FIELDS: [&str; 10] = [
+    "path",
+    "entries",
+    "value",
+    "qid",
+    "mode",
+    "size",
+    "content",
+    "structuredContent",
+    "resultType",
+    "_meta",
+];
+
+/// Summary: fields visible in one MCP directory entry.
+/// 一个 MCP 目录项中可见的字段。
+pub const MCP_DIRECTORY_ENTRY_VISIBLE_FIELDS: [&str; 4] = ["name", "offset", "entryType", "qid"];
+
+/// Summary: cache hints visible in MCP result metadata.
+/// MCP 结果元数据中可见的缓存提示。
+pub const MCP_META_VISIBLE_FIELDS: [&str; 1] = ["ttlMs"];
+
 /// Summary: reports whether a field is visible for the named protocol object.
 /// 判断指定协议对象的字段是否可见。
 /// Invariants: unknown objects and fields are denied by default.
@@ -128,6 +207,14 @@ pub fn is_field_visible(object: &str, field: &str) -> bool {
         "executor_error" => EXECUTOR_ERROR_VISIBLE_FIELDS.contains(&field),
         "execution_error" => EXECUTION_ERROR_VISIBLE_FIELDS.contains(&field),
         "executor_health" => EXECUTOR_HEALTH_VISIBLE_FIELDS.contains(&field),
+        "write_receipt" => WRITE_RECEIPT_VISIBLE_FIELDS.contains(&field),
+        "goal_status" => GOAL_STATUS_VISIBLE_FIELDS.contains(&field),
+        "intent_status" => INTENT_STATUS_VISIBLE_FIELDS.contains(&field),
+        "intent_event" => INTENT_EVENT_VISIBLE_FIELDS.contains(&field),
+        "mcp_task" => MCP_TASK_VISIBLE_FIELDS.contains(&field),
+        "mcp_tool_result" => MCP_TOOL_RESULT_VISIBLE_FIELDS.contains(&field),
+        "mcp_directory_entry" => MCP_DIRECTORY_ENTRY_VISIBLE_FIELDS.contains(&field),
+        "mcp_meta" => MCP_META_VISIBLE_FIELDS.contains(&field),
         _ => false,
     }
 }
@@ -185,5 +272,29 @@ mod tests {
         }
         assert!(!is_field_visible("intent", "result"));
         assert!(!is_field_visible("intent_response", "goal_id"));
+    }
+
+    #[test]
+    fn bridge_fields_are_visible_but_unregistered_fields_are_denied() {
+        for (object, fields) in [
+            ("write_receipt", &WRITE_RECEIPT_VISIBLE_FIELDS[..]),
+            ("goal_status", &GOAL_STATUS_VISIBLE_FIELDS[..]),
+            ("intent_status", &INTENT_STATUS_VISIBLE_FIELDS[..]),
+            ("intent_event", &INTENT_EVENT_VISIBLE_FIELDS[..]),
+            ("mcp_task", &MCP_TASK_VISIBLE_FIELDS[..]),
+            ("mcp_tool_result", &MCP_TOOL_RESULT_VISIBLE_FIELDS[..]),
+            (
+                "mcp_directory_entry",
+                &MCP_DIRECTORY_ENTRY_VISIBLE_FIELDS[..],
+            ),
+            ("mcp_meta", &MCP_META_VISIBLE_FIELDS[..]),
+        ] {
+            for field in fields {
+                assert!(is_field_visible(object, field));
+            }
+            assert!(!is_field_visible(object, "session_id"));
+            assert!(!is_field_visible(object, "private_key"));
+        }
+        assert!(!is_field_visible("mcp_meta", "status"));
     }
 }

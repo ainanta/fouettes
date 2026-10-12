@@ -5,6 +5,7 @@
 //// resolution or read executes a fresh SQL query. 不在调用之间保留目录项；
 //// 每次注册表解析或读取都执行新的 SQL 查询。
 
+import cbor
 import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/list
@@ -18,6 +19,7 @@ import store/approval
 import store/audit
 import store/connection.{type Store}
 import store/goal as goal_store
+import store/intent_projection
 import store/qid_versions
 import store/response
 
@@ -51,6 +53,7 @@ pub type ProjectionError {
   SqlError(error: sqlight.Error)
   QidError(error: qid.QidError)
   VersionError(error: qid_versions.VersionError)
+  IntentProjectionError(error: intent_projection.ProjectionError)
 }
 
 /// Summary: service projection identity and the class used for ctl visibility.
@@ -151,9 +154,11 @@ fn resolve_canonical(
   now: Int,
 ) -> Result(Entry, ProjectionError) {
   case path {
-    "/" | "/svc" | "/goal" | "/node" | "/sys" -> directory(store, path)
+    "/" | "/svc" | "/goal" | "/node" | "/sys" | "/intent" ->
+      directory(store, path)
     "/goal/new" -> file(store, path, <<>>)
     "/sys/status" -> file(store, path, <<"ok\n">>)
+    "/sys/last-accepted" -> file(store, path, empty_acceptance_receipt())
     _ -> resolve_service_path(store, path, services, now)
   }
 }
@@ -165,6 +170,29 @@ fn resolve_service_path(
   now: Int,
 ) -> Result(Entry, ProjectionError) {
   case string.split(path, "/") {
+    ["", "intent", encoded_id] -> {
+      use intent_id <- result.try(parse_intent_id(encoded_id))
+      use _status <- result.try(require_intent(store, intent_id))
+      directory(store, path)
+    }
+    ["", "intent", encoded_id, "status"] -> {
+      use intent_id <- result.try(parse_intent_id(encoded_id))
+      use status <- result.try(require_intent(store, intent_id))
+      file(store, path, intent_projection.encode_status(status))
+    }
+    ["", "intent", encoded_id, "events"] -> {
+      use intent_id <- result.try(parse_intent_id(encoded_id))
+      use _status <- result.try(require_intent(store, intent_id))
+      use events <- result.try(
+        intent_projection.list_events(store, intent_id)
+        |> result.map_error(IntentProjectionError),
+      )
+      let content =
+        list.fold(events, <<>>, fn(encoded, event) {
+          <<encoded:bits, event.encoded:bits>>
+        })
+      file(store, path, content)
+    }
     ["", "goal", goal_id] -> {
       use _goal <- result.try(require_hot_goal(store, goal_id, now))
       directory(store, path)
@@ -253,15 +281,22 @@ fn list_children(
       static_children(
         store,
         path,
-        ["goal", "node", "svc", "sys"],
+        ["goal", "intent", "node", "svc", "sys"],
         services,
         now,
       )
     "/goal" -> goal_children(store, path, services, now)
-    "/sys" -> static_children(store, path, ["status"], services, now)
+    "/sys" ->
+      static_children(store, path, ["last-accepted", "status"], services, now)
+    "/intent" -> intent_children(store, path)
     "/node" | "/svc" -> identity_children(store, path, services)
     _ ->
       case string.split(path, "/") {
+        ["", "intent", encoded_id] -> {
+          use intent_id <- result.try(parse_intent_id(encoded_id))
+          use _status <- result.try(require_intent(store, intent_id))
+          static_children(store, path, ["events", "status"], services, now)
+        }
         ["", "goal", goal_id] -> {
           use goal <- result.try(require_hot_goal(store, goal_id, now))
           let names = case goal.finished_at {
@@ -300,6 +335,52 @@ fn list_children(
         _ -> Error(NotFound)
       }
   }
+}
+
+fn intent_children(
+  store: Store,
+  path: String,
+) -> Result(List(Child), ProjectionError) {
+  use intent_ids <- result.try(
+    intent_projection.list_ids(store) |> result.map_error(IntentProjectionError),
+  )
+  list.try_map(intent_ids, fn(intent_id) {
+    let name = string.lowercase(bit_array.base16_encode(intent_id))
+    use entry <- result.try(directory(store, child_path(path, name)))
+    Ok(Child(name:, entry:))
+  })
+}
+
+fn require_intent(
+  store: Store,
+  intent_id: BitArray,
+) -> Result(intent_projection.Status, ProjectionError) {
+  use status <- result.try(
+    intent_projection.get_status(store, intent_id)
+    |> result.map_error(IntentProjectionError),
+  )
+  option.to_result(status, NotFound)
+}
+
+fn parse_intent_id(encoded: String) -> Result(BitArray, ProjectionError) {
+  case string.length(encoded) == 32 && encoded == string.lowercase(encoded) {
+    False -> Error(NotFound)
+    True ->
+      case bit_array.base16_decode(encoded) {
+        Ok(<<intent_id:bytes-size(16)>>) -> Ok(intent_id)
+        _ -> Error(NotFound)
+      }
+  }
+}
+
+fn empty_acceptance_receipt() -> BitArray {
+  cbor.encode(
+    cbor.Map([
+      #(cbor.Text("goal_id"), cbor.Null),
+      #(cbor.Text("intent_id"), cbor.Null),
+      #(cbor.Text("path"), cbor.Null),
+    ]),
+  )
 }
 
 fn goal_children(

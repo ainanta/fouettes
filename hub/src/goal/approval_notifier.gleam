@@ -20,15 +20,10 @@ pub fn cli_9p(_notice: ApprovalNotice) -> Nil {
   Nil
 }
 
-/// Summary: reserved MRTR input_required port; the MCP bridge supplies delivery later.
-/// 预留 MRTR input_required 端口；MCP 桥后续提供真实投递。
-pub fn mrtr_stub(_notice: ApprovalNotice) -> Nil {
-  Nil
-}
-
-/// Summary: exposes both notification channels without coupling state persistence to delivery.
-/// 暴露双通知通道，且不将状态持久化耦合到投递。
+/// Summary: MRTR delivery is derived by the client bridge from this same durable status.
+/// MRTR 投递由客户端桥从同一份持久 status 派生。
+/// Invariants: Hub never owns an MCP session or a second notification store.
+/// 不变量：Hub 绝不持有 MCP 会话或第二份通知存储。
 pub fn default(notice: ApprovalNotice) -> Nil {
-  let _ = cli_9p(notice)
-  mrtr_stub(notice)
+  cli_9p(notice)
 }

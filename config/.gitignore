@@ -1,3 +1,4 @@
 *
 !.gitignore
 !agent.env.example
+!bridge.env.example

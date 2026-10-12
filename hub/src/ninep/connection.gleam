@@ -4,11 +4,12 @@
 import authz/identity
 import authz/mode
 import authz/view
+import cbor
 import gleam/bit_array
 import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
-import gleam/option.{type Option, None}
+import gleam/option.{type Option, None, Some}
 import gleam/string
 import goal/approval as goal_approval
 import goal/submission
@@ -55,6 +56,14 @@ pub type Fid {
   Fid(path: String, visibility: view.View, qid: qid.Qid, open_mode: Option(Int))
 }
 
+type LastAccepted {
+  LastAccepted(
+    goal_id: Option(String),
+    intent_id: Option(BitArray),
+    path: String,
+  )
+}
+
 /// Summary: connection-local protocol state and its exclusively owned store.
 /// 连接本地协议状态及其独占拥有的存储句柄。
 /// Invariants: fids are never shared between connections; msize is bounded by
@@ -68,6 +77,7 @@ pub opaque type State {
     write_pipeline: pipeline.Dependencies,
     negotiated: Bool,
     msize: Int,
+    last_accepted: Option(LastAccepted),
   )
 }
 
@@ -135,6 +145,7 @@ pub fn new_state_with_dependencies(
     write_pipeline:,
     negotiated: False,
     msize: wire.max_msize,
+    last_accepted: None,
   )
 }
 
@@ -224,6 +235,7 @@ fn handle_version(state: State, request: wire.Request) -> Outcome {
                   write_pipeline: state.write_pipeline,
                   negotiated: True,
                   msize: negotiated,
+                  last_accepted: None,
                 ),
                 response: wire.VersionReply(
                   tag:,
@@ -434,14 +446,20 @@ fn handle_read(
               )
             Ok(entry) ->
               case entry.kind {
-                projection.File ->
+                projection.File -> {
+                  let content = case entry.path {
+                    "/sys/last-accepted" ->
+                      encode_last_accepted(state.last_accepted)
+                    _ -> entry.content
+                  }
                   reply(
                     state,
                     wire.ReadReply(
                       tag:,
-                      data: slice_bytes(entry.content, offset, count),
+                      data: slice_bytes(content, offset, count),
                     ),
                   )
+                }
                 projection.Directory ->
                   case
                     projection.read_directory_from(
@@ -563,7 +581,13 @@ fn handle_getattr(
                   valid: int.bitwise_and(request_mask, getattr_all),
                   qid: current.qid,
                   mode: mode.for_entry(current),
-                  size: projection.size(current),
+                  size: case current.path {
+                    "/sys/last-accepted" ->
+                      bit_array.byte_size(encode_last_accepted(
+                        state.last_accepted,
+                      ))
+                    _ -> projection.size(current)
+                  },
                 ),
               )
           }
@@ -578,6 +602,7 @@ fn handle_write(
   offset: Int,
   data: BitArray,
 ) -> Outcome {
+  let state = State(..state, last_accepted: None)
   case dict.get(state.fids, fid) {
     Error(Nil) -> reply(state, wire.ErrorReply(tag:, errno: e_badf))
     Ok(entry) ->
@@ -600,8 +625,18 @@ fn handle_write(
                   dependencies: submission.default_dependencies(),
                 )
               {
-                Ok(accepted) ->
-                  reply(state, wire.WriteReply(tag:, count: accepted.body_size))
+                Ok(accepted) -> {
+                  let last_accepted =
+                    Some(LastAccepted(
+                      goal_id: Some(accepted.goal_id),
+                      intent_id: None,
+                      path: "/goal/new",
+                    ))
+                  reply(
+                    State(..state, last_accepted:),
+                    wire.WriteReply(tag:, count: accepted.body_size),
+                  )
+                }
                 Error(error) ->
                   reply(
                     state,
@@ -625,8 +660,22 @@ fn handle_write(
                   dependencies: state.write_pipeline,
                 )
               {
-                Ok(accepted) ->
-                  reply(state, wire.WriteReply(tag:, count: accepted.body_size))
+                Ok(accepted) -> {
+                  let goal_id = case accepted.intent.goal_id {
+                    "" -> None
+                    value -> Some(value)
+                  }
+                  let last_accepted =
+                    Some(LastAccepted(
+                      goal_id:,
+                      intent_id: Some(accepted.intent.intent_id),
+                      path: entry.path,
+                    ))
+                  reply(
+                    State(..state, last_accepted:),
+                    wire.WriteReply(tag:, count: accepted.body_size),
+                  )
+                }
                 Error(error) ->
                   reply(
                     state,
@@ -636,6 +685,33 @@ fn handle_write(
             }
           }
       }
+  }
+}
+
+fn encode_last_accepted(last_accepted: Option(LastAccepted)) -> BitArray {
+  case last_accepted {
+    Some(accepted) ->
+      cbor.encode(
+        cbor.Map([
+          #(cbor.Text("goal_id"), case accepted.goal_id {
+            Some(value) -> cbor.Text(value)
+            None -> cbor.Null
+          }),
+          #(cbor.Text("intent_id"), case accepted.intent_id {
+            Some(value) -> cbor.Bytes(value)
+            None -> cbor.Null
+          }),
+          #(cbor.Text("path"), cbor.Text(accepted.path)),
+        ]),
+      )
+    None ->
+      cbor.encode(
+        cbor.Map([
+          #(cbor.Text("goal_id"), cbor.Null),
+          #(cbor.Text("intent_id"), cbor.Null),
+          #(cbor.Text("path"), cbor.Null),
+        ]),
+      )
   }
 }
 
@@ -739,7 +815,8 @@ fn projection_errno(error: projection.ProjectionError) -> Int {
     projection.NotDirectory -> e_notdir
     projection.SqlError(..)
     | projection.QidError(..)
-    | projection.VersionError(..) -> e_io
+    | projection.VersionError(..)
+    | projection.IntentProjectionError(..) -> e_io
   }
 }
 

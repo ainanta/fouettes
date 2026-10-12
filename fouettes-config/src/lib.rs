@@ -10,6 +10,10 @@ use std::time::Duration;
 use serde::Deserialize;
 
 const DEFAULT_HUB_ADDR: &str = "localhost:5641";
+const DEFAULT_BRIDGE_HUB_ADDR: &str = "localhost:5640";
+const DEFAULT_BRIDGE_TASK_POLL_INTERVAL_MS: u64 = 1_000;
+const DEFAULT_BRIDGE_VERB_CACHE_TTL_MS: u64 = 30_000;
+const DEFAULT_BRIDGE_IO_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_LEASE_TTL_MS: u64 = 5_000;
 const DEFAULT_LEASE_RENEW_MS: u64 = 1_000;
 const DEFAULT_RECONNECT_INITIAL_MS: u64 = 200;
@@ -187,6 +191,29 @@ pub struct AgentConfig {
     pub service_timeout: Duration,
 }
 
+/// Summary: validated client-side bridge socket, certificate and protocol-hint settings.
+/// 经校验的客户端桥接 socket、证书与协议提示配置。
+/// Invariants: all certificate paths are non-empty and all durations are positive.
+/// 不变量：所有证书路径非空且所有时长为正。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BridgeConfig {
+    /// Hub 9P host and port used for TCP and TLS server identity.
+    /// 用于 TCP 与 TLS 服务端身份的 Hub 9P 主机和端口。
+    pub hub_addr: String,
+    /// Enrollment CA certificate used to authenticate Hub. 用于认证 Hub 的 enrollment CA 证书。
+    pub ca_certificate: PathBuf,
+    /// Client certificate presented to Hub. 向 Hub 出示的客户端证书。
+    pub certificate: PathBuf,
+    /// Client private key loaded only by the bridge process. 仅由桥进程加载的客户端私钥。
+    pub private_key: PathBuf,
+    /// Suggested Tasks polling interval. Tasks 建议轮询间隔。
+    pub task_poll_interval: Duration,
+    /// Cache hint for verb directory metadata only. 仅用于动词目录元数据的缓存提示。
+    pub verb_cache_ttl: Duration,
+    /// Timeout for DNS resolution, TCP and each blocking socket operation. DNS 解析、TCP 与每次阻塞 socket 操作的统一超时。
+    pub io_timeout: Duration,
+}
+
 /// Summary: configuration loading failure without environment or key-material contents.
 /// 不包含环境变量值或密钥材料内容的配置加载失败。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -209,6 +236,42 @@ impl fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
+
+/// Summary: loads bridge configuration from `FOUETTES_BRIDGE_*` environment variables.
+/// 从 `FOUETTES_BRIDGE_*` 环境变量加载桥接配置。
+/// Errors: missing/empty certificate paths, malformed socket addresses and non-positive durations are rejected.
+/// 缺失或空证书路径、畸形 socket 地址及非正时长均被拒绝。
+/// Side effects: reads process environment only; no certificate file is opened here.
+/// 副作用：仅读取进程环境；此处不打开证书文件。
+pub fn load_bridge_from_env() -> Result<BridgeConfig, ConfigError> {
+    load_bridge(|name| env::var(name).ok())
+}
+
+fn load_bridge(read: impl Fn(&str) -> Option<String>) -> Result<BridgeConfig, ConfigError> {
+    let hub_addr = optional(&read, "FOUETTES_BRIDGE_HUB_ADDR", DEFAULT_BRIDGE_HUB_ADDR)?;
+    hub_host(&hub_addr).map_err(|_| invalid_bridge_hub_addr())?;
+    Ok(BridgeConfig {
+        hub_addr,
+        ca_certificate: required(&read, "FOUETTES_BRIDGE_TLS_CA_CERT")?,
+        certificate: required(&read, "FOUETTES_BRIDGE_TLS_CERT")?,
+        private_key: required(&read, "FOUETTES_BRIDGE_TLS_KEY")?,
+        task_poll_interval: duration(
+            &read,
+            "FOUETTES_BRIDGE_TASK_POLL_INTERVAL_MS",
+            DEFAULT_BRIDGE_TASK_POLL_INTERVAL_MS,
+        )?,
+        verb_cache_ttl: duration(
+            &read,
+            "FOUETTES_BRIDGE_VERB_CACHE_TTL_MS",
+            DEFAULT_BRIDGE_VERB_CACHE_TTL_MS,
+        )?,
+        io_timeout: duration(
+            &read,
+            "FOUETTES_BRIDGE_IO_TIMEOUT_MS",
+            DEFAULT_BRIDGE_IO_TIMEOUT_MS,
+        )?,
+    })
+}
 
 /// Summary: loads Agent configuration from `FOUETTES_AGENT_*` environment variables.
 /// 从 `FOUETTES_AGENT_*` 环境变量加载 Agent 配置。
@@ -484,6 +547,14 @@ pub fn agent_hub_host(config: &AgentConfig) -> Result<&str, ConfigError> {
     hub_host(&config.hub_addr)
 }
 
+/// Summary: extracts the bridge Hub host for rustls server-name verification.
+/// 提取桥接 Hub 主机部分，供 rustls 服务端名称验证。
+/// Errors: rejects missing ports, unbracketed IPv6, empty hosts and out-of-range ports.
+/// 拒绝缺少端口、未加方括号的 IPv6、空主机及越界端口。
+pub fn bridge_hub_host(config: &BridgeConfig) -> Result<&str, ConfigError> {
+    hub_host(&config.hub_addr).map_err(|_| invalid_bridge_hub_addr())
+}
+
 fn hub_host(address: &str) -> Result<&str, ConfigError> {
     if let Some(rest) = address.strip_prefix('[') {
         let (host, port) = rest.split_once("]:").ok_or_else(invalid_hub_addr)?;
@@ -505,6 +576,10 @@ fn validate_hub_addr(address: &str) -> Result<(), ConfigError> {
 
 fn invalid_hub_addr() -> ConfigError {
     ConfigError::new("FOUETTES_AGENT_HUB_ADDR must be host:port or [IPv6]:port")
+}
+
+fn invalid_bridge_hub_addr() -> ConfigError {
+    ConfigError::new("FOUETTES_BRIDGE_HUB_ADDR must be host:port or [IPv6]:port")
 }
 
 fn required(read: &impl Fn(&str) -> Option<String>, name: &str) -> Result<PathBuf, ConfigError> {
@@ -826,5 +901,42 @@ mod tests {
         let mut values = values();
         values.insert("FOUETTES_AGENT_HUB_ADDR", "::1:5641");
         assert!(load(&values).is_err());
+    }
+
+    #[test]
+    fn bridge_config_when_values_are_valid_uses_bridge_defaults_and_host() {
+        let values = HashMap::from([
+            ("FOUETTES_BRIDGE_TLS_CA_CERT", "/test/ca.pem"),
+            ("FOUETTES_BRIDGE_TLS_CERT", "/test/client.pem"),
+            ("FOUETTES_BRIDGE_TLS_KEY", "/test/client-key.pem"),
+        ]);
+        let config = load_bridge(|name| values.get(name).map(|value| (*value).to_owned()))
+            .expect("valid bridge configuration");
+        assert_eq!(config.hub_addr, "localhost:5640");
+        assert_eq!(bridge_hub_host(&config), Ok("localhost"));
+        assert_eq!(config.task_poll_interval, Duration::from_millis(1_000));
+        assert_eq!(config.verb_cache_ttl, Duration::from_millis(30_000));
+        assert_eq!(config.io_timeout, Duration::from_millis(5_000));
+    }
+
+    #[test]
+    fn bridge_config_when_address_or_interval_is_invalid_rejects() {
+        let values = HashMap::from([
+            ("FOUETTES_BRIDGE_TLS_CA_CERT", "/test/ca.pem"),
+            ("FOUETTES_BRIDGE_TLS_CERT", "/test/client.pem"),
+            ("FOUETTES_BRIDGE_TLS_KEY", "/test/client-key.pem"),
+            ("FOUETTES_BRIDGE_HUB_ADDR", "::1:5640"),
+            ("FOUETTES_BRIDGE_TASK_POLL_INTERVAL_MS", "0"),
+        ]);
+        let result = load_bridge(|name| values.get(name).map(|value| (*value).to_owned()));
+        assert_eq!(result, Err(invalid_bridge_hub_addr()));
+
+        let values = HashMap::from([
+            ("FOUETTES_BRIDGE_TLS_CA_CERT", "/test/ca.pem"),
+            ("FOUETTES_BRIDGE_TLS_CERT", "/test/client.pem"),
+            ("FOUETTES_BRIDGE_TLS_KEY", "/test/client-key.pem"),
+            ("FOUETTES_BRIDGE_TASK_POLL_INTERVAL_MS", "0"),
+        ]);
+        assert!(load_bridge(|name| values.get(name).map(|value| (*value).to_owned())).is_err());
     }
 }

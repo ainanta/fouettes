@@ -89,12 +89,12 @@ pub fn root_readdir_when_paginated_preserves_order_and_whole_entries_test() {
       )
     let entries = decode_dirents(read_data(first))
     assert list.map(entries, fn(entry) { entry.0 })
-      == ["goal", "node", "svc", "sys"]
-    assert list.map(entries, fn(entry) { entry.3 }) == [1, 2, 3, 4]
-    assert list.map(entries, fn(entry) { entry.4 }) == [4, 4, 4, 4]
+      == ["goal", "intent", "node", "svc", "sys"]
+    assert list.map(entries, fn(entry) { entry.3 }) == [1, 2, 3, 4, 5]
+    assert list.map(entries, fn(entry) { entry.4 }) == [4, 4, 4, 4, 4]
     assert_entries_match_paths(
       entries,
-      ["/goal", "/node", "/svc", "/sys"],
+      ["/goal", "/intent", "/node", "/svc", "/sys"],
       qid.Directory,
     )
 
@@ -119,8 +119,9 @@ pub fn root_readdir_when_paginated_preserves_order_and_whole_entries_test() {
         read_frame(tag: 5, fid: 1, offset: 1, count: 4096),
       )
     let remaining = decode_dirents(read_data(second))
-    assert list.map(remaining, fn(entry) { entry.0 }) == ["node", "svc", "sys"]
-    assert list.map(remaining, fn(entry) { entry.3 }) == [2, 3, 4]
+    assert list.map(remaining, fn(entry) { entry.0 })
+      == ["intent", "node", "svc", "sys"]
+    assert list.map(remaining, fn(entry) { entry.3 }) == [2, 3, 4, 5]
 
     let past_end =
       connection.handle_frame(
@@ -282,9 +283,14 @@ pub fn qid_when_version_advances_is_consistent_across_operations_test() {
         read_frame(tag: 4, fid: 2, offset: 0, count: 4096),
       )
     let entries = decode_dirents(read_data(listed))
+    let assert Ok(receipt_qid) =
+      qid.from_path("/sys/last-accepted", qid.File, 0)
     let assert Ok(status_qid) = qid.from_path("/sys/status", qid.File, 1)
     assert list.map(entries, fn(entry) { #(entry.0, entry.1, entry.2) })
-      == [#("status", qid.path(status_qid), 1)]
+      == [
+        #("last-accepted", qid.path(receipt_qid), 0),
+        #("status", qid.path(status_qid), 1),
+      ]
 
     let file =
       connection.handle_frame(

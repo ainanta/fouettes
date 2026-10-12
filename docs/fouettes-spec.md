@@ -89,7 +89,9 @@ intent = {
 
 树是三个来源的投影：静态骨架（常量）、身份层注册表（节点/租约 → 目录存在性）、动词注册表（ctl 文件存在性）。
 
-**readdir = SQL**：`Tread /svc/` 即 `nodes JOIN leases`；`Tread .../ctl/` 即 `verbs WHERE node_class = ?`。注册表即改即生效，不存在缓存一致性问题——因为没有缓存层。
+**readdir = SQL**：`Tread /svc/` 即 `nodes JOIN leases`；`Tread .../ctl/` 即 `verbs WHERE node_class = ?`。注册表即改即生效，不存在缓存一致性问题——因为没有缓存层。唯一例外是 `/sys/last-accepted` 的连接本地受理回执：它不包含目录或执行状态缓存，只关联同一顺序连接上最近一次成功 `Twrite`，每次写入先清空，失败保持为空，重新协商亦重置。
+
+`/intent/<32位小写hex>/status|events` 是独立 ctl Intent 的只读生命周期投影，事实源仍为 `twrite_journal`、`intent_responses` 与 audit。status 至少包含 `intent_id / goal_id / state / result / reason / received_at`；state 为 `accepted / result / failure / uncertain / rejected`。events 由受理、首条准入拒收与可选终态按序重建，后续不同 reason 的拒收仍可追加 audit，但不得替换已发布事件；终态后的迟到拒收直接忽略，且不改变账务、审计或事件。已有字节前缀不随后续响应变化。准入拒收追加 `intent.rejected` 审计但不写终态响应表；若之后出现合法终态，终态优先。Goal 继续使用原有 `/goal/<id>/status|events`，两种投影均不得缓存。
 
 **qid**：`qid.path = FNV-1a 64(canonical path)`，纯函数、无状态、重启免恢复；`type` 来自骨架/注册表；`version` 为登记项单调计数（SQLite 持久化），成功 Twrite 后 +1。采用路径哈希而非持久化 id 的理由：系统无 rename、无硬链接，哈希的失效场景不存在；纯函数意味着重启不需要恢复任何映射表。可读形式即路径本身；`fouettes qid <path>` CLI 打印三元组，审计中 path 与 qid 并排存储。readdir 以 `ORDER BY name` 保证稳定顺序。
 
@@ -211,7 +213,7 @@ rollback: { scope: failed-stage, approval: human-if-data-written }  # 默认人�
   - `spec` 是提交时保存的确定性 CBOR 原字节，写后内容与 QID version 均不随生命周期迁移变化。
   - `result` 在 Goal 完结后出现，保存完结时确定的原始 CBOR 结果字节，不由 Hub 重编码。
   - `events` 是可读 offset 的流，Tread 带 offset 天然分页。流由按 `sequence` 拼接的独立确定性 CBOR map 组成，每项包含 `action / detail / goal_id / occurred_at / sequence / status`；offset 是字节偏移而非事件序号，追加事件不得改变已有流前缀。
-  - `status` 使用确定性 CBOR；存在不确定结果时顶层必须包含 `uncertain: true` 与 `details` 数组，每项包含 `intent_id` 和供人工审查的 `reason`，不得以一般完成状态掩盖。人工闸门另外包含 `state`、`awaiting_approval`、`failed_unresolved` 与 `approval_deadline`，醒目展示 `awaiting-approval` 和 `failed-unresolved`。
+  - `status` 使用确定性 CBOR；存在不确定结果时顶层必须包含 `uncertain: true` 与 `details` 数组，每项包含 `intent_id` 和供人工审查的 `reason`，不得以一般完成状态掩盖。人工闸门另外包含 `state`、`awaiting_approval`、`failed_unresolved`、`approval_deadline` 与 `approval_intent_id`，醒目展示 `awaiting-approval` 和 `failed-unresolved`。`approval_intent_id` 固定为当前闸门的 original Intent，供客户端防止 sibling 任务误关联或误批准。
   - `audit-trail` 是 audit 表在本 goal 范围的**投影视图**（只读），不是第二份存储：审计的唯一事实源在 SQLite，命名空间只放投影，两边不存在同步问题。Goal 关联只是 audit 行内的可空索引列；每次读取仍实时查询 audit 表。
   - 除不可变 `spec` 外，各成员的 QID version 在自身内容或可见性变化时与对应状态写入同事务递增。
 - **目标锁**：goal 接受时在同一 `BEGIN IMMEDIATE` 事务内获取 `target_locks` 锁，粒度 = 服务 + 节点集合，禁止全局大锁。目标集合与既有存活锁交集非空即冲突，**M0 语义为拒绝**：提交返回 `target_locked` 结构化拒绝、写 `goal.rejected` 审计并映射 Rerror(EBUSY)；排队语义随 `delivery: queue` 在 M1 启用。goal 外独立 ctl 与锁冲突时 Rerror(EBUSY)，其权威锁检查与 journal 落盘共享同一事务，禁止先查后改；goal 内 ctl 在本 goal 持锁时放行，同目标 ctl 由事务串行化按序执行。goal 进入终态时同事务释放锁；需补偿的失败 goal 其释放点后移到补偿完成，由补偿模块接线。Hub 启动时对账锁表与 goals 状态：已完结 goal 的残留锁清除并写 `goal.lock_reconciled` 审计，存活 goal 缺失的锁同事务补回，补锁冲突中止启动。
@@ -309,8 +311,8 @@ snapshot_id + 对账基线写 journal before-image 行
 
 - manifest `rollback.approval` 默认 `human-if-data-written`。
 - 触发 → goal 进入 `awaiting-approval`。
-- 批准 = 运维密钥 Twrite `/goal/<id>/ctl/approve-rollback`，body 为空确定性 CBOR map（紧急通道密钥亦可执行，记审计最高级标记）。批准审计记录公开证书指纹、注入时间和完整 QID。
-- 通知双通道：MCP MRTR（`input_required`）+ CLI/9P 常态可达。MRTR 只是通知载体，批准动作始终是同一把密钥对同一个 qid 的同一次鉴权。
+- 批准 = 运维密钥 Twrite `/goal/<id>/ctl/approve-rollback`，body 为空确定性 CBOR map，或带 `expected_intent_id: bytes(16)` 的封闭 map（紧急通道密钥亦可执行，记审计最高级标记）。Tasks 桥必须携带后者；Hub 在同一批准事务内重读并比较 original Intent，不匹配则拒绝且不分配 token、不写 journal。批准审计记录公开证书指纹、注入时间和完整 QID。
+- 通知双通道：MCP MRTR（`input_required`）+ CLI/9P 常态可达。MRTR 由客户端桥轮询持久 status/events 后生成，Hub 不持有 MCP 会话、反向回调或第二份通知存储；批准动作始终是同一把密钥对同一个 qid 的同一次鉴权。
 - 人员到 deadline 未批 → goal 标记为 `failed-unresolved`，**永不自动回滚滚过人工数据**。
 
 Agent 以既有 `failure` 响应的 `human_approval_required` 稳定错误码打开闸门，不新增协议消息。一个 goal 同时至多有一个自动审批闸门；同一 original Intent 重放幂等，后续不同 original Intent 的同类失败响应仍须持久化；活跃闸门不得被独立 original 覆盖；当前已批准 continuation 因新并发写入可重开同一闸门，已完成闸门允许下一个串行补偿步骤重开；任何情况都不得产生第二个并行 continuation，该响应本身保持 `human_approval_required`。批准后 Hub 在同一 `BEGIN IMMEDIATE` goal 事务中完成 fencing token 分配、continuation 构造、状态迁移、批准审计、QID 递增和 continuation journal；continuation 使用新的 `intent_id`、幂等键与严格递增的 fencing token，保留原 deadline，并经现有 Intent 通道异步发送。重复批准复用同一 continuation 且不再次分配 token；已完成、失败终态与超时批准均不分配 token。已批准或已完成状态不会被 deadline 扫描改判。原失败 Intent 永远重报缓存失败，不得借批准重放原工作。编排中的 Goal 在 continuation 成功后仅将当前补偿步骤标记完成，由补偿游标继续下一步或写最终 `failed-rolled-back`，不得提前显示整体 `completed`。
@@ -329,11 +331,13 @@ Agent 以既有 `failure` 响应的 `human_approval_required` 稳定错误码打
 
 ### 7.1 MCP 桥
 
-- **无状态核心、无 initialize 握手、无 Session-Id**——与“权限随密钥、服务器无会话”同一设计哲学。
-- 只暴露 **4 个工具**：`walk / read / write / stat`。禁止把动词集镜像为 MCP 工具（双份契约）。
-- 异步语义映射 **Tasks 扩展**（Rwrite 已受理 → status/events 轮询 = task 生命周期）。
-- 注册表提示词卡片带 **ttlMs** 缓存提示，verb 目录不必每轮重拉。
-- 桥位于客户端侧，enforcement 不进入 MCP 层——MCP 仅提供访问入口，真正的访问控制在 qid 与权限校验。
+- **无状态核心、无 initialize 握手、无 Session-Id**——与“权限随密钥、服务器无会话”同一设计哲学。stdio 为换行分隔 JSON-RPC，能力发现使用 `server/discover`；Tasks 遵循 `2026-07-28` 扩展契约。
+- 只暴露 **4 个工具**：`walk / read / write / stat`。禁止把动词集镜像为 MCP 工具（双份契约）。`walk` 列举目录，`read` 将确定性 CBOR 转为 JSON，`stat` 返回合成属性；`write /goal/new` 的 body 是 YAML 文本，其他 ctl 的 body 是 JSON 值。输入在每个嵌套层级拒绝重复 JSON 键。
+- 异步语义映射 **Tasks 扩展**：write 与 `/sys/last-accepted` 在同一 9P 连接上取得 `goal:<ULID>` 或 `intent:<hex>` 句柄并立即返回；`tasks/get` 实时读取对应 status/events。客户端未在请求 `_meta` 声明 `io.modelcontextprotocol/tasks` 时，write 在产生副作用前拒绝。
+- Goal 的 `success` 与 Intent 的 `result` 映射 `completed`；Goal 失败终态与 Intent `failure / uncertain / rejected` 映射 `failed`；其他在途状态映射 `working`；`awaiting-approval` 映射 `input_required`。`tasks/cancel` 仅协作确认，不擅自修改 Goal。
+- MRTR 使用空表单 `elicitation/create` 请求人工确认；只有 `tasks/update` 的 `action=accept` 才经原 9P client 携带 `expected_intent_id` 写 `/goal/<id>/ctl/approve-rollback`，decline/cancel 不改变 Hub 状态。Intent 句柄仅在 `approval_intent_id` 与自身一致时映射 `input_required` 或提交批准；sibling Intent 保留自身终态且不得批准该闸门。Hub 在批准事务内复核 expected original，拒绝换代后的旧批准。Hub 不建立到桥的反向连接。
+- 工具 `_meta.ttlMs` 仅对 verb 目录清单给非零缓存提示，status 与任务结果为 0；**不得缓存 status**。Tasks 的 `ttlMs` 表示句柄保留期，与目录缓存提示不是同一语义。
+- 桥位于客户端侧，enforcement 不进入 MCP 层——MCP 仅提供访问入口，真正的访问控制在 qid 与权限校验。桥配置集中在 `FOUETTES_BRIDGE_*`，mTLS 只使用 TLS 1.3 与客户端证书。
 
 ### 7.2 注册表即提示词（单一事实源，两个投影）
 
@@ -344,7 +348,7 @@ Agent 以既有 `failure` 响应的 `human_approval_required` 稳定错误码打
 ### 7.3 Skill（操作准则）
 
 1. 写 ctl 文件就是发命令（write 接受 JSON）；读 ctl 文件查看定义（返回 schema/前置条件/逆操作）。
-2. 写完后读取 `/goal/<id>/status` 查看结果，不要在 write 上等待。
+2. 写完后使用返回的 taskId 调用 `tasks/get` 读取实时结果，不要在 write 上等待；Goal 也可直接读取 `/goal/<id>/status`，独立 Intent 可读取 `/intent/<id>/status`。
 3. 动词只能通过目录列举发现；构造不存在的路径会消耗预算。
 
 对不存在路径的写入无法通过 qid 校验（安全性由 qid 保证），但每次尝试消耗 max-actions 预算；操作准则用于减少此类无效尝试。
@@ -357,7 +361,7 @@ Agent 以既有 `failure` 响应的 `human_approval_required` 稳定错误码打
 - 9P 线上 body = CBOR；**审计 hash 基于 CBOR 字节**。
 - 三层保证：约束解码保语法、schema 校验保语义、**qid 不存在保业务**（防止工具选择幻觉的主要手段）。
 
-**桥接边界与定型规则**：外部 ctl Twrite 的 body 是一个完整 UTF-8 JSON 值；Hub 在视图鉴权和注册表查询后，以该动词的 `request_schema` 完成定型并直接编码为确定性 CBOR。Goal 内部 planner、`execute_internal`、Intent 与 journal 不接收 JSON。`Rwrite(count)` 统计客户端提交的原始 JSON 字节数，Intent `args` 保存转换后的 CBOR；approve-rollback 的 schema 是封闭空 map，因此外部写 `{}`、内部保存 `a0`。
+**桥接边界与定型规则**：外部 ctl Twrite 的 body 是一个完整 UTF-8 JSON 值；Hub 在视图鉴权和注册表查询后，以该动词的 `request_schema` 完成定型并直接编码为确定性 CBOR。Goal 内部 planner、`execute_internal`、Intent 与 journal 不接收 JSON。`Rwrite(count)` 统计客户端提交的原始 JSON 字节数，Intent `args` 保存转换后的 CBOR；approve-rollback 的空 map 与可选 `expected_intent_id` 同样经此路径定型。
 
 JSON object 在任意嵌套层级都按**解码后的键字符串**拒绝重复键，包括 `"a"` 与 `"\u0061"` 的冲突。数字先保留原始 token，再按下表定型；整数判定不经过 f64，避免大整数先舍入再进入账本。所有浮点结果必须是有限 f64，NaN、Infinity 与溢出均拒绝。
 
@@ -380,7 +384,7 @@ JSON object 在任意嵌套层级都按**解码后的键字符串**拒绝重复�
 
 schema 在参数定型或匹配前独立递归校验全部分支；未被输入选中的空 choice、非文本 record 键等非法结构同样拒绝，不得借后续 `any` 分支隐藏。
 
-桥接不生成规范 JSON，也不经过 JCS；对象键序、空白和等价整数写法不会进入 CBOR 字节。审计 `args`/`result` hash 固定为对相应确定性 CBOR 字节计算的 **SHA-256**，存储 32 字节原始 digest，十六进制仅用于展示；具体审计列由 P41 落表。
+桥接不生成规范 JSON，也不经过 JCS；对象键序、空白和等价整数写法不会进入 CBOR 字节。审计 `args`/`result` hash 固定为对相应确定性 CBOR 字节计算的 **SHA-256**，存储 32 字节原始 digest，十六进制仅用于展示；具体审计列由 P41 落表。approve-rollback 的 schema 是空 map 与 `{expected_intent_id: bytes}` 的封闭 choice；外部写 `{}` 保持兼容，Tasks 桥写 `{"expected_intent_id":{"$bytes":"<hex>"}}`，内部保存对应确定性 CBOR。
 
 ### 7.5 预算五件套
 

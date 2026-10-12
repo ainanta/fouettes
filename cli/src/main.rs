@@ -1,8 +1,7 @@
-mod goal_show;
-
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use fouettes::goal_show;
 use fouettes_proto::{Qid, QidType, Ulid};
 
 fn main() {

@@ -1,0 +1,20 @@
+[package]
+name = "fouettes-mcp-bridge"
+description = "Stateless client-side MCP bridge for the Fouettes 9P namespace."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+fouettes = { path = "../cli" }
+fouettes-config = { path = "../fouettes-config" }
+fouettes-pki = { path = "../pki" }
+fouettes-proto = { path = "../proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+time = { version = "0.3", features = ["formatting"] }
+
+[dev-dependencies]
+tempfile = "3.23"

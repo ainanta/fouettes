@@ -4,6 +4,7 @@
 import authz/identity
 import authz/view
 import cbor
+import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/int
 import gleam/list
@@ -151,6 +152,56 @@ pub fn approval_when_operations_key_writes_ctl_resumes_once_and_completes_test()
       )
     assert stored_epoch(store, "web") == accepted.intent.fencing_token
     Nil
+  })
+}
+
+pub fn approval_when_gate_changes_after_read_rejects_stale_original_test() {
+  with_store(fn(store) {
+    register_node(store)
+    append_rollback(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", 7, 4_000_000_000_000)
+    require_approval(store, 7, 10)
+    let operations = assigned(identity.Operations, "s")
+    let original = <<7, 0:120>>
+    let assert Ok(accepted) =
+      pipeline.execute(
+        store:,
+        services: projection.list_services,
+        request: request(
+          "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+          operations,
+          expected_body(original),
+        ),
+        dependencies: pipeline.default_dependencies(),
+      )
+    require_approval_intent(store, accepted.intent.intent_id, 300)
+    let epoch_before_stale_approval = stored_epoch(store, "web")
+
+    let result =
+      pipeline.execute(
+        store:,
+        services: projection.list_services,
+        request: request(
+          "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+          operations,
+          expected_body(original),
+        ),
+        dependencies: pipeline.default_dependencies(),
+      )
+    assert result
+      == Error(
+        pipeline.ApprovalFailed(approval.StoreError(
+          approval_store.OriginalChanged,
+        )),
+      )
+    let assert Ok(Some(gate)) =
+      approval_store.get(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
+    assert gate.status == approval_store.AwaitingApproval
+    assert gate.original_intent_id == accepted.intent.intent_id
+    assert gate.continuation_intent_id == None
+    assert stored_epoch(store, "web") == epoch_before_stale_approval
+    assert count_rows(store, "twrite_journal") == 2
+    assert count_rows(store, "audit WHERE action = 'goal.rollback_approved'")
+      == 1
   })
 }
 
@@ -555,7 +606,14 @@ fn require_approval(
   identifier: Int,
   received_at: Int,
 ) -> Nil {
-  let intent_id = <<identifier, 0:120>>
+  require_approval_intent(store, <<identifier, 0:120>>, received_at)
+}
+
+fn require_approval_intent(
+  store: connection.Store,
+  intent_id: BitArray,
+  received_at: Int,
+) -> Nil {
   let assert Ok(Nil) =
     response.record(
       store:,
@@ -680,6 +738,14 @@ fn assigned(
   identity
 }
 
+fn expected_body(identifier: BitArray) -> BitArray {
+  bit_array.from_string(
+    "{\"expected_intent_id\":{\"$bytes\":\""
+    <> bit_array.base16_encode(identifier)
+    <> "\"}}",
+  )
+}
+
 fn request(
   goal_id: String,
   actor: identity.Identity,
@@ -744,6 +810,13 @@ fn assert_status(
     == Ok(cbor.Bool(awaiting))
   assert list.key_find(fields, cbor.Text("failed_unresolved"))
     == Ok(cbor.Bool(unresolved))
+  let assert Ok(gate) = approval_store.get(store, goal_id)
+  let expected_approval_intent = case gate {
+    Some(current) -> cbor.Bytes(current.original_intent_id)
+    None -> cbor.Null
+  }
+  assert list.key_find(fields, cbor.Text("approval_intent_id"))
+    == Ok(expected_approval_intent)
   let assert Ok(_) =
     projection.resolve_from_at(
       store:,

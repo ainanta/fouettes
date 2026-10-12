@@ -63,8 +63,9 @@ pub fn readdir_when_development_reads_root_filters_before_pagination_test() {
       )
     let assert wire.ReadReply(tag: 3, data:) = read.response
     let entries = decode_directory_entries(data)
-    assert list.map(entries, fn(entry) { entry.0 }) == ["goal", "svc", "sys"]
-    assert list.map(entries, fn(entry) { entry.1 }) == [1, 2, 3]
+    assert list.map(entries, fn(entry) { entry.0 })
+      == ["goal", "intent", "svc", "sys"]
+    assert list.map(entries, fn(entry) { entry.1 }) == [1, 2, 3, 4]
 
     let operations = attached_state(store, identity.Operations)
     let visible =
@@ -76,7 +77,7 @@ pub fn readdir_when_development_reads_root_filters_before_pagination_test() {
     assert list.map(decode_directory_entries(operation_data), fn(entry) {
         entry.0
       })
-      == ["goal", "node", "svc", "sys"]
+      == ["goal", "intent", "node", "svc", "sys"]
   })
 }
 

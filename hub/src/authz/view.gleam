@@ -37,8 +37,16 @@ pub opaque type View {
 /// 不变量：审计身份没有可见路径；紧急身份仅保留 goal 批准通道；可见性不授予其他动词权限。
 pub fn for_identity(value: Identity) -> View {
   let visible_paths = case identity.key_class(value) {
-    identity.Operations -> ["/", "/config", "/goal", "/node", "/svc", "/sys"]
-    identity.Development -> ["/", "/goal", "/svc", "/sys"]
+    identity.Operations -> [
+      "/",
+      "/config",
+      "/goal",
+      "/intent",
+      "/node",
+      "/svc",
+      "/sys",
+    ]
+    identity.Development -> ["/", "/goal", "/intent", "/svc", "/sys"]
     identity.Emergency -> ["/", "/goal"]
     identity.Audit -> []
   }
