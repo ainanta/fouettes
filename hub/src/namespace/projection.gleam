@@ -21,6 +21,7 @@ import store/connection.{type Store}
 import store/goal as goal_store
 import store/intent_projection
 import store/qid_versions
+import store/registry
 import store/response
 
 /// Summary: namespace entry kind used by reads and synthetic attributes.
@@ -53,6 +54,7 @@ pub type ProjectionError {
   SqlError(error: sqlight.Error)
   QidError(error: qid.QidError)
   VersionError(error: qid_versions.VersionError)
+  RegistryError(error: registry.VisibilityError)
   IntentProjectionError(error: intent_projection.ProjectionError)
 }
 
@@ -510,13 +512,11 @@ fn list_ctl(
   store: Store,
   node_class: String,
 ) -> Result(List(String), ProjectionError) {
-  sqlight.query(
-    "SELECT name FROM verbs WHERE instr(',' || node_classes || ',', ',' || ? || ',') > 0 ORDER BY name",
-    on: connection.connection(store),
-    with: [sqlight.text(node_class)],
-    expecting: decode.at([0], decode.string),
+  use verbs <- result.try(
+    registry.list_visible_for_class(store:, node_class:)
+    |> result.map_error(RegistryError),
   )
-  |> result.map_error(SqlError)
+  Ok(list.map(verbs, fn(verb) { verb.name }))
 }
 
 fn find_service(

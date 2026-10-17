@@ -12,7 +12,9 @@ use serde::Deserialize;
 const DEFAULT_HUB_ADDR: &str = "localhost:5641";
 const DEFAULT_BRIDGE_HUB_ADDR: &str = "localhost:5640";
 const DEFAULT_BRIDGE_TASK_POLL_INTERVAL_MS: u64 = 1_000;
-const DEFAULT_BRIDGE_VERB_CACHE_TTL_MS: u64 = 30_000;
+/// Summary: default cache hint for verb directory listings, in milliseconds.
+/// 动词目录清单的默认缓存提示，单位为毫秒。
+pub const DEFAULT_BRIDGE_VERB_CACHE_TTL_MS: u64 = 30_000;
 const DEFAULT_BRIDGE_IO_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_LEASE_TTL_MS: u64 = 5_000;
 const DEFAULT_LEASE_RENEW_MS: u64 = 1_000;

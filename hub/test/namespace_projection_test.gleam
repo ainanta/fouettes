@@ -2,11 +2,14 @@
 //// 投影校验与静态骨架测试。
 
 import gleam/list
+import gleam/option.{None}
 import gleam/string
 import namespace/projection
+import reviewer_fixtures
 import store/connection
 import store/migrate
 import store/node_identity
+import store/registry
 
 @external(erlang, "store_ffi", "make_temp_dir")
 fn make_temp_dir(prefix: String) -> String
@@ -81,17 +84,100 @@ pub fn identity_projection_when_registry_changes_updates_svc_and_node_test() {
   })
 }
 
+pub fn ctl_projection_when_class_filters_matches_registry_visibility_test() {
+  with_store(fn(store) {
+    register_node(store, "web", "c")
+    register_node_for_class(store, "worker", "d", "staging")
+    register_node_for_class(store, "isolated", "e", "sandbox")
+    let assert Ok(Nil) =
+      registry.register(
+        store:,
+        actor: "operations-key",
+        occurred_at: "2026-11-29T00:00:00.000Z",
+        verbs: list.map(
+          [
+            visible_test_verb("svc.stop", "prod"),
+            visible_test_verb("svc.start", "prod,staging"),
+          ],
+          reviewer_fixtures.signed,
+        ),
+        verifier: reviewer_fixtures.verifier(),
+      )
+    assert_ctl_names_match_registry(store, "web", "prod", [
+      "svc.start",
+      "svc.stop",
+    ])
+    assert_ctl_names_match_registry(store, "worker", "staging", ["svc.start"])
+
+    let assert Ok(Nil) =
+      registry.register(
+        store:,
+        actor: "operations-key",
+        occurred_at: "2026-11-29T00:00:01.000Z",
+        verbs: [
+          reviewer_fixtures.signed(visible_test_verb("svc.deploy", "prod")),
+        ],
+        verifier: reviewer_fixtures.verifier(),
+      )
+    assert_ctl_names_match_registry(store, "web", "prod", [
+      "svc.deploy", "svc.start", "svc.stop",
+    ])
+    assert_ctl_names_match_registry(store, "isolated", "sandbox", [])
+  })
+}
+
+fn assert_ctl_names_match_registry(
+  store: connection.Store,
+  service: String,
+  node_class: String,
+  expected: List(String),
+) -> Nil {
+  let assert Ok(visible) = registry.list_visible_for_class(store:, node_class:)
+  let assert Ok(children) =
+    projection.read_directory(store:, path: "/svc/" <> service <> "/ctl")
+  assert list.map(visible, fn(verb) { verb.name }) == expected
+  assert list.map(children, fn(child) { child.name }) == expected
+}
+
+fn visible_test_verb(name: String, node_classes: String) -> registry.Verb {
+  registry.Verb(
+    name:,
+    node_classes:,
+    applies_to: "svc",
+    request_schema: <<0xA0>>,
+    preconditions: "true",
+    inverse: name,
+    touches_data: 0,
+    snapshot_hook: None,
+    timeout_ms: 30_000,
+    policy_default: "rollback",
+    idempotent: 1,
+    signature: <<>>,
+    reviewers: "operations-key",
+    registered_at: 1_764_000_000,
+  )
+}
+
 fn register_node(
   store: connection.Store,
   name: String,
   fingerprint: String,
+) -> Nil {
+  register_node_for_class(store, name, fingerprint, "prod")
+}
+
+fn register_node_for_class(
+  store: connection.Store,
+  name: String,
+  fingerprint: String,
+  node_class: String,
 ) -> Nil {
   let assert Ok(1) =
     node_identity.register(
       store:,
       name:,
       certificate_fingerprint: string.repeat(fingerprint, 64),
-      node_class: "prod",
+      node_class:,
       now: 100,
       ttl_ms: 100,
     )

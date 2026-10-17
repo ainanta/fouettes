@@ -816,6 +816,7 @@ fn projection_errno(error: projection.ProjectionError) -> Int {
     projection.SqlError(..)
     | projection.QidError(..)
     | projection.VersionError(..)
+    | projection.RegistryError(..)
     | projection.IntentProjectionError(..) -> e_io
   }
 }

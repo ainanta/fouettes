@@ -3,7 +3,7 @@
 
 set shell := ["sh", "-eu", "-c"]
 
-ci: fmt lint test build
+ci: fmt lint test prompt-cards build
     @echo "ci: ok"
 
 fmt:
@@ -29,6 +29,9 @@ test:
 
 build:
     cargo build --release
+
+prompt-cards:
+    scripts/check-prompt-cards.sh
 
 test-sandbox:
     scripts/test-executor-sandbox.sh

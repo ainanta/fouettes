@@ -342,7 +342,7 @@ Agent 以既有 `failure` 响应的 `human_approval_required` 稳定错误码打
 ### 7.2 注册表即提示词（单一事实源，两个投影）
 
 - 投影一：9P 命名空间（enforcement + 运行时发现）。
-- 投影二：`fouettes render-prompt --class prod` 从注册表同一批行渲染动词卡片，随注册表同 commit 发布，CI 中 diff。提示词是构建产物，不是手写文档。
+- 投影二：`fouettes render-prompt --class prod` 从注册表同一批行渲染动词卡片，随注册表同 commit 发布，CI 中 diff。提示词是构建产物，不是手写文档。每个 class 的完整输出提交为 `docs/prompts/<class>.md`；`just ci` 用 `examples/verbs.json` 注册临时库，逐 class 重新渲染并逐字节比较，同时拒绝缺失或多余的卡片文件。卡片包含 verb、applies_to、参数 schema 摘要、前置条件、inverse、timeout_ms、policy_default、幂等性与目录清单 `ttlMs=30000` 提示；status 和任务结果仍为 0。
 - 外部证据：命名空间隔离研究（31 攻击、3 模型、372 运行）0% 攻击成功率、较 JSON Schema 省 83.5% token、文件系统语义使 schema 投毒从模型依赖降为实现可验证；LLM 无需显式 schema 即可推断文件系统工具用法。
 
 ### 7.3 Skill（操作准则）

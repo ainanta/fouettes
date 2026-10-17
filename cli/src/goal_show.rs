@@ -7,7 +7,9 @@ use std::time::Duration;
 use fouettes_proto::{CborError, Intent, IntentError, Ulid, Value as CborValue};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
-use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
+use serde_json::Value as JsonValue;
+
+use crate::cbor_json;
 
 /// Summary: failures encountered while loading or rendering one Goal report.
 /// 加载或渲染单个 Goal 报告时的失败类别。
@@ -598,7 +600,7 @@ fn load_timeline(connection: &Connection, goal_id: &str) -> Result<Vec<AuditRepo
             path,
             qid_path,
             detail: decode_json(&format!("audit.detail[{id}]"), &detail)?,
-            prev_hash: prev_hash.as_deref().map(hex_bytes),
+            prev_hash: prev_hash.as_deref().map(cbor_json::hex_bytes),
             severity,
             goal_id: associated_goal_id,
         });
@@ -610,7 +612,8 @@ fn decode_outcome_json(bytes: &[u8]) -> Result<JsonValue, ShowError> {
     if bytes.is_empty() {
         // NOTE: an empty successful output is valid and remains distinguishable
         // from an explicit CBOR null. 空成功输出合法，且须与显式 CBOR null 区分。
-        cbor_to_json(CborValue::Bytes(Vec::new()), "intent_responses.result")
+        cbor_json::to_json(CborValue::Bytes(Vec::new()), "intent_responses.result")
+            .map_err(ShowError::InvalidData)
     } else {
         decode_json("intent_responses.result", bytes)
     }
@@ -621,79 +624,7 @@ fn decode_json(field: &str, bytes: &[u8]) -> Result<JsonValue, ShowError> {
         field: field.to_owned(),
         source,
     })?;
-    cbor_to_json(value, field)
-}
-
-fn cbor_to_json(value: CborValue, field: &str) -> Result<JsonValue, ShowError> {
-    match value {
-        CborValue::Uint(value) => Ok(JsonValue::Number(value.into())),
-        CborValue::Nint(value) if value <= i64::MAX as u64 => {
-            Ok(JsonValue::Number((-1 - value as i64).into()))
-        }
-        CborValue::Nint(value) => Ok(JsonValue::String((-1 - i128::from(value)).to_string())),
-        CborValue::Bytes(bytes) => {
-            let mut object = JsonMap::new();
-            object.insert("$hex".to_owned(), JsonValue::String(hex_bytes(&bytes)));
-            Ok(JsonValue::Object(object))
-        }
-        CborValue::Text(value) => Ok(JsonValue::String(value)),
-        CborValue::Array(values) => values
-            .into_iter()
-            .map(|value| cbor_to_json(value, field))
-            .collect::<Result<Vec<_>, _>>()
-            .map(JsonValue::Array),
-        CborValue::Map(entries)
-            if entries
-                .iter()
-                .all(|(key, _)| matches!(key, CborValue::Text(_))) =>
-        {
-            let mut object = JsonMap::new();
-            for (key, value) in entries {
-                match key {
-                    CborValue::Text(key) => {
-                        object.insert(key, cbor_to_json(value, field)?);
-                    }
-                    _ => {
-                        return Err(ShowError::InvalidData(format!(
-                            "non-text map key in {field}"
-                        )))
-                    }
-                }
-            }
-            Ok(JsonValue::Object(object))
-        }
-        CborValue::Map(entries) => entries
-            .into_iter()
-            .map(|(key, value)| {
-                let mut pair = JsonMap::new();
-                pair.insert("key".to_owned(), cbor_to_json(key, field)?);
-                pair.insert("value".to_owned(), cbor_to_json(value, field)?);
-                Ok(JsonValue::Object(pair))
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map(JsonValue::Array),
-        CborValue::Tag(tag, value) => {
-            let mut object = JsonMap::new();
-            object.insert("tag".to_owned(), JsonValue::Number(tag.into()));
-            object.insert("value".to_owned(), cbor_to_json(*value, field)?);
-            Ok(JsonValue::Object(object))
-        }
-        CborValue::Float(value) => JsonNumber::from_f64(value)
-            .map(JsonValue::Number)
-            .ok_or_else(|| ShowError::InvalidData(format!("non-finite float in {field}"))),
-        CborValue::Bool(value) => Ok(JsonValue::Bool(value)),
-        CborValue::Null => Ok(JsonValue::Null),
-        CborValue::Undefined => {
-            let mut object = JsonMap::new();
-            object.insert("$undefined".to_owned(), JsonValue::Bool(true));
-            Ok(JsonValue::Object(object))
-        }
-        CborValue::Simple(value) => {
-            let mut object = JsonMap::new();
-            object.insert("$simple".to_owned(), JsonValue::Number(value.into()));
-            Ok(JsonValue::Object(object))
-        }
-    }
+    cbor_json::to_json(value, field).map_err(ShowError::InvalidData)
 }
 
 fn ulid_text(field: &str, bytes: &[u8]) -> Result<String, ShowError> {
@@ -701,16 +632,6 @@ fn ulid_text(field: &str, bytes: &[u8]) -> Result<String, ShowError> {
         .try_into()
         .map_err(|_| ShowError::InvalidData(format!("{field} must contain 16 bytes")))?;
     Ok(Ulid::from_bytes(bytes).to_string())
-}
-
-fn hex_bytes(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    encoded
 }
 
 fn optional_number(value: Option<i64>) -> String {

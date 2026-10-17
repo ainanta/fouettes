@@ -9,6 +9,7 @@
 //// 可逆性约束只活在 DDL（迁移 0002），应用层不对 inverse 为空做任何兜底。
 
 import cbor
+import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -44,6 +45,23 @@ pub type Verb {
   )
 }
 
+/// Summary: non-secret registry fields shared by namespace discovery and prompt cards.
+/// 命名空间发现与提示词卡片共用的非机密注册表字段。
+/// Invariants: rows are selected by one shared SQL resource and ordered by name.
+/// 不变量：记录由同一共享 SQL 资源筛选，并按名称排序。
+pub type VisibleVerb {
+  VisibleVerb(
+    name: String,
+    applies_to: String,
+    request_schema: BitArray,
+    preconditions: String,
+    inverse: String,
+    timeout_ms: Int,
+    policy_default: String,
+    idempotent: Int,
+  )
+}
+
 /// Summary: signature verification interface for the registration validation pipeline.
 /// 注册校验管道使用的验签接口。
 /// Params: verb is the full registration request (name, reviewers, signature).
@@ -59,6 +77,16 @@ pub type LookupError {
   VerbNotFound(name: String)
   /// Underlying SQLite error. 底层 SQLite 错误。
   LookupSqlError(error: sqlight.Error)
+}
+
+/// Summary: failures while reading the class-visible registry projection.
+/// 读取 class 可见注册表投影的失败类别。
+pub type VisibilityError {
+  /// The shared SQL resource cannot be loaded as UTF-8.
+  /// 共享 SQL 资源无法加载或不是 UTF-8。
+  QueryUnavailable
+  /// Underlying SQLite error. 底层 SQLite 错误。
+  VisibilitySqlError(error: sqlight.Error)
 }
 
 /// Summary: reads one complete registration by name without caching it.
@@ -124,6 +152,61 @@ fn verb_decoder() -> decode.Decoder(Verb) {
     registered_at:,
   ))
 }
+
+/// Summary: lists every non-secret registration visible to one node class.
+/// 列出一个节点类别可见的全部非机密注册项。
+/// Params: node_class is matched as one complete comma-separated class token.
+/// node_class 按逗号分隔的完整类别标记匹配。
+/// Returns: rows in stable ascending name order; no matches returns an empty list.
+/// 按名称稳定升序返回记录；无匹配时返回空列表。
+/// Errors: shared-query loading and SQLite failures remain typed.
+/// 共享查询加载与 SQLite 失败均保留具体类型。
+/// Invariants: this is the same SQL resource used by the CLI card renderer; no rows are cached.
+/// 不变量：与 CLI 卡片渲染器使用同一 SQL 资源；不缓存任何记录。
+/// Side effects: loads the packaged SQL resource and executes one fresh SQLite query.
+/// 副作用：加载随包发布的 SQL 资源并执行一次新的 SQLite 查询。
+pub fn list_visible_for_class(
+  store store: Store,
+  node_class node_class: String,
+) -> Result(List(VisibleVerb), VisibilityError) {
+  use encoded_query <- result.try(
+    visible_verbs_query() |> result.replace_error(QueryUnavailable),
+  )
+  use query <- result.try(
+    bit_array.to_string(encoded_query) |> result.replace_error(QueryUnavailable),
+  )
+  sqlight.query(
+    query,
+    on: connection.connection(store),
+    with: [sqlight.text(node_class)],
+    expecting: visible_verb_decoder(),
+  )
+  |> result.map_error(VisibilitySqlError)
+}
+
+fn visible_verb_decoder() -> decode.Decoder(VisibleVerb) {
+  use name <- decode.subfield([0], decode.string)
+  use applies_to <- decode.subfield([1], decode.string)
+  use request_schema <- decode.subfield([2], decode.bit_array)
+  use preconditions <- decode.subfield([3], decode.string)
+  use inverse <- decode.subfield([4], decode.string)
+  use timeout_ms <- decode.subfield([5], decode.int)
+  use policy_default <- decode.subfield([6], decode.string)
+  use idempotent <- decode.subfield([7], decode.int)
+  decode.success(VisibleVerb(
+    name:,
+    applies_to:,
+    request_schema:,
+    preconditions:,
+    inverse:,
+    timeout_ms:,
+    policy_default:,
+    idempotent:,
+  ))
+}
+
+@external(erlang, "registry_ffi", "visible_verbs_query")
+fn visible_verbs_query() -> Result(BitArray, Nil)
 
 /// Summary: constructs CA-backed reviewer verification with an explicit trust policy.
 /// 使用显式信任策略构造基于 CA 的 reviewer 验签器。

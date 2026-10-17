@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use fouettes::goal_show;
+use fouettes::{goal_show, prompt};
 use fouettes_proto::{Qid, QidType, Ulid};
 
 fn main() {
@@ -18,8 +18,9 @@ fn run() -> i32 {
         }
         Some(command) if command == "qid" => run_qid(args.next(), args.next()),
         Some(command) if command == "goal" => run_goal(args.collect()),
+        Some(command) if command == "render-prompt" => run_render_prompt(args.collect()),
         Some(command) if command == "--help" || command == "-h" => {
-            println!("usage: fouettes [qid <path> | goal show <id> [--json]]");
+            println!("usage: fouettes [qid <path> | goal show <id> [--json] | render-prompt --class <name>]");
             0
         }
         Some(command) => {
@@ -58,13 +59,10 @@ fn run_goal(args: Vec<OsString>) -> i32 {
             return 2;
         }
     };
-    let database_path = std::env::var_os("FOUETTES_HUB_DB_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("fouettes-hub.db"));
-    if database_path.as_os_str().is_empty() {
-        eprintln!("error: FOUETTES_HUB_DB_PATH must not be empty");
-        return 2;
-    }
+    let database_path = match hub_database_path() {
+        Ok(path) => path,
+        Err(()) => return 2,
+    };
     let report = match goal_show::load(&database_path, &goal_id) {
         Ok(report) => report,
         Err(error) => {
@@ -90,6 +88,56 @@ fn run_goal(args: Vec<OsString>) -> i32 {
             eprintln!("error: {error}");
             1
         }
+    }
+}
+
+fn run_render_prompt(args: Vec<OsString>) -> i32 {
+    let args = match args
+        .into_iter()
+        .map(OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(args) => args,
+        Err(_) => {
+            eprintln!("error: render-prompt arguments must be valid UTF-8");
+            return 2;
+        }
+    };
+    let node_class = match args.as_slice() {
+        [flag, node_class] if flag == "--class" && !node_class.is_empty() => node_class,
+        _ => {
+            eprintln!("error: render-prompt accepts --class <non-empty-name>");
+            print_usage();
+            return 2;
+        }
+    };
+    let database_path = match hub_database_path() {
+        Ok(path) => path,
+        Err(()) => return 2,
+    };
+    let rendered = prompt::load(&database_path, node_class)
+        .and_then(|cards| prompt::render(node_class, &cards));
+    match rendered {
+        Ok(rendered) => {
+            print!("{rendered}");
+            0
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            1
+        }
+    }
+}
+
+fn hub_database_path() -> Result<PathBuf, ()> {
+    let path = std::env::var_os("FOUETTES_HUB_DB_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("fouettes-hub.db"));
+    if path.as_os_str().is_empty() {
+        eprintln!("error: FOUETTES_HUB_DB_PATH must not be empty");
+        Err(())
+    } else {
+        Ok(path)
     }
 }
 
@@ -125,7 +173,9 @@ fn run_qid(path: Option<OsString>, extra: Option<OsString>) -> i32 {
 }
 
 fn print_usage() {
-    eprintln!("usage: fouettes [qid <path> | goal show <id> [--json]]");
+    eprintln!(
+        "usage: fouettes [qid <path> | goal show <id> [--json] | render-prompt --class <name>]"
+    );
 }
 
 fn print_banner() {
