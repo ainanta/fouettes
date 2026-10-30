@@ -134,7 +134,7 @@ pub fn write_when_client_ignores_read_only_mode_returns_eperm_test() {
   })
 }
 
-pub fn read_when_client_ignores_write_only_mode_returns_eperm_test() {
+pub fn read_when_service_ctl_is_read_write_returns_definition_and_allows_write_test() {
   with_store(fn(store) {
     register_verb(store, "svc.deploy")
     let state = attached_state(store, identity.Operations)
@@ -155,14 +155,14 @@ pub fn read_when_client_ignores_write_only_mode_returns_eperm_test() {
         walked.state,
         wire.Getattr(tag: 4, fid: 2, request_mask: 0x7FF),
       )
-    let assert wire.GetattrReply(tag: 4, mode: 128, ..) = stated.response
+    let assert wire.GetattrReply(tag: 4, mode: 384, ..) = stated.response
 
     let read =
       connection.handle_request(
         stated.state,
         wire.Read(tag: 5, fid: 2, offset: 0, count: 1),
       )
-    assert read.response == wire.ErrorReply(tag: 5, errno: 1)
+    let assert wire.ReadReply(tag: 5, data: _) = read.response
 
     let written =
       connection.handle_request(

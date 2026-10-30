@@ -13,6 +13,8 @@ const status_permissions: Int = 256
 
 const ctl_permissions: Int = 128
 
+const service_ctl_permissions: Int = 384
+
 const directory_flag: Int = 2_147_483_648
 
 /// Summary: returns display-only permissions for a resolved namespace entry.
@@ -29,10 +31,28 @@ pub fn for_entry(entry: Entry) -> Int {
         False -> directory_flag + directory_permissions
       }
     projection.File ->
-      case entry.path == "/goal/new" || string.contains(entry.path, "/ctl/") {
+      case entry.path == "/goal/new" || is_approval_path(entry.path) {
         True -> ctl_permissions
-        False -> status_permissions
+        False ->
+          case is_service_ctl_path(entry.path) {
+            True -> service_ctl_permissions
+            False -> status_permissions
+          }
       }
+  }
+}
+
+fn is_approval_path(path: String) -> Bool {
+  case string.split(path, "/") {
+    ["", "goal", goal_id, "ctl", "approve-rollback"] -> goal_id != ""
+    _ -> False
+  }
+}
+
+fn is_service_ctl_path(path: String) -> Bool {
+  case string.split(path, "/") {
+    ["", "svc", service, "ctl", verb] -> service != "" && verb != ""
+    _ -> False
   }
 }
 

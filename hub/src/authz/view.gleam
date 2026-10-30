@@ -94,7 +94,7 @@ pub fn authorize(
             False -> Ok(Nil)
           }
         Write ->
-          case is_write_only_file_path(path) {
+          case is_write_only_file_path(path) || is_service_ctl_path(path) {
             True -> Ok(Nil)
             False -> Error(OperationDenied)
           }
@@ -124,13 +124,12 @@ fn is_approval_path(path: String) -> Bool {
 }
 
 fn is_write_only_file_path(path: String) -> Bool {
-  path == "/goal/new" || is_ctl_file_path(path)
+  path == "/goal/new" || is_approval_path(path)
 }
 
-fn is_ctl_file_path(path: String) -> Bool {
-  case list.reverse(string.split(path, "/")) {
-    [] -> False
-    ["", ..] -> False
-    [_, ..parents] -> list.contains(parents, "ctl")
+fn is_service_ctl_path(path: String) -> Bool {
+  case string.split(path, "/") {
+    ["", "svc", service, "ctl", verb] -> service != "" && verb != ""
+    _ -> False
   }
 }

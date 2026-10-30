@@ -85,6 +85,30 @@ pub fn execute_when_verb_is_unregistered_rejects_before_lock_test() {
   })
 }
 
+pub fn execute_when_goal_verb_is_unregistered_preserves_action_budget_test() {
+  with_store(fn(store) {
+    reset_trace()
+    let goal_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    goal_fixtures.ensure(store, goal_id)
+    let dependencies =
+      pipeline.Dependencies(..default_dependencies(), context: fn(_, _) {
+        runtime.IntentContext(
+          ..fixed_context_with_id(<<19:128>>),
+          goal_id:,
+          idempotency_key: "goal-missing-verb",
+        )
+      })
+    let result = execute(store, "/svc/web/ctl/missing", <<"{}">>, dependencies)
+    assert result
+      == Error(pipeline.RegistryFailed(registry.VerbNotFound("missing")))
+    let assert Ok(entry) = budget_store.get(store, goal_id)
+    assert entry.ledger.actions_reserved == 0
+    assert entry.ledger.actions_settled == 0
+    assert journal_count(store) == 0
+    assert sent_messages() == []
+  })
+}
+
 pub fn execute_when_arguments_violate_schema_rejects_before_conditions_test() {
   with_store(fn(store) {
     reset_trace()

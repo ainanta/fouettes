@@ -1,6 +1,7 @@
 //// Projection validation and static-skeleton tests.
 //// 投影校验与静态骨架测试。
 
+import cbor
 import gleam/list
 import gleam/option.{None}
 import gleam/string
@@ -123,6 +124,17 @@ pub fn ctl_projection_when_class_filters_matches_registry_visibility_test() {
       "svc.deploy", "svc.start", "svc.stop",
     ])
     assert_ctl_names_match_registry(store, "isolated", "sandbox", [])
+
+    let assert Ok(definition) =
+      projection.resolve(store:, path: "/svc/web/ctl/svc.deploy")
+    assert definition.content
+      == cbor.encode(
+        cbor.Map([
+          #(cbor.Text("inverse"), cbor.Text("svc.deploy")),
+          #(cbor.Text("preconditions"), cbor.Text("true")),
+          #(cbor.Text("request_schema"), cbor.Bytes(<<0xA0>>)),
+        ]),
+      )
   })
 }
 

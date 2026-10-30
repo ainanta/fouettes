@@ -80,7 +80,9 @@ pub fn authorize_when_mode_differs_enforces_read_and_write_independently_test() 
   assert view.authorize(current, "/goal/new", view.Read)
     == Error(view.OperationDenied)
   assert view.authorize(current, "/svc/web/ctl/svc.deploy", view.Read)
-    == Error(view.OperationDenied)
+    == Ok(Nil)
+  assert view.authorize(current, "/goal/goal-1/ctl/approve-rollback", view.Read)
+    == Error(view.NotVisible)
   assert view.authorize(current, "/svc/web/ctl", view.Read) == Ok(Nil)
   assert view.authorize(current, "/node", view.Stat) == Error(view.NotVisible)
 }
@@ -110,6 +112,8 @@ pub fn approve_rollback_when_key_class_differs_exposes_only_operations_and_emerg
   let path = "/goal/goal-1/ctl/approve-rollback"
   assert view.authorize(view.for_identity(operations), path, view.Write)
     == Ok(Nil)
+  assert view.authorize(view.for_identity(operations), path, view.Read)
+    == Error(view.OperationDenied)
   assert view.authorize(view.for_identity(emergency), path, view.Write)
     == Ok(Nil)
   assert view.authorize(view.for_identity(development), path, view.Write)
@@ -124,7 +128,7 @@ pub fn mode_when_entry_kind_differs_returns_only_synthetic_permissions_test() {
   assert mode.for_entry(entry("/config", projection.Directory)) == 2_147_484_096
   assert mode.for_entry(entry("/sys/status", projection.File)) == 256
   assert mode.for_entry(entry("/svc/web/ctl/svc.deploy", projection.File))
-    == 128
+    == 384
   assert mode.for_entry(entry("/goal/new", projection.File)) == 128
 }
 

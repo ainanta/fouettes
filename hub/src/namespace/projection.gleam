@@ -259,10 +259,11 @@ fn resolve_service_path(
     ["", "svc", service_name, "ctl", verb_name] -> {
       use service <- result.try(find_service(store, services, service_name))
       use verbs <- result.try(list_ctl(store, service.node_class))
-      case list.any(verbs, fn(name) { name == verb_name }) {
-        True -> file(store, path, <<>>)
-        False -> Error(NotFound)
-      }
+      use verb <- result.try(
+        list.find(verbs, fn(verb) { verb.name == verb_name })
+        |> result.replace_error(NotFound),
+      )
+      file(store, path, control_definition(verb))
     }
     ["", "node", node_name] -> {
       use _node <- result.try(find_service(store, services, node_name))
@@ -327,11 +328,13 @@ fn list_children(
         ["", "svc", service_name, "ctl"] -> {
           use service <- result.try(find_service(store, services, service_name))
           use verbs <- result.try(list_ctl(store, service.node_class))
-          list.try_map(verbs, fn(verb_name) {
-            use entry <- result.try(
-              file(store, child_path(path, verb_name), <<>>),
-            )
-            Ok(Child(name: verb_name, entry:))
+          list.try_map(verbs, fn(verb) {
+            use entry <- result.try(file(
+              store,
+              child_path(path, verb.name),
+              control_definition(verb),
+            ))
+            Ok(Child(name: verb.name, entry:))
           })
         }
         _ -> Error(NotFound)
@@ -511,12 +514,19 @@ fn qid_type(kind: EntryKind) -> qid.QidType {
 fn list_ctl(
   store: Store,
   node_class: String,
-) -> Result(List(String), ProjectionError) {
-  use verbs <- result.try(
-    registry.list_visible_for_class(store:, node_class:)
-    |> result.map_error(RegistryError),
+) -> Result(List(registry.VisibleVerb), ProjectionError) {
+  registry.list_visible_for_class(store:, node_class:)
+  |> result.map_error(RegistryError)
+}
+
+fn control_definition(verb: registry.VisibleVerb) -> BitArray {
+  cbor.encode(
+    cbor.Map([
+      #(cbor.Text("inverse"), cbor.Text(verb.inverse)),
+      #(cbor.Text("preconditions"), cbor.Text(verb.preconditions)),
+      #(cbor.Text("request_schema"), cbor.Bytes(verb.request_schema)),
+    ]),
   )
-  Ok(list.map(verbs, fn(verb) { verb.name }))
 }
 
 fn find_service(

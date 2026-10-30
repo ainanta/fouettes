@@ -2,6 +2,7 @@
 //// 覆盖协商、attach、walk、read 与 getattr 的真实字节读路径测试。
 
 import authz/identity
+import cbor
 import gleam/bit_array
 import gleam/list
 import gleam/option.{None}
@@ -188,6 +189,14 @@ pub fn ctl_readdir_when_registry_changes_is_immediately_visible_test() {
     let assert Ok(verb_qid) =
       qid.from_path("/svc/web/ctl/svc.audit", qid.File, 0)
     assert verb.response == wire.WalkReply(tag: 7, qids: [verb_qid])
+    let definition =
+      cbor.encode(
+        cbor.Map([
+          #(cbor.Text("inverse"), cbor.Text("svc.audit")),
+          #(cbor.Text("preconditions"), cbor.Text("true")),
+          #(cbor.Text("request_schema"), cbor.Bytes(<<0xA0>>)),
+        ]),
+      )
     let stated =
       connection.handle_frame(
         verb.state,
@@ -198,9 +207,15 @@ pub fn ctl_readdir_when_registry_changes_is_immediately_visible_test() {
         tag: 8,
         valid: 0x7FF,
         qid: verb_qid,
-        mode: 128,
-        size: 0,
+        mode: 384,
+        size: bit_array.byte_size(definition),
       )
+    let read =
+      connection.handle_frame(
+        stated.state,
+        read_frame(tag: 9, fid: 3, offset: 0, count: 4096),
+      )
+    assert read_data(read) == definition
   })
 }
 

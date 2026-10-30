@@ -273,6 +273,25 @@ class McpBridgeTest(unittest.TestCase):
                     1,
                 ),
             )
+            connection.execute(
+                "INSERT INTO verbs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "svc.deploy",
+                    "people",
+                    "svc",
+                    b"\xa0",
+                    "true",
+                    "svc.deploy",
+                    0,
+                    None,
+                    5000,
+                    "abort",
+                    1,
+                    b"",
+                    "",
+                    1,
+                ),
+            )
         cls.node = FakeNode(cls.intent_port)
         bridge_environment = os.environ.copy()
         bridge_environment.update(
@@ -324,7 +343,7 @@ class McpBridgeTest(unittest.TestCase):
         self.assertEqual(verbs["_meta"]["ttlMs"], 30_000)
         self.assertEqual(
             [entry["name"] for entry in verbs["structuredContent"]["entries"]],
-            ["svc.stop"],
+            ["svc.deploy", "svc.stop"],
         )
         status = self.mcp.tool("read", {"path": "/sys/status"})
         self.assertEqual(status["structuredContent"]["value"], "ok\n")
@@ -333,12 +352,30 @@ class McpBridgeTest(unittest.TestCase):
         self.assertEqual(stat["structuredContent"]["mode"], 0o400)
         self.assertEqual(stat["structuredContent"]["size"], 3)
 
-    def test_02_intent_task_reaches_terminal_result_without_stale_status(self):
-        created = self.mcp.tool(
-            "write",
-            {"path": f"/svc/{NODE_NAME}/ctl/svc.stop", "body": {}},
-            tasks=True,
+    def test_02_skill_checklist_deploy_reaches_terminal_result_without_stale_status(
+        self,
+    ):
+        verbs = self.mcp.tool("walk", {"path": f"/svc/{NODE_NAME}/ctl"})
+        listing = verbs["structuredContent"]
+        deploy = next(
+            entry for entry in listing["entries"] if entry["name"] == "svc.deploy"
         )
+        path = f"{listing['path']}/{deploy['name']}"
+        definition = self.mcp.tool("read", {"path": path})
+        self.assertEqual(
+            definition["structuredContent"]["value"],
+            {
+                "inverse": "svc.deploy",
+                "preconditions": "true",
+                "request_schema": {"$bytes": "a0"},
+            },
+        )
+        self.assertEqual(definition["_meta"]["ttlMs"], 0)
+        stat = self.mcp.tool("stat", {"path": path})
+        self.assertEqual(stat["structuredContent"]["mode"], 0o600)
+        self.assertGreater(stat["structuredContent"]["size"], 0)
+
+        created = self.mcp.tool("write", {"path": path, "body": {}}, tasks=True)
         self.assertEqual(created["resultType"], "task")
         self.assertTrue(created["taskId"].startswith("intent:"))
         task = self.wait_for_task(created["taskId"], {"working", "completed"})
@@ -442,6 +479,28 @@ class McpBridgeTest(unittest.TestCase):
             (GOAL_ID,),
             "completed",
         )
+
+    def test_05_unlisted_control_write_rejects_without_journal_or_budget_entries(self):
+        accounting = (
+            "SELECT (SELECT COUNT(*) FROM twrite_journal), "
+            "(SELECT COUNT(*) FROM goal_budget_reservations)"
+        )
+        with open_database(self.database_path) as connection:
+            before = connection.execute(accounting).fetchone()
+        response = self.raw_call(
+            "tools/call",
+            {
+                "name": "write",
+                "arguments": {
+                    "path": f"/svc/{NODE_NAME}/ctl/not-listed",
+                    "body": {},
+                },
+                "_meta": TASKS_META,
+            },
+        )
+        self.assertIn("error", response)
+        with open_database(self.database_path) as connection:
+            self.assertEqual(connection.execute(accounting).fetchone(), before)
 
     def raw_call(self, method, params):
         identifier = self.mcp.next_id

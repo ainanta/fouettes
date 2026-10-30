@@ -112,6 +112,11 @@ pub const EXECUTOR_HEALTH_VISIBLE_FIELDS: [&str; 4] =
 /// 连接本地写受理回执中可见的字段。
 pub const WRITE_RECEIPT_VISIBLE_FIELDS: [&str; 3] = ["goal_id", "intent_id", "path"];
 
+/// Summary: non-secret registered fields visible when reading a service control definition.
+/// 读取服务控制定义时可见的非机密注册字段。
+pub const CONTROL_DEFINITION_VISIBLE_FIELDS: [&str; 3] =
+    ["inverse", "preconditions", "request_schema"];
+
 /// Summary: fields visible in live Goal status, including the correlated approval Intent.
 /// 实时 Goal 状态中可见的字段，包括关联的批准 Intent。
 pub const GOAL_STATUS_VISIBLE_FIELDS: [&str; 7] = [
@@ -208,6 +213,7 @@ pub fn is_field_visible(object: &str, field: &str) -> bool {
         "execution_error" => EXECUTION_ERROR_VISIBLE_FIELDS.contains(&field),
         "executor_health" => EXECUTOR_HEALTH_VISIBLE_FIELDS.contains(&field),
         "write_receipt" => WRITE_RECEIPT_VISIBLE_FIELDS.contains(&field),
+        "control_definition" => CONTROL_DEFINITION_VISIBLE_FIELDS.contains(&field),
         "goal_status" => GOAL_STATUS_VISIBLE_FIELDS.contains(&field),
         "intent_status" => INTENT_STATUS_VISIBLE_FIELDS.contains(&field),
         "intent_event" => INTENT_EVENT_VISIBLE_FIELDS.contains(&field),
@@ -278,6 +284,7 @@ mod tests {
     fn bridge_fields_are_visible_but_unregistered_fields_are_denied() {
         for (object, fields) in [
             ("write_receipt", &WRITE_RECEIPT_VISIBLE_FIELDS[..]),
+            ("control_definition", &CONTROL_DEFINITION_VISIBLE_FIELDS[..]),
             ("goal_status", &GOAL_STATUS_VISIBLE_FIELDS[..]),
             ("intent_status", &INTENT_STATUS_VISIBLE_FIELDS[..]),
             ("intent_event", &INTENT_EVENT_VISIBLE_FIELDS[..]),

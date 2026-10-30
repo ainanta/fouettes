@@ -3,7 +3,7 @@
 
 set shell := ["sh", "-eu", "-c"]
 
-ci: fmt lint test prompt-cards build
+ci: fmt lint test prompt-cards skill-context build
     @echo "ci: ok"
 
 fmt:
@@ -32,6 +32,9 @@ build:
 
 prompt-cards:
     scripts/check-prompt-cards.sh
+
+skill-context:
+    scripts/check-skill-context.sh
 
 test-sandbox:
     scripts/test-executor-sandbox.sh

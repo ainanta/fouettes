@@ -34,7 +34,7 @@
 
 - 协商 **9P2000.L**，仅实现命名空间所需的 op：Tversion/Tattach/Twalk/Tread/Twrite/Tstat(getattr)/Tclunk。symlink/xattr/lock/wstat-chmod 一律返回 EOPNOTSUPP。
   - 裁剪理由：命名空间是注册表的投影，而非真实文件系统（见 §3.1）；未使用的 op 只会扩大攻击面。
-- **合成 mode 位**：ctl 动词 `0200`（只写）、status `0400`、config 目录按密钥 `0700`。内核客户端天然提供前置拦截，服务器侧强制照旧执行，两层互不替代。
+- **合成 mode 位**：服务 ctl 动词 `0600`（读写，读取返回公开定义，写入提交命令），`/goal/new` 与批准 ctl `0200`（只写），status `0400`、config 目录按密钥 `0700`。内核客户端天然提供前置拦截，服务器侧强制照旧执行，两层互不替代。
 - **挂载强制 `cache=none`**：内核属性缓存会导致 status 刷新不可见，该兼容性代价写入运维文档。
 - **Twrite = 一次完整的动词消息**，body 上限 64KiB，超限返回 Rerror。
 - 认证在连接层完成：mTLS，证书即密钥（由 enrollment CA 签发）。Tattach 仅选择视图，无会话状态。
@@ -347,11 +347,13 @@ Agent 以既有 `failure` 响应的 `human_approval_required` 稳定错误码打
 
 ### 7.3 Skill（操作准则）
 
-1. 写 ctl 文件就是发命令（write 接受 JSON）；读 ctl 文件查看定义（返回 schema/前置条件/逆操作）。
+1. 写服务 ctl 文件就是发命令（write 接受 JSON）；读服务 ctl 文件查看公开定义（返回 `request_schema`、前置条件、逆操作）。`/goal/new` 写 manifest YAML 文本，批准 ctl 仍为只写入口。
 2. 写完后使用返回的 taskId 调用 `tasks/get` 读取实时结果，不要在 write 上等待；Goal 也可直接读取 `/goal/<id>/status`，独立 Intent 可读取 `/intent/<id>/status`。
-3. 动词只能通过目录列举发现；构造不存在的路径会消耗预算。
+3. 动词只能通过目录列举发现；不要构造不存在的路径。
 
-对不存在路径的写入无法通过 qid 校验（安全性由 qid 保证），但每次尝试消耗 max-actions 预算；操作准则用于减少此类无效尝试。
+对不存在路径的写入在 qid、视图或注册表校验阶段拒绝。独立外部 ctl 没有 Goal 关联，不扣任何 Goal 的 `max-actions`；Goal 内未注册动词也在预算预扣前拒绝。只有进入 Goal 派发的 Intent 才按 §4.3 固定消耗一步且失败不退还；操作准则用于减少无效请求，不能虚构未知路径的预算账目。
+
+发布时由 `scripts/package-skill-context.sh <class> <output.tar.gz>` 将操作准则与同一注册表即时 `render-prompt` 的卡片打入一个确定性发布包；skill 本身不得复制注册表数据，包内卡片路径固定为 `fouettes-ops/references/verbs.md`。
 
 ### 7.4 JSON/CBOR 边界
 
