@@ -202,7 +202,9 @@ pub fn encode(qid: Qid) -> BitArray {
   )
 }
 
-fn type_code(qid_type: QidType) -> Int {
+/// Summary: returns the numeric 9P type code for persistence or wire encoding.
+/// 返回用于持久化或线上编码的 9P 类型数值。
+pub fn type_code(qid_type: QidType) -> Int {
   case qid_type {
     File -> 0
     Directory -> 0x80

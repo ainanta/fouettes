@@ -5,11 +5,13 @@ import cbor
 import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/list
-import gleam/option.{Some}
+import gleam/option.{None, Some}
 import gleam/string
 import intent
 import namespace/projection
+import qid
 import sqlight
+import store/audit
 import store/connection
 import store/intent_projection
 import store/journal
@@ -53,6 +55,7 @@ pub fn intent_projection_when_responses_arrive_preserves_status_and_event_prefix
     assert rejected.state == "rejected"
     assert rejected.reason == option.Some("stale fencing token")
     assert rejection_audit_count(store) == 1
+    assert_rejection_audit(store, intent_id)
 
     let assert Ok(rejected_events) =
       intent_projection.list_events(store, intent_id)
@@ -189,10 +192,12 @@ fn append_intent(store: connection.Store, intent_id: BitArray) -> Nil {
       store:,
       entry: journal.Entry(
         actor: "operations-key",
+        actor_fingerprint: "operations-key",
         path: "/svc/web/ctl/svc.stop",
         before_image: <<0xa0>>,
         intent: work_order,
         accepted_at: 1_762_000_000_123,
+        occurred_at: "2026-11-29T00:00:00.000Z",
       ),
     )
   Nil
@@ -212,6 +217,28 @@ fn record(
       received_at:,
       occurred_at: "2026-11-29T00:00:00.000Z",
     )
+  Nil
+}
+
+fn assert_rejection_audit(store: connection.Store, intent_id: BitArray) -> Nil {
+  let assert Ok(rows) = audit.list_range(store:, first_id: 1, last_id: 1000)
+  let assert [row] =
+    list.filter(rows, fn(row) { row.action == "intent.rejected" })
+  assert row.actor == "node-fingerprint"
+  assert row.path == "/svc/web/ctl/svc.stop"
+  assert row.qid_type == qid.File
+  assert row.qid_version == 1
+  assert row.verb == Some("svc.stop")
+  assert row.args_hash == Some(audit.hash_cbor(<<0xa0>>))
+  assert row.result_hash == None
+  assert row.prev_hash == None
+  assert row.severity == "info"
+  assert row.goal_id == None
+  let assert Ok(cbor.Map(fields)) = cbor.decode(row.detail)
+  assert list.key_find(fields, cbor.Text("intent_id"))
+    == Ok(cbor.Bytes(intent_id))
+  assert list.key_find(fields, cbor.Text("reason"))
+    == Ok(cbor.Text("stale fencing token"))
   Nil
 }
 

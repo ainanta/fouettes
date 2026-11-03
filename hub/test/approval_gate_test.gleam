@@ -21,6 +21,7 @@ import namespace/projection
 import qid
 import sqlight
 import store/approval as approval_store
+import store/audit
 import store/budget as budget_store
 import store/connection
 import store/journal
@@ -695,10 +696,12 @@ fn append_rollback_verb(
       store:,
       entry: journal.Entry(
         actor: "operations-key",
+        actor_fingerprint: "operations-key",
         path: "/svc/web/ctl/" <> verb,
         before_image: <<0xa0>>,
         intent: work_order,
         accepted_at: 10,
+        occurred_at: "2026-11-24T00:00:00.000Z",
       ),
     )
   Nil
@@ -835,7 +838,7 @@ fn assert_approval_audit(
 ) -> Nil {
   let assert Ok([row]) =
     sqlight.query(
-      "SELECT actor, severity, path, qid_path, detail FROM audit
+      "SELECT actor, severity, path, qid_path, detail, qid_type, qid_version, verb, args_hash, result_hash, prev_hash FROM audit
        WHERE action = 'goal.rollback_approved'",
       on: connection.connection(store),
       with: [],
@@ -854,6 +857,12 @@ fn assert_approval_audit(
   let assert Ok(expected) = qid.hash_path(row.path)
   assert path == expected
   assert row.qid_path == qid.path_hash_to_signed(expected)
+  assert row.qid_type == 0
+  assert row.qid_version == 2
+  assert row.verb == Some("approve-rollback")
+  assert row.args_hash == Some(audit.hash_cbor(<<0xa0>>))
+  assert row.result_hash == None
+  assert row.prev_hash == None
   Nil
 }
 
@@ -864,6 +873,12 @@ type AuditRow {
     path: String,
     qid_path: Int,
     detail: BitArray,
+    qid_type: Int,
+    qid_version: Int,
+    verb: option.Option(String),
+    args_hash: option.Option(BitArray),
+    result_hash: option.Option(BitArray),
+    prev_hash: option.Option(BitArray),
   )
 }
 
@@ -873,7 +888,25 @@ fn audit_decoder() -> decode.Decoder(AuditRow) {
   use path <- decode.subfield([2], decode.string)
   use qid_path <- decode.subfield([3], decode.int)
   use detail <- decode.subfield([4], decode.bit_array)
-  decode.success(AuditRow(actor:, severity:, path:, qid_path:, detail:))
+  use qid_type <- decode.subfield([5], decode.int)
+  use qid_version <- decode.subfield([6], decode.int)
+  use verb <- decode.subfield([7], decode.optional(decode.string))
+  use args_hash <- decode.subfield([8], decode.optional(decode.bit_array))
+  use result_hash <- decode.subfield([9], decode.optional(decode.bit_array))
+  use prev_hash <- decode.subfield([10], decode.optional(decode.bit_array))
+  decode.success(AuditRow(
+    actor:,
+    severity:,
+    path:,
+    qid_path:,
+    detail:,
+    qid_type:,
+    qid_version:,
+    verb:,
+    args_hash:,
+    result_hash:,
+    prev_hash:,
+  ))
 }
 
 fn stored_epoch(store: connection.Store, name: String) -> Int {

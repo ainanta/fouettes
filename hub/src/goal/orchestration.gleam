@@ -104,6 +104,7 @@ pub fn dispatch_action(
     path:,
     body:,
     actor: internal_actor,
+    goal_id:,
     dependencies: pipeline_dependencies(
       dependencies,
       context,
@@ -453,6 +454,7 @@ fn dispatch_probe(
       path:,
       body: cbor.encode(cbor.Map([])),
       actor: internal_actor,
+      goal_id: goal.id,
       dependencies: pipeline_dependencies(
         dependencies,
         context,
@@ -788,6 +790,7 @@ fn dispatch_registered_inverse(
       path:,
       body: plan.args,
       actor: internal_actor,
+      goal_id: goal.id,
       dependencies: pipeline_dependencies(
         dependencies,
         context,
@@ -841,10 +844,12 @@ fn dispatch_builtin_inverse(
   let entry =
     journal.Entry(
       actor: internal_actor,
+      actor_fingerprint: internal_actor,
       path: original.target <> "/ctl/" <> plan.name,
       before_image: cbor.encode(cbor.Map([])),
       intent: work_order,
       accepted_at: metadata.accepted_at,
+      occurred_at: metadata.occurred_at,
     )
   case
     orchestration_store.append_compensation(store, entry, original.intent_id)

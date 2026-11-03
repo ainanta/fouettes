@@ -20,10 +20,13 @@ import goal/runtime as goal_runtime
 import intent
 import namespace/projection
 import qid
+import sqlight
+import store/audit
 import store/budget as budget_store
 import store/connection.{type Store}
 import store/journal
 import store/node_identity
+import store/qid_versions
 import store/registry
 import store/target_lock
 import verb/agent_channel
@@ -90,6 +93,7 @@ pub type PipelineError {
   TargetLockFailed(error: target_lock.LockError)
   FencingFailed(error: node_identity.IdentityError)
   JournalFailed(error: journal.JournalError)
+  AuditFailed(error: audit.AuditError)
   BudgetExceeded(dimension: budget.Dimension)
   BudgetFailed(error: budget_store.BudgetError)
   InterventionFailed(error: engine.EngineError)
@@ -153,6 +157,29 @@ pub fn execute(
   request request: Request,
   dependencies dependencies: Dependencies,
 ) -> Result(Accepted, PipelineError) {
+  let outcome = execute_request(store, services, request, dependencies)
+  let goal_id = case goal_approval.goal_id_from_path(request.path) {
+    option.Some(value) -> value
+    option.None -> ""
+  }
+  finish_attempt(
+    store,
+    request.path,
+    request.body,
+    Json,
+    identity.fingerprint(request.connection_identity),
+    goal_id,
+    dependencies,
+    outcome,
+  )
+}
+
+fn execute_request(
+  store: Store,
+  services: projection.ServiceSource,
+  request: Request,
+  dependencies: Dependencies,
+) -> Result(Accepted, PipelineError) {
   let body_size = bit_array.byte_size(request.body)
   case body_size > max_body_size {
     True -> Error(BodyTooLarge(size: body_size, limit: max_body_size))
@@ -208,17 +235,31 @@ pub fn execute(
 /// Summary: executes the ordinary registered-verb pipeline for a trusted Hub-internal goal.
 /// 为受信 Hub 内部 Goal 执行普通注册动词管道。
 /// Invariants: body is deterministic CBOR and never enters the JSON bridge; external view
-/// authorization is replaced by the internal caller boundary;
-/// registry, schema, preconditions, target locks, budget, journal and transport are unchanged.
+/// authorization is replaced by the internal caller boundary; goal_id associates every
+/// pre-acceptance rejection with the same goal audit trail.
 /// 不变量：body 为确定性 CBOR，绝不进入 JSON 桥；外部视图鉴权由内部调用边界替代；
-/// 注册表、schema、前置条件、目标锁、预算、journal 与传输保持原有语义。
+/// goal_id 将每次受理前拒绝关联到同一 Goal 审计轨迹。
 pub fn execute_internal(
   store store: Store,
   services services: projection.ServiceSource,
   path path: String,
   body body: BitArray,
   actor actor: String,
+  goal_id goal_id: String,
   dependencies dependencies: Dependencies,
+) -> Result(Accepted, PipelineError) {
+  let outcome =
+    execute_internal_request(store, services, path, body, actor, dependencies)
+  finish_attempt(store, path, body, Cbor, actor, goal_id, dependencies, outcome)
+}
+
+fn execute_internal_request(
+  store: Store,
+  services: projection.ServiceSource,
+  path: String,
+  body: BitArray,
+  actor: String,
+  dependencies: Dependencies,
 ) -> Result(Accepted, PipelineError) {
   let body_size = bit_array.byte_size(body)
   case body_size > max_body_size {
@@ -239,6 +280,222 @@ pub fn execute_internal(
           )
       }
   }
+}
+
+fn finish_attempt(
+  store: Store,
+  path: String,
+  body: BitArray,
+  encoding: BodyEncoding,
+  actor_fingerprint: String,
+  goal_id: String,
+  dependencies: Dependencies,
+  outcome: Result(Accepted, PipelineError),
+) -> Result(Accepted, PipelineError) {
+  case outcome {
+    Ok(accepted) -> Ok(accepted)
+    Error(JournalFailed(journal.AuditFailed(error))) ->
+      Error(AuditFailed(error))
+    Error(AuditFailed(error)) -> Error(AuditFailed(error))
+    Error(error) ->
+      case should_audit_rejection(error) {
+        False -> Error(error)
+        True ->
+          case
+            append_rejection(
+              store,
+              path,
+              body,
+              encoding,
+              actor_fingerprint,
+              goal_id,
+              dependencies.occurred_at(),
+              error,
+            )
+          {
+            Ok(Nil) -> Error(error)
+            Error(audit_error) -> Error(AuditFailed(audit_error))
+          }
+      }
+  }
+}
+
+fn should_audit_rejection(error: PipelineError) -> Bool {
+  case error {
+    IntentEncodingFailed(_)
+    | SendFailed(_)
+    | BudgetFailed(_)
+    | ApprovalFailed(goal_approval.IntentEncodingFailed(_))
+    | ApprovalFailed(goal_approval.SendFailed(_))
+    | ApprovalFailed(goal_approval.BudgetFailed(_)) -> False
+    _ -> True
+  }
+}
+
+fn append_rejection(
+  store: Store,
+  path: String,
+  body: BitArray,
+  encoding: BodyEncoding,
+  actor: String,
+  goal_id: String,
+  occurred_at: String,
+  error: PipelineError,
+) -> Result(Nil, audit.AuditError) {
+  case qid.validate_canonical_path(path) {
+    Error(_) -> Ok(Nil)
+    Ok(_) -> {
+      let args_hash = rejected_args_hash(store, path, body, encoding)
+      let verb = rejected_verb(path)
+      let detail =
+        cbor.encode(
+          cbor.Map([
+            #(cbor.Text("body_size"), cbor.Uint(bit_array.byte_size(body))),
+            #(cbor.Text("goal_id"), cbor.Text(goal_id)),
+            #(cbor.Text("reason"), cbor.Text(rejection_reason(error))),
+          ]),
+        )
+      let conn = connection.connection(store)
+      use _ <- result.try(exec_audit(conn, "BEGIN IMMEDIATE"))
+      let outcome = {
+        use hash <- result.try(
+          qid.hash_path(path)
+          |> result.map_error(fn(reason) {
+            audit.VersionError(qid_versions.InvalidPath(reason))
+          }),
+        )
+        use qid_version <- result.try(
+          qid_versions.current_version(store:, path:)
+          |> result.map_error(audit.VersionError),
+        )
+        let entry =
+          audit.Entry(
+            occurred_at:,
+            actor:,
+            action: "verb.dispatch_rejected",
+            path:,
+            qid_path: qid.path_hash_to_signed(hash),
+            qid_type: qid.File,
+            qid_version:,
+            verb:,
+            args_hash:,
+            result_hash: option.None,
+            detail:,
+          )
+        case goal_id {
+          "" ->
+            audit.insert_with_severity(store:, entry:, severity: audit.Warning)
+            |> result.map_error(audit.SqlError)
+          goal_id ->
+            audit.insert_for_goal(
+              store:,
+              entry:,
+              goal_id:,
+              severity: audit.Warning,
+            )
+        }
+      }
+      case outcome {
+        Ok(Nil) ->
+          case exec_audit(conn, "COMMIT") {
+            Ok(Nil) -> Ok(Nil)
+            Error(error) -> {
+              let _ = sqlight.exec("ROLLBACK", on: conn)
+              Error(error)
+            }
+          }
+        Error(error) -> {
+          let _ = sqlight.exec("ROLLBACK", on: conn)
+          Error(error)
+        }
+      }
+    }
+  }
+}
+
+fn rejected_args_hash(
+  store: Store,
+  path: String,
+  body: BitArray,
+  encoding: BodyEncoding,
+) -> option.Option(BitArray) {
+  case bit_array.byte_size(body) > max_body_size {
+    True -> option.None
+    False ->
+      case encoding {
+        Cbor ->
+          case cbor.decode(body) {
+            Ok(_) -> option.Some(audit.hash_cbor(body))
+            Error(_) -> option.None
+          }
+        Json -> {
+          let schema = case goal_approval.goal_id_from_path(path) {
+            option.Some(_) -> Ok(goal_approval.request_schema())
+            option.None ->
+              case parse_route(path) {
+                Ok(route) ->
+                  registry.lookup(store:, name: route.verb)
+                  |> result.map(fn(registered) { registered.request_schema })
+                  |> result.replace_error(Nil)
+                Error(_) -> Error(Nil)
+              }
+          }
+          case schema {
+            Ok(schema_bytes) ->
+              case bridge.encode(body:, schema_bytes:) {
+                Ok(encoded) -> option.Some(audit.hash_cbor(encoded))
+                Error(_) -> option.None
+              }
+            Error(Nil) -> option.None
+          }
+        }
+      }
+  }
+}
+
+fn rejected_verb(path: String) -> option.Option(String) {
+  case goal_approval.goal_id_from_path(path) {
+    option.Some(_) -> option.Some("approve-rollback")
+    option.None ->
+      case parse_route(path) {
+        Ok(route) -> option.Some(route.verb)
+        Error(_) -> option.None
+      }
+  }
+}
+
+fn rejection_reason(error: PipelineError) -> String {
+  case error {
+    BodyTooLarge(..) -> "body_too_large"
+    AuthorizationFailed(_) -> "authorization_failed"
+    ApprovalFailed(_) -> "approval_failed"
+    InvalidTarget(_) -> "invalid_target"
+    RegistryFailed(_) -> "registry_failed"
+    ProjectionFailed(_) -> "projection_failed"
+    VerbNotApplicable(..) -> "verb_not_applicable"
+    ArgumentsMalformed(_) -> "arguments_malformed"
+    BridgeFailed(_) -> "bridge_failed"
+    ArgumentsRejected(_) -> "arguments_rejected"
+    ConditionsUnavailable(_) -> "conditions_unavailable"
+    PreconditionMalformed(_) -> "precondition_malformed"
+    PreconditionFailed(_) -> "precondition_failed"
+    TargetLockFailed(_) -> "target_lock_failed"
+    FencingFailed(_) -> "fencing_failed"
+    JournalFailed(_) -> "journal_failed"
+    AuditFailed(_) -> "audit_failed"
+    BudgetExceeded(_) -> "budget_exceeded"
+    BudgetFailed(_) -> "budget_failed"
+    InterventionFailed(_) -> "intervention_failed"
+    IntentEncodingFailed(_) -> "intent_encoding_failed"
+    SendFailed(_) -> "send_failed"
+  }
+}
+
+fn exec_audit(
+  conn: sqlight.Connection,
+  sql: String,
+) -> Result(Nil, audit.AuditError) {
+  sqlight.exec(sql, on: conn) |> result.map_error(audit.SqlError)
 }
 
 fn execute_service(
@@ -301,10 +558,12 @@ fn execute_service(
   let entry =
     journal.Entry(
       actor: actor_name,
+      actor_fingerprint:,
       path:,
       before_image:,
       intent: work_order,
       accepted_at: context.accepted_at,
+      occurred_at: dependencies.occurred_at(),
     )
   use _ <- result.try(case dependencies.journal(store, entry) {
     Ok(Nil) -> Ok(Nil)

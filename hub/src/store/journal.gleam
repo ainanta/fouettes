@@ -1,10 +1,14 @@
 //// Durable Hub-side accepted-intent journal with journal-first semantics.
 //// Hub 侧已受理 Intent 的持久化 journal，保证先落盘后发送。
 
+import cbor
 import gleam/dynamic/decode
+import gleam/option.{None, Some}
 import gleam/result
 import intent
+import qid
 import sqlight.{type Connection}
+import store/audit
 import store/budget
 import store/connection.{type Store}
 import store/qid_versions
@@ -17,10 +21,12 @@ import store/target_lock
 pub type Entry {
   Entry(
     actor: String,
+    actor_fingerprint: String,
     path: String,
     before_image: BitArray,
     intent: intent.Intent,
     accepted_at: Int,
+    occurred_at: String,
   )
 }
 
@@ -30,6 +36,7 @@ pub type JournalError {
   IntentEncoding(error: intent.IntentError)
   BudgetFailed(error: budget.BudgetError)
   TargetLocked(error: target_lock.LockError)
+  AuditFailed(error: audit.AuditError)
   Version(error: qid_versions.VersionError)
   SqlError(error: sqlight.Error)
 }
@@ -133,7 +140,50 @@ pub fn append_in_transaction(
     budget.reserve_in_transaction(store, entry.intent, entry.accepted_at)
     |> result.map_error(BudgetFailed),
   )
+  use _ <- result.try(append_dispatch_audit(store, entry, version))
   Ok(version)
+}
+
+fn append_dispatch_audit(
+  store: Store,
+  entry: Entry,
+  version: Int,
+) -> Result(Nil, JournalError) {
+  use hash <- result.try(
+    qid.hash_path(entry.path)
+    |> result.map_error(fn(reason) { Version(qid_versions.InvalidPath(reason)) }),
+  )
+  let detail =
+    cbor.encode(
+      cbor.Map([
+        #(cbor.Text("accepted_at"), cbor.Uint(entry.accepted_at)),
+        #(cbor.Text("fencing_token"), cbor.Uint(entry.intent.fencing_token)),
+        #(cbor.Text("goal_id"), cbor.Text(entry.intent.goal_id)),
+        #(cbor.Text("intent_id"), cbor.Bytes(entry.intent.intent_id)),
+      ]),
+    )
+  let audit_entry =
+    audit.Entry(
+      occurred_at: entry.occurred_at,
+      actor: entry.actor_fingerprint,
+      action: "verb.dispatch_accepted",
+      path: entry.path,
+      qid_path: qid.path_hash_to_signed(hash),
+      qid_type: qid.File,
+      qid_version: version,
+      verb: Some(entry.intent.verb),
+      args_hash: Some(audit.hash_cbor(entry.intent.args)),
+      result_hash: None,
+      detail:,
+    )
+  case entry.intent.goal_id {
+    "" ->
+      audit.insert(store, audit_entry)
+      |> result.map_error(fn(error) { AuditFailed(audit.SqlError(error)) })
+    goal_id ->
+      audit.insert_for_goal(store, audit_entry, goal_id, audit.Info)
+      |> result.map_error(AuditFailed)
+  }
 }
 
 fn insert(

@@ -11,6 +11,7 @@
     append_file/2,
     delete_file/1,
     copy_files/2,
+    sha256/1,
     sha256_hex/1,
     make_temp_dir/1,
     remove_recursive/1,
@@ -86,6 +87,10 @@ copy_files(SrcDir, DstDir) ->
         {error, Reason} ->
             {error, atom_to_binary(Reason, utf8)}
     end.
+
+%% Summary: raw 32-byte SHA-256 digest of the given bytes. 计算字节串的 32 字节原始 SHA-256 摘要。
+sha256(Bin) ->
+    crypto:hash(sha256, Bin).
 
 %% Summary: lowercase hex SHA-256 of the given bytes. 计算字节串的 SHA-256，小写十六进制。
 sha256_hex(Bin) ->

@@ -118,7 +118,7 @@ pub fn record_accepted(
       |> result.map_error(BudgetFailed),
     )
     use _ <- result.try(bump(store, "/goal"))
-    use _ <- result.try(bump(store, path))
+    use path_version <- result.try(bump(store, path))
     use _ <- result.try(append_event(
       store,
       goal.id,
@@ -135,6 +135,11 @@ pub fn record_accepted(
         action: "goal.accepted",
         path:,
         qid_path: qid.path_hash_to_signed(hash),
+        qid_type: qid.Directory,
+        qid_version: path_version,
+        verb: None,
+        args_hash: Some(audit.hash_cbor(goal.manifest_cbor)),
+        result_hash: None,
         detail:,
       ),
       goal_id: goal.id,
@@ -159,6 +164,10 @@ pub fn record_rejected(
   use hash <- result.try(
     qid.hash_path(path) |> result.map_error(fn(reason) { InvalidPath(reason:) }),
   )
+  use qid_version <- result.try(
+    qid_versions.current_version(store:, path:)
+    |> result.map_error(VersionError),
+  )
   audit.insert(
     store:,
     entry: audit.Entry(
@@ -167,6 +176,11 @@ pub fn record_rejected(
       action: "goal.rejected",
       path:,
       qid_path: qid.path_hash_to_signed(hash),
+      qid_type: qid.File,
+      qid_version:,
+      verb: None,
+      args_hash: None,
+      result_hash: None,
       detail:,
     ),
   )
@@ -300,7 +314,7 @@ fn apply_transition(
         None -> Ok(Nil)
       })
       let path = "/goal/" <> goal_id
-      use _ <- result.try(bump(store, path))
+      use path_version <- result.try(bump(store, path))
       use _ <- result.try(bump(store, path <> "/status"))
       use _ <- result.try(case completion {
         Some(_) -> bump(store, path <> "/result")
@@ -331,6 +345,11 @@ fn apply_transition(
           action:,
           path:,
           qid_path: qid.path_hash_to_signed(hash),
+          qid_type: qid.Directory,
+          qid_version: path_version,
+          verb: None,
+          args_hash: None,
+          result_hash: option.map(completion, audit.hash_cbor),
           detail:,
         ),
         goal_id:,

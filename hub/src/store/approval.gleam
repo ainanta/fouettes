@@ -385,10 +385,12 @@ fn approve_in_transaction(
       let entry =
         journal.Entry(
           actor:,
+          actor_fingerprint: actor,
           path:,
           before_image: <<0xa0>>,
           intent: continuation,
           accepted_at: now,
+          occurred_at:,
         )
       use version <- result.try(
         journal.append_in_transaction(store, entry)
@@ -426,6 +428,15 @@ fn approve_in_transaction(
       )
       let detail =
         approval_detail(gate, continuation.intent_id, actor, approval_qid)
+      let approval_args = case expected_original {
+        None -> <<0xa0>>
+        Some(identifier) ->
+          cbor.encode(
+            cbor.Map([
+              #(cbor.Text("expected_intent_id"), cbor.Bytes(identifier)),
+            ]),
+          )
+      }
       use _ <- result.try(
         audit.insert_for_goal(
           store:,
@@ -435,6 +446,11 @@ fn approve_in_transaction(
             action: "goal.rollback_approved",
             path:,
             qid_path: qid.path_hash_to_signed(qid.path(approval_qid)),
+            qid_type: qid.File,
+            qid_version: version,
+            verb: Some("approve-rollback"),
+            args_hash: Some(audit.hash_cbor(approval_args)),
+            result_hash: None,
             detail:,
           ),
           goal_id:,

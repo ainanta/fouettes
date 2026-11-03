@@ -451,6 +451,11 @@ fn insert_batch(
         action: "register_verb",
         path:,
         qid_path: qid.path_hash_to_signed(hash),
+        qid_type: qid.File,
+        qid_version: 0,
+        verb: None,
+        args_hash: Some(audit.hash_cbor(signing_payload(verb))),
+        result_hash: None,
         detail: encode_detail(verb),
       ),
     )

@@ -780,6 +780,7 @@ fn pipeline_errno(error: pipeline.PipelineError) -> Int {
     | pipeline.FencingFailed(node_identity.InvalidTtl(..)) -> e_inval
     pipeline.FencingFailed(node_identity.SqlError(..)) -> e_io
     pipeline.JournalFailed(..)
+    | pipeline.AuditFailed(..)
     | pipeline.IntentEncodingFailed(..)
     | pipeline.SendFailed(..) -> e_io
   }

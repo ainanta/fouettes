@@ -4,10 +4,13 @@
 import cbor
 import gleam/dynamic/decode
 import gleam/list
+import gleam/option.{None, Some}
 import goal_fixtures
 import intent
 import namespace/projection
+import qid
 import sqlight
+import store/audit
 import store/connection
 import store/journal
 import store/migrate
@@ -87,12 +90,13 @@ pub fn uncertain_response_when_recorded_projects_status_and_stops_automation_tes
         store:,
         path: "/goal/01ARZ3NDEKTSV4RRFFQ69G5FAV/audit-trail",
       )
-    let assert Ok(cbor.Array([_, _, cbor.Map(uncertain_audit)])) =
+    let assert Ok(cbor.Array([_, _, _, cbor.Map(uncertain_audit)])) =
       cbor.decode(trail.content)
     assert list.key_find(uncertain_audit, cbor.Text("action"))
       == Ok(cbor.Text("intent.uncertain"))
     assert list.key_find(uncertain_audit, cbor.Text("path"))
       == Ok(cbor.Text("/svc/web/ctl/svc.stop"))
+    assert_terminal_audit(store, "intent.uncertain", "emergency", None)
 
     let assert Error(_) =
       sqlight.exec(
@@ -148,6 +152,7 @@ pub fn result_response_when_replayed_preserves_original_bytes_test() {
         expecting: decode.at([0], decode.bit_array),
       )
     assert stored == result
+    assert_terminal_audit(store, "intent.result", "info", Some(result))
     let assert Error(response.ConflictingResponse) =
       response.record(
         store:,
@@ -202,6 +207,7 @@ pub fn failure_response_when_replayed_preserves_terminal_without_uncertainty_tes
         },
       )
     assert stored == #("failure", "invoke_timeout: deadline exceeded")
+    assert_terminal_audit(store, "intent.failure", "error", None)
     let assert Ok(True) =
       response.is_automatic_compensation_allowed(
         store:,
@@ -365,6 +371,29 @@ pub fn rejected_response_when_recorded_skips_terminal_storage_and_uncertainty_te
   })
 }
 
+fn assert_terminal_audit(
+  store: connection.Store,
+  action: String,
+  severity: String,
+  expected_result: option.Option(BitArray),
+) -> Nil {
+  let assert Ok(rows) =
+    audit.list_for_goal(store:, goal_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV")
+  let assert [row] = list.filter(rows, fn(row) { row.action == action })
+  assert row.actor == "node-fingerprint"
+  assert row.path == "/svc/web/ctl/svc.stop"
+  assert row.qid_type == qid.File
+  assert row.qid_version == 1
+  assert row.verb == Some("svc.stop")
+  assert row.args_hash == Some(audit.hash_cbor(<<0xa0>>))
+  assert row.result_hash == option.map(expected_result, audit.hash_cbor)
+  assert row.prev_hash == None
+  assert row.severity == severity
+  assert row.goal_id == Some("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+  assert row.occurred_at == "2026-11-15T00:00:00.000Z"
+  Nil
+}
+
 fn audit_row_decoder() -> decode.Decoder(#(String, String, String)) {
   use action <- decode.subfield([0], decode.string)
   use severity <- decode.subfield([1], decode.string)
@@ -412,10 +441,12 @@ fn append_intent(
       store:,
       entry: journal.Entry(
         actor: "operations-key",
+        actor_fingerprint: "operations-key",
         path: "/svc/web/ctl/svc.stop",
         before_image: <<0xa0>>,
         intent: work_order,
         accepted_at: 100,
+        occurred_at: "2026-11-20T00:00:00.000Z",
       ),
     )
   Nil

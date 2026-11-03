@@ -14,6 +14,7 @@ import gleam/dynamic/decode
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import qid
 import sqlight
 import store/connection.{type Store}
 import store/qid_versions
@@ -33,9 +34,11 @@ pub type Severity {
 
 /// Summary: one audit row to append. 一条待追加的审计记录。
 /// Invariants: occurred_at is RFC 3339 UTC, injected by the caller; the clock
-/// never lives in this module. occurred_at 为 RFC 3339 UTC，由调用方注入时钟。
-/// qid_path is the FNV-1a 64 bit pattern of path, reinterpreted as signed.
-/// qid_path 为 path 的 FNV-1a 64 位模式（按有符号解释）。
+/// never lives in this module. qid_path is the FNV-1a 64 bit pattern of path,
+/// reinterpreted as signed, and qid_type/qid_version describe the same event-time QID.
+/// occurred_at 为 RFC 3339 UTC，由调用方注入时钟。
+/// qid_path 为 path 的 FNV-1a 64 位模式（按有符号解释），qid_type/qid_version
+/// 与同一事件时点的 QID 对应。
 pub type Entry {
   Entry(
     occurred_at: String,
@@ -43,6 +46,11 @@ pub type Entry {
     action: String,
     path: String,
     qid_path: Int,
+    qid_type: qid.QidType,
+    qid_version: Int,
+    verb: Option(String),
+    args_hash: Option(BitArray),
+    result_hash: Option(BitArray),
     detail: BitArray,
   )
 }
@@ -57,6 +65,11 @@ pub type Row {
     action: String,
     path: String,
     qid_path: Int,
+    qid_type: qid.QidType,
+    qid_version: Int,
+    verb: Option(String),
+    args_hash: Option(BitArray),
+    result_hash: Option(BitArray),
     detail: BitArray,
     prev_hash: Option(BitArray),
     severity: String,
@@ -70,6 +83,14 @@ pub type AuditError {
   SqlError(error: sqlight.Error)
   VersionError(error: qid_versions.VersionError)
 }
+
+/// Summary: returns the raw SHA-256 digest of exact deterministic CBOR bytes.
+/// 返回原始确定性 CBOR 字节的原始 SHA-256 摘要。
+/// Params: bytes must be the exact ledger or wire representation, never JSON text.
+/// bytes 必须是账本或线上原始字节，绝不得是 JSON 文本。
+/// Returns: exactly 32 bytes; no hex conversion is performed. 返回恰好 32 字节，不做十六进制转换。
+@external(erlang, "store_ffi", "sha256")
+pub fn hash_cbor(bytes: BitArray) -> BitArray
 
 /// Summary: append one audit row at the ordinary Info level.
 /// 以普通 Info 级别追加一条审计记录。
@@ -130,7 +151,7 @@ fn insert_row(
   severity: Severity,
 ) -> Result(Nil, sqlight.Error) {
   sqlight.query(
-    "INSERT INTO audit (occurred_at, actor, action, path, qid_path, detail, severity, goal_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO audit (occurred_at, actor, action, path, qid_path, qid_type, qid_version, verb, args_hash, result_hash, detail, severity, goal_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     on: connection.connection(store),
     with: [
       sqlight.text(entry.occurred_at),
@@ -138,12 +159,14 @@ fn insert_row(
       sqlight.text(entry.action),
       sqlight.text(entry.path),
       sqlight.int(entry.qid_path),
+      sqlight.int(qid.type_code(entry.qid_type)),
+      sqlight.int(entry.qid_version),
+      nullable_text(entry.verb),
+      nullable_blob(entry.args_hash),
+      nullable_blob(entry.result_hash),
       sqlight.blob(entry.detail),
       sqlight.text(severity_text(severity)),
-      case goal_id {
-        Some(value) -> sqlight.text(value)
-        None -> sqlight.null()
-      },
+      nullable_text(goal_id),
     ],
     expecting: decode.success(Nil),
   )
@@ -163,7 +186,8 @@ pub fn list_for_goal(
 ) -> Result(List(Row), sqlight.Error) {
   let goal_path = "/goal/" <> goal_id
   sqlight.query(
-    "SELECT id, occurred_at, actor, action, path, qid_path, detail, prev_hash, severity, goal_id FROM audit WHERE goal_id = ? OR (goal_id IS NULL AND (path = ? OR path LIKE ?)) ORDER BY id",
+    select_columns()
+      <> " WHERE goal_id = ? OR (goal_id IS NULL AND (path = ? OR path LIKE ?)) ORDER BY id",
     on: connection.connection(store),
     with: [
       sqlight.text(goal_id),
@@ -172,6 +196,28 @@ pub fn list_for_goal(
     ],
     expecting: row_decoder(),
   )
+}
+
+/// Summary: reads an inclusive audit-id interval in stable id order.
+/// 按稳定 id 顺序读取闭区间审计行。
+/// Params: bounds are inclusive; callers validate their ordering before querying.
+/// 边界均包含在区间内；调用方须在查询前校验顺序。
+/// Side effects: one fresh SELECT and no writes. 副作用：一次新的 SELECT，不写入。
+pub fn list_range(
+  store store: Store,
+  first_id first_id: Int,
+  last_id last_id: Int,
+) -> Result(List(Row), sqlight.Error) {
+  sqlight.query(
+    select_columns() <> " WHERE id >= ? AND id <= ? ORDER BY id",
+    on: connection.connection(store),
+    with: [sqlight.int(first_id), sqlight.int(last_id)],
+    expecting: row_decoder(),
+  )
+}
+
+fn select_columns() -> String {
+  "SELECT id, occurred_at, actor, action, path, qid_path, qid_type, qid_version, verb, args_hash, result_hash, detail, prev_hash, severity, goal_id FROM audit"
 }
 
 /// Summary: encodes projected audit rows as one deterministic CBOR array.
@@ -186,21 +232,34 @@ fn encode_row(row: Row) -> cbor.Value {
   cbor.Map([
     #(cbor.Text("action"), cbor.Text(row.action)),
     #(cbor.Text("actor"), cbor.Text(row.actor)),
+    #(cbor.Text("args_hash"), optional_bytes(row.args_hash)),
     #(cbor.Text("detail"), cbor.Bytes(row.detail)),
-    #(cbor.Text("goal_id"), case row.goal_id {
-      Some(value) -> cbor.Text(value)
-      None -> cbor.Null
-    }),
+    #(cbor.Text("goal_id"), optional_text(row.goal_id)),
     #(cbor.Text("id"), cbor.Uint(row.id)),
     #(cbor.Text("occurred_at"), cbor.Text(row.occurred_at)),
     #(cbor.Text("path"), cbor.Text(row.path)),
-    #(cbor.Text("prev_hash"), case row.prev_hash {
-      Some(value) -> cbor.Bytes(value)
-      None -> cbor.Null
-    }),
+    #(cbor.Text("prev_hash"), optional_bytes(row.prev_hash)),
     #(cbor.Text("qid_path"), signed_integer(row.qid_path)),
+    #(cbor.Text("qid_type"), cbor.Uint(qid.type_code(row.qid_type))),
+    #(cbor.Text("qid_version"), cbor.Uint(row.qid_version)),
+    #(cbor.Text("result_hash"), optional_bytes(row.result_hash)),
     #(cbor.Text("severity"), cbor.Text(row.severity)),
+    #(cbor.Text("verb"), optional_text(row.verb)),
   ])
+}
+
+fn optional_bytes(value: Option(BitArray)) -> cbor.Value {
+  case value {
+    Some(bytes) -> cbor.Bytes(bytes)
+    None -> cbor.Null
+  }
+}
+
+fn optional_text(value: Option(String)) -> cbor.Value {
+  case value {
+    Some(text) -> cbor.Text(text)
+    None -> cbor.Null
+  }
 }
 
 fn signed_integer(value: Int) -> cbor.Value {
@@ -217,10 +276,15 @@ fn row_decoder() -> decode.Decoder(Row) {
   use action <- decode.subfield([3], decode.string)
   use path <- decode.subfield([4], decode.string)
   use qid_path <- decode.subfield([5], decode.int)
-  use detail <- decode.subfield([6], decode.bit_array)
-  use prev_hash <- decode.subfield([7], decode.optional(decode.bit_array))
-  use severity <- decode.subfield([8], decode.string)
-  use goal_id <- decode.subfield([9], decode.optional(decode.string))
+  use qid_type <- decode.subfield([6], qid_type_decoder())
+  use qid_version <- decode.subfield([7], decode.int)
+  use verb <- decode.subfield([8], decode.optional(decode.string))
+  use args_hash <- decode.subfield([9], decode.optional(decode.bit_array))
+  use result_hash <- decode.subfield([10], decode.optional(decode.bit_array))
+  use detail <- decode.subfield([11], decode.bit_array)
+  use prev_hash <- decode.subfield([12], decode.optional(decode.bit_array))
+  use severity <- decode.subfield([13], decode.string)
+  use goal_id <- decode.subfield([14], decode.optional(decode.string))
   decode.success(Row(
     id:,
     occurred_at:,
@@ -228,11 +292,40 @@ fn row_decoder() -> decode.Decoder(Row) {
     action:,
     path:,
     qid_path:,
+    qid_type:,
+    qid_version:,
+    verb:,
+    args_hash:,
+    result_hash:,
     detail:,
     prev_hash:,
     severity:,
     goal_id:,
   ))
+}
+
+fn qid_type_decoder() -> decode.Decoder(qid.QidType) {
+  decode.int
+  |> decode.map(fn(code) {
+    case code {
+      0x80 -> qid.Directory
+      _ -> qid.File
+    }
+  })
+}
+
+fn nullable_text(value: Option(String)) -> sqlight.Value {
+  case value {
+    Some(text) -> sqlight.text(text)
+    None -> sqlight.null()
+  }
+}
+
+fn nullable_blob(value: Option(BitArray)) -> sqlight.Value {
+  case value {
+    Some(bytes) -> sqlight.blob(bytes)
+    None -> sqlight.null()
+  }
 }
 
 fn severity_text(severity: Severity) -> String {

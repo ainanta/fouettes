@@ -2,6 +2,7 @@ import gleam/dynamic/decode.{type Decoder}
 import gleam/list
 import gleam/option.{type Option, None}
 import gleam/string
+import qid
 import sqlight
 import store/audit
 import store/connection.{type Store}
@@ -109,7 +110,7 @@ pub fn migrate_when_run_twice_applies_each_file_once_test() {
       with: [],
       expecting: text_decoder(),
     )
-  assert list.length(rows) == 13
+  assert list.length(rows) == 14
   assert list.all(rows, fn(checksum) { string.byte_size(checksum) == 64 })
 
   let assert Ok(tables) =
@@ -182,7 +183,7 @@ pub fn migrate_when_older_version_appears_late_rejects_regression_test() {
       "CREATE TABLE late_arrival (id INTEGER);\n",
     )
   let result = migrate.migrate(store:, migrations_dir: mdir)
-  assert result == Error(migrate.VersionRegression(version: 0, max_applied: 13))
+  assert result == Error(migrate.VersionRegression(version: 0, max_applied: 14))
 
   let assert Ok(_) = connection.close(store)
   remove_recursive(dir)
@@ -194,7 +195,7 @@ pub fn migrate_when_file_has_bad_sql_rolls_back_atomically_test() {
   let assert Ok(_) = copy_files(migrations_dir(), mdir)
   let assert Ok(_) =
     write_file(
-      mdir <> "/0014_bad.sql",
+      mdir <> "/0015_bad.sql",
       "CREATE TABLE half_applied (id INTEGER);\nTHIS IS NOT SQL;\n",
     )
 
@@ -208,7 +209,7 @@ pub fn migrate_when_file_has_bad_sql_rolls_back_atomically_test() {
       with: [],
       expecting: int_decoder(),
     )
-  assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+  assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
 
   let assert Ok(tables) =
     sqlight.query(
@@ -236,6 +237,11 @@ pub fn audit_insert_then_update_and_delete_are_rejected_test() {
       // NOTE: exercises the full signed range of qid_path (FNV-1a 64 stored as
       // signed INTEGER). 覆盖 qid_path 的有符号全区间（FNV-1a 64 按有符号存储）。
       qid_path: -1,
+      qid_type: qid.File,
+      qid_version: 7,
+      verb: option.Some("deploy"),
+      args_hash: option.Some(audit.hash_cbor(<<"cbor-payload">>)),
+      result_hash: option.None,
       detail: <<"cbor-payload">>,
     )
   let assert Ok(_) = audit.insert(store:, entry:)

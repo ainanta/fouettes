@@ -13,6 +13,7 @@ import store/audit
 import store/budget as budget_store
 import store/connection.{type Store}
 import store/goal as goal_store
+import store/qid_versions
 
 /// Summary: outcome of the Hub-internal replan admission interface.
 /// Hub 内部 replan 准入接口的结果。
@@ -235,6 +236,12 @@ fn intervene_in_transaction(
             qid.hash_path("/goal/" <> goal_id)
             |> result.map_error(fn(reason) { InvalidPath(reason:) }),
           )
+          use qid_version <- result.try(
+            qid_versions.current_version(store:, path: "/goal/" <> goal_id)
+            |> result.map_error(fn(error) {
+              AuditFailed(audit.VersionError(error))
+            }),
+          )
           let detail =
             cbor.encode(
               cbor.Map([
@@ -258,6 +265,11 @@ fn intervene_in_transaction(
                 action: "goal.budget_exceeded",
                 path: "/goal/" <> goal_id,
                 qid_path: qid.path_hash_to_signed(hash),
+                qid_type: qid.Directory,
+                qid_version:,
+                verb: None,
+                args_hash: None,
+                result_hash: None,
                 detail:,
               ),
               goal_id:,

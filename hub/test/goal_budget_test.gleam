@@ -318,10 +318,12 @@ fn append_at(
     store:,
     entry: journal.Entry(
       actor: "operations-key",
+      actor_fingerprint: "operations-key",
       path: "/svc/web/ctl/svc.stop",
       before_image: <<0xa0>>,
       intent: work_order,
       accepted_at:,
+      occurred_at: "2026-11-20T00:00:00.000Z",
     ),
   )
 }

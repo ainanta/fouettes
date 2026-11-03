@@ -13,8 +13,10 @@ import goal_fixtures
 import intent
 import manifest/types
 import namespace/projection
+import qid
 import reviewer_fixtures
 import sqlight
+import store/audit
 import store/budget as budget_store
 import store/connection
 import store/journal
@@ -119,6 +121,13 @@ pub fn execute_when_arguments_violate_schema_rejects_before_conditions_test() {
     let result =
       execute(store, "/svc/web/ctl/svc.deploy", args, default_dependencies())
     let assert Error(pipeline.BridgeFailed(_)) = result
+    assert_rejection_audit(
+      store,
+      "/svc/web/ctl/svc.deploy",
+      "svc.deploy",
+      "bridge_failed",
+      None,
+    )
     assert call_trace() == []
     assert sent_messages() == []
   })
@@ -131,6 +140,13 @@ pub fn execute_when_precondition_is_false_rejects_before_lock_test() {
     let result =
       execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, default_dependencies())
     assert result == Error(pipeline.PreconditionFailed(expression: "false"))
+    assert_rejection_audit(
+      store,
+      "/svc/web/ctl/svc.stop",
+      "svc.stop",
+      "precondition_failed",
+      Some(audit.hash_cbor(<<0xa0>>)),
+    )
     assert call_trace() == ["conditions"]
     assert sent_messages() == []
   })
@@ -169,6 +185,45 @@ pub fn execute_when_journal_commit_fails_produces_no_agent_traffic_test() {
     let result = execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, dependencies)
     assert result == Error(pipeline.JournalFailed(journal.SqlError(failure)))
     assert call_trace() == ["conditions", "context", "journal"]
+    assert journal_count(store) == 0
+    assert sent_messages() == []
+  })
+}
+
+pub fn execute_when_dispatch_audit_fails_rolls_back_journal_and_qid_test() {
+  with_store(fn(store) {
+    reset_trace()
+    register_verb(store, "svc.stop", <<0xA0>>, "true")
+    let assert Ok(Nil) =
+      sqlight.exec(
+        "CREATE TRIGGER reject_dispatch_audit BEFORE INSERT ON audit WHEN NEW.action = 'verb.dispatch_accepted' BEGIN SELECT RAISE(ABORT, 'injected dispatch audit failure'); END",
+        on: connection.connection(store),
+      )
+    let result =
+      execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, default_dependencies())
+    let assert Error(pipeline.AuditFailed(audit.SqlError(_))) = result
+    assert call_trace() == ["conditions", "context", "journal"]
+    assert journal_count(store) == 0
+    assert sent_messages() == []
+    let assert Ok(version) =
+      qid_versions.current_version(store:, path: "/svc/web/ctl/svc.stop")
+    assert version == 0
+  })
+}
+
+pub fn execute_when_rejection_audit_fails_returns_audit_error_test() {
+  with_store(fn(store) {
+    reset_trace()
+    register_verb(store, "svc.stop", <<0xA0>>, "false")
+    let assert Ok(Nil) =
+      sqlight.exec(
+        "CREATE TRIGGER reject_rejection_audit BEFORE INSERT ON audit WHEN NEW.action = 'verb.dispatch_rejected' BEGIN SELECT RAISE(ABORT, 'injected rejection audit failure'); END",
+        on: connection.connection(store),
+      )
+    let result =
+      execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, default_dependencies())
+    let assert Error(pipeline.AuditFailed(audit.SqlError(_))) = result
+    assert call_trace() == ["conditions"]
     assert journal_count(store) == 0
     assert sent_messages() == []
   })
@@ -230,6 +285,8 @@ pub fn execute_when_send_fails_returns_error_after_durable_journal_test() {
         )),
       )
     assert journal_count(store) == 1
+    assert audit_action_count(store, "verb.dispatch_accepted") == 1
+    assert audit_action_count(store, "verb.dispatch_rejected") == 0
     assert sent_messages() == []
   })
 }
@@ -344,6 +401,7 @@ pub fn execute_when_all_stages_pass_persists_before_sending_test() {
     let assert Ok(version) =
       qid_versions.current_version(store:, path: "/svc/web/ctl/svc.stop")
     assert version == 1
+    assert_accepted_audit(store, accepted.intent.intent_id)
   })
 }
 
@@ -392,6 +450,7 @@ pub fn execute_when_internal_goal_receives_cbor_bypasses_json_bridge_test() {
         path: "/svc/web/ctl/svc.stop",
         body: <<0xA0>>,
         actor: "planner",
+        goal_id: "",
         dependencies: default_dependencies(),
       )
     assert accepted.body_size == 1
@@ -457,6 +516,13 @@ pub fn execute_when_lease_is_expired_fences_and_does_not_journal_test() {
     let result = execute(store, "/svc/web/ctl/svc.stop", <<"{}">>, dependencies)
     assert result
       == Error(pipeline.FencingFailed(node_identity.NodeUnavailable("web")))
+    assert_rejection_audit(
+      store,
+      "/svc/web/ctl/svc.stop",
+      "svc.stop",
+      "fencing_failed",
+      Some(audit.hash_cbor(<<0xa0>>)),
+    )
     let assert Ok(3) = node_identity.allocate_epoch(store:, name: "web")
     assert call_trace() == ["conditions", "context"]
     assert journal_count(store) == 0
@@ -475,6 +541,52 @@ pub fn execute_when_body_is_exactly_64_kib_accepts_test() {
     assert accepted.body_size == 65_536
     assert list.length(sent_messages()) == 1
   })
+}
+
+fn assert_accepted_audit(store: connection.Store, intent_id: BitArray) -> Nil {
+  let assert Ok(rows) = audit.list_range(store:, first_id: 1, last_id: 1000)
+  let assert [row] =
+    list.filter(rows, fn(row) { row.action == "verb.dispatch_accepted" })
+  assert row.actor == "test-fingerprint"
+  assert row.action == "verb.dispatch_accepted"
+  assert row.path == "/svc/web/ctl/svc.stop"
+  assert row.qid_type == qid.File
+  assert row.qid_version == 1
+  assert row.verb == Some("svc.stop")
+  assert row.args_hash == Some(audit.hash_cbor(<<0xa0>>))
+  assert row.result_hash == None
+  assert row.prev_hash == None
+  assert row.severity == "info"
+  assert row.goal_id == None
+  let assert Ok(cbor.Map(fields)) = cbor.decode(row.detail)
+  assert list.key_find(fields, cbor.Text("intent_id"))
+    == Ok(cbor.Bytes(intent_id))
+  Nil
+}
+
+fn assert_rejection_audit(
+  store: connection.Store,
+  path: String,
+  verb: String,
+  reason: String,
+  expected_args: option.Option(BitArray),
+) -> Nil {
+  let assert Ok(rows) = audit.list_range(store:, first_id: 1, last_id: 1000)
+  let assert [row] =
+    list.filter(rows, fn(row) { row.action == "verb.dispatch_rejected" })
+  assert row.actor == "test-fingerprint"
+  assert row.path == path
+  assert row.qid_type == qid.File
+  assert row.qid_version == 0
+  assert row.verb == Some(verb)
+  assert row.args_hash == expected_args
+  assert row.result_hash == None
+  assert row.prev_hash == None
+  assert row.severity == "warning"
+  assert row.goal_id == None
+  let assert Ok(cbor.Map(fields)) = cbor.decode(row.detail)
+  assert list.key_find(fields, cbor.Text("reason")) == Ok(cbor.Text(reason))
+  Nil
 }
 
 fn default_dependencies() -> pipeline.Dependencies {
@@ -656,6 +768,17 @@ fn journal_count(store: connection.Store) -> Int {
       expecting: decode.at([0], decode.int),
     )
   let assert [count] = rows
+  count
+}
+
+fn audit_action_count(store: connection.Store, action: String) -> Int {
+  let assert Ok([count]) =
+    sqlight.query(
+      "SELECT count(*) FROM audit WHERE action = ?",
+      on: connection.connection(store),
+      with: [sqlight.text(action)],
+      expecting: decode.at([0], decode.int),
+    )
   count
 }
 

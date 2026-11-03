@@ -10,12 +10,14 @@
 import cbor
 import gleam/dynamic/decode
 import gleam/list
+import gleam/option.{None}
 import gleam/result
 import gleam/string
 import qid
 import sqlight
 import store/audit
 import store/connection.{type Store}
+import store/qid_versions
 
 /// Summary: target-lock conflict and persistence failures.
 /// 目标锁冲突与持久化失败类别。
@@ -255,6 +257,10 @@ fn reconcile_audit(
   use hash <- result.try(
     qid.hash_path(path) |> result.map_error(fn(reason) { InvalidPath(reason:) }),
   )
+  use qid_version <- result.try(
+    qid_versions.current_version(store:, path:)
+    |> result.map_error(fn(error) { AuditFailed(audit.VersionError(error)) }),
+  )
   let detail =
     cbor.encode(
       cbor.Map([
@@ -270,6 +276,11 @@ fn reconcile_audit(
       action: "goal.lock_reconciled",
       path:,
       qid_path: qid.path_hash_to_signed(hash),
+      qid_type: qid.Directory,
+      qid_version:,
+      verb: None,
+      args_hash: None,
+      result_hash: None,
       detail:,
     ),
     goal_id:,

@@ -16,6 +16,7 @@ import store/budget as budget_store
 import store/connection.{type Store}
 import store/goal as goal_store
 import store/orchestration as orchestration_store
+import store/qid_versions
 
 /// Summary: one human-review item exposed by goal status.
 /// goal status 暴露的一条人工审查详情。
@@ -233,18 +234,14 @@ fn record_terminal(
         received_at,
         occurred_at,
       ))
-      case response {
-        intent.ResponseUncertain(_, reason) ->
-          insert_uncertain_audit(
-            store,
-            work_order,
-            journal,
-            actor,
-            occurred_at,
-            reason,
-          )
-        _ -> Ok(Nil)
-      }
+      insert_terminal_audit(
+        store,
+        terminal,
+        work_order,
+        journal,
+        actor,
+        occurred_at,
+      )
     }
   }
 }
@@ -280,6 +277,7 @@ fn record_rejection_audit(
       use hash <- result.try(
         qid.hash_path(journal.path) |> result.map_error(InvalidAuditPath),
       )
+      use qid_version <- result.try(current_qid_version(store, journal.path))
       let entry =
         audit.Entry(
           occurred_at:,
@@ -287,6 +285,11 @@ fn record_rejection_audit(
           action: "intent.rejected",
           path: journal.path,
           qid_path: qid.path_hash_to_signed(hash),
+          qid_type: qid.File,
+          qid_version:,
+          verb: Some(work_order.verb),
+          args_hash: Some(audit.hash_cbor(work_order.args)),
+          result_hash: None,
           detail:,
         )
       case work_order.goal_id {
@@ -436,56 +439,64 @@ fn record_gate_for_active_goal(
   }
 }
 
-fn insert_uncertain_audit(
+fn insert_terminal_audit(
   store: Store,
+  terminal: Terminal,
   work_order: intent.Intent,
   journal: JournalRow,
   actor: String,
   occurred_at: String,
-  reason: String,
 ) -> Result(Nil, ResponseError) {
   use hash <- result.try(
     qid.hash_path(journal.path) |> result.map_error(InvalidAuditPath),
   )
+  use qid_version <- result.try(current_qid_version(store, journal.path))
   let detail =
     cbor.encode(
       cbor.Map([
         #(cbor.Text("goal_id"), cbor.Text(work_order.goal_id)),
         #(cbor.Text("intent_id"), cbor.Bytes(work_order.intent_id)),
-        #(cbor.Text("reason"), cbor.Text(reason)),
+        #(cbor.Text("reason"), case terminal.reason {
+          Some(reason) -> cbor.Text(reason)
+          None -> cbor.Null
+        }),
       ]),
+    )
+  let severity = case terminal.status {
+    "uncertain" -> audit.Emergency
+    "failure" -> audit.Error
+    _ -> audit.Info
+  }
+  let entry =
+    audit.Entry(
+      occurred_at:,
+      actor:,
+      action: "intent." <> terminal.status,
+      path: journal.path,
+      qid_path: qid.path_hash_to_signed(hash),
+      qid_type: qid.File,
+      qid_version:,
+      verb: Some(work_order.verb),
+      args_hash: Some(audit.hash_cbor(work_order.args)),
+      result_hash: option.map(terminal.result, audit.hash_cbor),
+      detail:,
     )
   case work_order.goal_id {
     "" ->
-      audit.insert_with_severity(
-        store:,
-        entry: audit.Entry(
-          occurred_at:,
-          actor:,
-          action: "intent.uncertain",
-          path: journal.path,
-          qid_path: qid.path_hash_to_signed(hash),
-          detail:,
-        ),
-        severity: audit.Emergency,
-      )
+      audit.insert_with_severity(store:, entry:, severity:)
       |> result.map_error(SqlError)
     goal_id ->
-      audit.insert_for_goal(
-        store:,
-        entry: audit.Entry(
-          occurred_at:,
-          actor:,
-          action: "intent.uncertain",
-          path: journal.path,
-          qid_path: qid.path_hash_to_signed(hash),
-          detail:,
-        ),
-        goal_id:,
-        severity: audit.Emergency,
-      )
+      audit.insert_for_goal(store:, entry:, goal_id:, severity:)
       |> result.map_error(map_audit_error)
   }
+}
+
+fn current_qid_version(
+  store: Store,
+  path: String,
+) -> Result(Int, ResponseError) {
+  qid_versions.current_version(store:, path:)
+  |> result.map_error(fn(error) { AuditFailed(audit.VersionError(error)) })
 }
 
 fn map_audit_error(error: audit.AuditError) -> ResponseError {
