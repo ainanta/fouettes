@@ -135,13 +135,7 @@ pub fn render(node_class: &str, cards: &[VerbCard]) -> Result<String, PromptErro
         return Ok(output);
     }
     for card in cards {
-        let schema =
-            fouettes_proto::decode(&card.request_schema).map_err(|source| PromptError::Schema {
-                verb: card.name.clone(),
-                source,
-            })?;
-        let schema =
-            cbor_json::to_json(schema, "verbs.request_schema").map_err(PromptError::InvalidData)?;
+        let schema = decode_schema(card)?;
         output.push_str(&format!(
             "\n## {}\n\n- verb: {}\n- applies_to: {}\n- parameters: {}\n- preconditions: {}\n- inverse: {}\n- timeout_ms: {}\n- policy_default: {}\n- idempotent: {}\n- ttlMs: {}\n- cache: verb directory listings only; status and task results use ttlMs=0\n",
             quote(&card.name)?,
@@ -157,6 +151,68 @@ pub fn render(node_class: &str, cards: &[VerbCard]) -> Result<String, PromptErro
         ));
     }
     Ok(output)
+}
+
+/// Summary: renders class-visible cards as one structured JSON document.
+/// 将类别可见卡片渲染为一份结构化 JSON 文档。
+/// Errors: malformed stored CBOR and JSON projection failures reject the whole document.
+/// 非法持久化 CBOR 与 JSON 投影失败会拒绝整份文档。
+/// Invariants: JSON and Markdown projections consume the same registry rows and field values.
+/// 不变量：JSON 与 Markdown 投影使用相同注册表行与字段值。
+/// Side effects: none. 无副作用。
+pub fn render_json(node_class: &str, cards: &[VerbCard]) -> Result<String, PromptError> {
+    let cards = cards
+        .iter()
+        .map(JsonCard::from_card)
+        .collect::<Result<Vec<_>, _>>()?;
+    serde_json::to_string_pretty(&PromptDocument { node_class, cards }).map_err(PromptError::Json)
+}
+
+#[derive(serde::Serialize)]
+struct PromptDocument<'a> {
+    node_class: &'a str,
+    cards: Vec<JsonCard<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct JsonCard<'a> {
+    verb: &'a str,
+    applies_to: &'a str,
+    parameters: serde_json::Value,
+    preconditions: &'a str,
+    inverse: &'a str,
+    timeout_ms: i64,
+    policy_default: &'a str,
+    idempotent: i64,
+    #[serde(rename = "ttlMs")]
+    ttl_ms: u64,
+    cache: &'static str,
+}
+
+impl<'a> JsonCard<'a> {
+    fn from_card(card: &'a VerbCard) -> Result<Self, PromptError> {
+        Ok(Self {
+            verb: &card.name,
+            applies_to: &card.applies_to,
+            parameters: decode_schema(card)?,
+            preconditions: &card.preconditions,
+            inverse: &card.inverse,
+            timeout_ms: card.timeout_ms,
+            policy_default: &card.policy_default,
+            idempotent: card.idempotent,
+            ttl_ms: DEFAULT_BRIDGE_VERB_CACHE_TTL_MS,
+            cache: "verb directory listings only; status and task results use ttlMs=0",
+        })
+    }
+}
+
+fn decode_schema(card: &VerbCard) -> Result<serde_json::Value, PromptError> {
+    let schema =
+        fouettes_proto::decode(&card.request_schema).map_err(|source| PromptError::Schema {
+            verb: card.name.clone(),
+            source,
+        })?;
+    cbor_json::to_json(schema, "verbs.request_schema").map_err(PromptError::InvalidData)
 }
 
 fn quote(value: &str) -> Result<String, PromptError> {

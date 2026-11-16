@@ -4,4 +4,6 @@
 mod cbor_json;
 pub mod goal_show;
 pub mod ninep;
+pub mod output;
 pub mod prompt;
+pub mod remote;

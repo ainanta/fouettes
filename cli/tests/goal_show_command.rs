@@ -172,7 +172,7 @@ fn goal_show_when_arguments_are_invalid_returns_usage_error() {
         &["goal"][..],
         &["goal", "show"][..],
         &["goal", "unknown", GOAL_ID][..],
-        &["goal", "show", "--json", GOAL_ID][..],
+        &["goal", "show", "--json"][..],
         &["goal", "show", GOAL_ID, "--json", "extra"][..],
         &["goal", "show", "not-a-ulid"][..],
     ] {

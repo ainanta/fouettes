@@ -79,6 +79,7 @@ pub enum NinePError {
     Configuration(String),
     Transport(std::io::Error),
     Server(u32),
+    PathNotFound,
     Protocol(String),
     ReadLimit { limit: usize },
     DirectoryLimit { limit: usize },
@@ -95,6 +96,7 @@ impl fmt::Display for NinePError {
                 formatter,
                 "Hub rejected the 9P operation with errno {errno}"
             ),
+            Self::PathNotFound => formatter.write_str("Hub could not resolve the complete 9P path"),
             Self::Protocol(message) => write!(formatter, "invalid 9P response: {message}"),
             Self::ReadLimit { limit } => {
                 write!(formatter, "9P file exceeds the {limit}-byte read limit")
@@ -162,6 +164,16 @@ impl NinePClient {
         client.negotiate()?;
         client.attach()?;
         Ok(client)
+    }
+
+    /// Summary: resolves one canonical path with Twalk and returns its live QID after Tclunk.
+    /// 通过 Twalk 解析一个规范路径，并在 Tclunk 后返回其实时 QID。
+    /// Errors: partial walks, malformed replies and clunk failures are rejected.
+    /// 部分 walk、畸形响应及 clunk 失败均被拒绝。
+    pub fn walk(&mut self, path: &str) -> Result<Qid, NinePError> {
+        let (fid, qid) = self.open_path(path)?;
+        self.clunk(fid)?;
+        Ok(qid)
     }
 
     /// Summary: returns live synthetic attributes for a canonical path.
@@ -340,9 +352,7 @@ impl NinePClient {
             canonical[1..].split('/').count()
         };
         if count != expected {
-            return Err(NinePError::Protocol(
-                "Rwalk returned a partial path".to_owned(),
-            ));
+            return Err(NinePError::PathNotFound);
         }
         let mut qid = Qid::new(0, QidType::File, 0);
         for _ in 0..count {

@@ -30,6 +30,9 @@ test:
 build:
     cargo build --release
 
+build-cli-windows:
+    cargo build -p fouettes --target x86_64-pc-windows-gnu
+
 prompt-cards:
     scripts/check-prompt-cards.sh
 

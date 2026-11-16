@@ -11,6 +11,8 @@ use serde::Deserialize;
 
 const DEFAULT_HUB_ADDR: &str = "localhost:5641";
 const DEFAULT_BRIDGE_HUB_ADDR: &str = "localhost:5640";
+const DEFAULT_CLI_HUB_ADDR: &str = "localhost:5640";
+const DEFAULT_CLI_IO_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_BRIDGE_TASK_POLL_INTERVAL_MS: u64 = 1_000;
 /// Summary: default cache hint for verb directory listings, in milliseconds.
 /// 动词目录清单的默认缓存提示，单位为毫秒。
@@ -216,6 +218,24 @@ pub struct BridgeConfig {
     pub io_timeout: Duration,
 }
 
+/// Summary: validated human CLI socket, certificate and timeout settings.
+/// 经校验的人员 CLI socket、证书与超时配置。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CliConfig {
+    /// Hub 9P host and port used for TCP and TLS server identity.
+    /// 用于 TCP 与 TLS 服务端身份的 Hub 9P 主机和端口。
+    pub hub_addr: String,
+    /// Enrollment CA certificate used to authenticate Hub. 用于认证 Hub 的 enrollment CA 证书。
+    pub ca_certificate: PathBuf,
+    /// Client certificate presented to Hub. 向 Hub 出示的客户端证书。
+    pub certificate: PathBuf,
+    /// Client private key loaded only by the CLI process. 仅由 CLI 进程加载的客户端私钥。
+    pub private_key: PathBuf,
+    /// Timeout for DNS resolution, TCP and each blocking socket operation.
+    /// DNS 解析、TCP 与每次阻塞 socket 操作的统一超时。
+    pub io_timeout: Duration,
+}
+
 /// Summary: configuration loading failure without environment or key-material contents.
 /// 不包含环境变量值或密钥材料内容的配置加载失败。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -271,6 +291,32 @@ fn load_bridge(read: impl Fn(&str) -> Option<String>) -> Result<BridgeConfig, Co
             &read,
             "FOUETTES_BRIDGE_IO_TIMEOUT_MS",
             DEFAULT_BRIDGE_IO_TIMEOUT_MS,
+        )?,
+    })
+}
+
+/// Summary: loads human CLI configuration from `FOUETTES_CLI_*` environment variables.
+/// 从 `FOUETTES_CLI_*` 环境变量加载人员 CLI 配置。
+/// Errors: missing/empty certificate paths, malformed socket addresses and non-positive timeouts are rejected.
+/// 缺失或空证书路径、畸形 socket 地址及非正超时均被拒绝。
+/// Side effects: reads process environment only; no certificate file is opened here.
+/// 副作用：仅读取进程环境；此处不打开证书文件。
+pub fn load_cli_from_env() -> Result<CliConfig, ConfigError> {
+    load_cli(|name| env::var(name).ok())
+}
+
+fn load_cli(read: impl Fn(&str) -> Option<String>) -> Result<CliConfig, ConfigError> {
+    let hub_addr = optional(&read, "FOUETTES_CLI_HUB_ADDR", DEFAULT_CLI_HUB_ADDR)?;
+    cli_hub_host_from_address(&hub_addr)?;
+    Ok(CliConfig {
+        hub_addr,
+        ca_certificate: required(&read, "FOUETTES_CLI_TLS_CA_CERT")?,
+        certificate: required(&read, "FOUETTES_CLI_TLS_CERT")?,
+        private_key: required(&read, "FOUETTES_CLI_TLS_KEY")?,
+        io_timeout: duration(
+            &read,
+            "FOUETTES_CLI_IO_TIMEOUT_MS",
+            DEFAULT_CLI_IO_TIMEOUT_MS,
         )?,
     })
 }
@@ -555,6 +601,19 @@ pub fn agent_hub_host(config: &AgentConfig) -> Result<&str, ConfigError> {
 /// 拒绝缺少端口、未加方括号的 IPv6、空主机及越界端口。
 pub fn bridge_hub_host(config: &BridgeConfig) -> Result<&str, ConfigError> {
     hub_host(&config.hub_addr).map_err(|_| invalid_bridge_hub_addr())
+}
+
+/// Summary: extracts the human CLI Hub host for rustls server-name verification.
+/// 提取人员 CLI 的 Hub 主机部分，供 rustls 服务端名称验证。
+/// Errors: rejects missing ports, unbracketed IPv6, empty hosts and out-of-range ports.
+/// 拒绝缺少端口、未加方括号的 IPv6、空主机及越界端口。
+pub fn cli_hub_host(config: &CliConfig) -> Result<&str, ConfigError> {
+    cli_hub_host_from_address(&config.hub_addr)
+}
+
+fn cli_hub_host_from_address(address: &str) -> Result<&str, ConfigError> {
+    hub_host(address)
+        .map_err(|_| ConfigError::new("FOUETTES_CLI_HUB_ADDR must be host:port or [IPv6]:port"))
 }
 
 fn hub_host(address: &str) -> Result<&str, ConfigError> {
@@ -940,5 +999,38 @@ mod tests {
             ("FOUETTES_BRIDGE_TASK_POLL_INTERVAL_MS", "0"),
         ]);
         assert!(load_bridge(|name| values.get(name).map(|value| (*value).to_owned())).is_err());
+    }
+
+    #[test]
+    fn cli_config_when_values_are_valid_uses_cli_namespace_and_defaults() {
+        let values = HashMap::from([
+            ("FOUETTES_CLI_TLS_CA_CERT", "/test/ca.pem"),
+            ("FOUETTES_CLI_TLS_CERT", "/test/client.pem"),
+            ("FOUETTES_CLI_TLS_KEY", "/test/client-key.pem"),
+        ]);
+        let config = load_cli(|name| values.get(name).map(|value| (*value).to_owned()))
+            .expect("valid CLI configuration");
+        assert_eq!(config.hub_addr, "localhost:5640");
+        assert_eq!(cli_hub_host(&config), Ok("localhost"));
+        assert_eq!(config.io_timeout, Duration::from_millis(5_000));
+    }
+
+    #[test]
+    fn cli_config_when_address_or_timeout_is_invalid_rejects_configuration() {
+        let values = HashMap::from([
+            ("FOUETTES_CLI_TLS_CA_CERT", "/test/ca.pem"),
+            ("FOUETTES_CLI_TLS_CERT", "/test/client.pem"),
+            ("FOUETTES_CLI_TLS_KEY", "/test/client-key.pem"),
+            ("FOUETTES_CLI_HUB_ADDR", "::1:5640"),
+        ]);
+        assert!(load_cli(|name| values.get(name).map(|value| (*value).to_owned())).is_err());
+
+        let values = HashMap::from([
+            ("FOUETTES_CLI_TLS_CA_CERT", "/test/ca.pem"),
+            ("FOUETTES_CLI_TLS_CERT", "/test/client.pem"),
+            ("FOUETTES_CLI_TLS_KEY", "/test/client-key.pem"),
+            ("FOUETTES_CLI_IO_TIMEOUT_MS", "0"),
+        ]);
+        assert!(load_cli(|name| values.get(name).map(|value| (*value).to_owned())).is_err());
     }
 }

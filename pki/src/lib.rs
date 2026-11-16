@@ -27,6 +27,7 @@ pub const NODE_CLASS_OID: &[u64] = &[1, 3, 6, 1, 4, 1, 57264, 1, 2];
 const CA_CERTIFICATE_FILE: &str = "ca-cert.pem";
 const CA_PRIVATE_KEY_FILE: &str = "ca-key.pem";
 const REVOCATIONS_FILE: &str = "revoked.txt";
+const KEY_CLASS_OID_TEXT: &str = "1.3.6.1.4.1.57264.1.1";
 const CA_VALIDITY_DAYS: i64 = 3650;
 const LEAF_VALIDITY_DAYS: i64 = 365;
 const SERIAL_BYTES: usize = 16;
@@ -258,6 +259,42 @@ pub fn load_client_config(paths: &ClientTlsPaths) -> Result<ClientConfig, PkiErr
         .map_err(|_| PkiError::new("client certificate and private key do not match"))
 }
 
+/// Summary: requires exactly one client-certificate key-class extension with the expected value.
+/// 要求客户端证书恰好携带一个具有预期取值的 key_class 扩展。
+/// Params: certificate names a public PEM certificate; expected is the required M0 key class.
+/// certificate 指向公开 PEM 证书；expected 为要求的 M0 密钥类别。
+/// Errors: unreadable or malformed certificates, missing or duplicate extensions, and class mismatches are rejected.
+/// 不可读或畸形证书、缺失或重复扩展及类别不匹配均被拒绝。
+/// Invariants: only public certificate data is read; diagnostics never contain private key material.
+/// 不变量：仅读取公开证书数据；诊断绝不包含私钥材料。
+/// Side effects: opens the certificate file read-only. 副作用：以只读方式打开证书文件。
+pub fn require_key_class(certificate: &Path, expected: KeyClass) -> Result<(), PkiError> {
+    let certificates = read_certificates(certificate)?;
+    let certificate = certificates
+        .first()
+        .ok_or_else(|| PkiError::new("certificate file contains no certificates"))?;
+    let (_, parsed) = parse_x509_certificate(certificate)
+        .map_err(|_| PkiError::new("could not parse X.509 certificate"))?;
+    let mut extensions = parsed
+        .iter_extensions()
+        .filter(|extension| extension.oid.to_id_string() == KEY_CLASS_OID_TEXT);
+    let extension = extensions
+        .next()
+        .ok_or_else(|| PkiError::new("client certificate has no key_class extension"))?;
+    if extensions.next().is_some() {
+        return Err(PkiError::new(
+            "client certificate has duplicate key_class extensions",
+        ));
+    }
+    if extension.value != expected.as_str().as_bytes() {
+        return Err(PkiError::new(format!(
+            "client certificate key_class must be {}",
+            expected.as_str()
+        )));
+    }
+    Ok(())
+}
+
 fn read_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, PkiError> {
     let file = File::open(path).map_err(|_| PkiError::new("could not open certificate file"))?;
     let mut reader = BufReader::new(file);
@@ -383,13 +420,13 @@ fn prepare_private_directory(path: &Path) -> Result<(), PkiError> {
     Ok(())
 }
 
-fn write_new_file(path: &Path, contents: &[u8], mode: u32) -> Result<(), PkiError> {
+fn write_new_file(path: &Path, contents: &[u8], _mode: u32) -> Result<(), PkiError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(mode);
+        options.mode(_mode);
     }
     let mut file = options
         .open(path)
@@ -398,7 +435,7 @@ fn write_new_file(path: &Path, contents: &[u8], mode: u32) -> Result<(), PkiErro
         .map_err(|_| PkiError::new("could not write output file"))
 }
 
-fn write_new_or_existing_file(path: &Path, contents: &[u8], mode: u32) -> Result<(), PkiError> {
+fn write_new_or_existing_file(path: &Path, contents: &[u8], _mode: u32) -> Result<(), PkiError> {
     if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err(PkiError::new("revocation list must not be a symbolic link"));
     }
@@ -407,7 +444,7 @@ fn write_new_or_existing_file(path: &Path, contents: &[u8], mode: u32) -> Result
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(mode);
+        options.mode(_mode);
     }
     let mut file = options
         .open(path)
@@ -463,6 +500,64 @@ mod tests {
             private_key: directory.path().join("operations-key-key.pem"),
         })
         .is_ok());
+        assert!(require_key_class(
+            &directory.path().join("operations-key-cert.pem"),
+            KeyClass::Operations,
+        )
+        .is_ok());
+        assert!(require_key_class(
+            &directory.path().join("operations-key-cert.pem"),
+            KeyClass::Development,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn require_key_class_when_development_certificate_is_used_rejects_operations_only_caller() {
+        let directory = private_tempdir();
+        initialize_ca(directory.path()).unwrap();
+        issue_certificate(
+            &directory.path().join(CA_CERTIFICATE_FILE),
+            &directory.path().join(CA_PRIVATE_KEY_FILE),
+            "development-only",
+            KeyClass::Development,
+            "people",
+            directory.path(),
+        )
+        .unwrap();
+        let error = require_key_class(
+            &directory.path().join("development-only-cert.pem"),
+            KeyClass::Operations,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "client certificate key_class must be operations"
+        );
+    }
+
+    #[test]
+    fn require_key_class_when_extension_is_missing_or_duplicated_rejects_certificate() {
+        let directory = private_tempdir();
+        for (values, expected) in [
+            (&[][..], "no key_class extension"),
+            (
+                &[&b"operations"[..], &b"operations"[..]][..],
+                "duplicate key_class extensions",
+            ),
+        ] {
+            let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+            params.custom_extensions = values
+                .iter()
+                .map(|value| CustomExtension::from_oid_content(KEY_CLASS_OID, value.to_vec()))
+                .collect();
+            let key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+            let certificate = params.self_signed(&key).unwrap();
+            let path = directory.path().join("custom-key-class-cert.pem");
+            fs::write(&path, certificate.pem()).unwrap();
+            let error = require_key_class(&path, KeyClass::Operations).unwrap_err();
+            assert!(error.to_string().contains(expected));
+        }
     }
 
     #[test]
