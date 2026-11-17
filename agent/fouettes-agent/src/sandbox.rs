@@ -18,6 +18,66 @@ const CGROUP_FILESYSTEM_ROOT: &str = "/sys/fs/cgroup";
 const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
 const AT_RECURSIVE: i32 = 0x0000_8000;
 
+/// Summary: prepares one executor command and its mandatory cgroup observation.
+/// 准备一个 executor 命令及其强制 cgroup 观测。
+/// Invariants: future hardening layers must add to the mandatory M0 sandbox, never replace it.
+/// 不变量：未来加固层必须叠加在 M0 强制沙箱之上，绝不得取而代之。
+pub(crate) trait Sandbox {
+    /// Summary: validates the launch and constructs its sandboxed command without starting it.
+    /// 校验启动参数并构造沙箱命令，但不启动进程。
+    fn prepare(
+        &self,
+        launch: &ExecutorLaunch,
+        config: &SandboxConfig,
+    ) -> Result<(Command, CgroupObservation), String>;
+}
+
+/// Summary: production M0 sandbox backed by the constrained helper, cgroup and mount view.
+/// 由受控 helper、cgroup 与挂载视图支撑的生产 M0 沙箱。
+pub(crate) struct M0Sandbox;
+
+impl Sandbox for M0Sandbox {
+    fn prepare(
+        &self,
+        launch: &ExecutorLaunch,
+        config: &SandboxConfig,
+    ) -> Result<(Command, CgroupObservation), String> {
+        sandboxed_command(launch, config)
+    }
+}
+
+/// Summary: declared seccomp hardening layer with no implementation or runtime activation.
+/// 已声明的 seccomp 加固层，没有实现或运行时启用路径。
+// NOTE: declaration-only scaffolding is constructed by tests but intentionally unused in production. 声明式脚手架由测试构造，生产路径有意不使用。
+#[allow(dead_code)]
+pub(crate) struct SeccompSandbox;
+
+impl Sandbox for SeccompSandbox {
+    fn prepare(
+        &self,
+        _launch: &ExecutorLaunch,
+        _config: &SandboxConfig,
+    ) -> Result<(Command, CgroupObservation), String> {
+        Err("seccomp sandbox is unimplemented".to_owned())
+    }
+}
+
+/// Summary: declared Landlock hardening layer with no implementation or runtime activation.
+/// 已声明的 Landlock 加固层，没有实现或运行时启用路径。
+// NOTE: declaration-only scaffolding is constructed by tests but intentionally unused in production. 声明式脚手架由测试构造，生产路径有意不使用。
+#[allow(dead_code)]
+pub(crate) struct LandlockSandbox;
+
+impl Sandbox for LandlockSandbox {
+    fn prepare(
+        &self,
+        _launch: &ExecutorLaunch,
+        _config: &SandboxConfig,
+    ) -> Result<(Command, CgroupObservation), String> {
+        Err("Landlock sandbox is unimplemented".to_owned())
+    }
+}
+
 /// Summary: observes one executor cgroup's cumulative OOM-kill counter.
 /// 观测单个 executor cgroup 的累计 OOM kill 计数。
 #[derive(Debug)]
@@ -604,9 +664,10 @@ mod tests {
     }
 
     #[test]
-    fn sandboxed_command_when_launch_has_spaces_preserves_literal_arguments() {
-        let (command, observation) =
-            sandboxed_command(&launch(), &SandboxConfig::default()).expect("sandbox command");
+    fn m0_sandbox_when_extension_scaffolds_exist_preserves_literal_arguments() {
+        let (command, observation) = M0Sandbox
+            .prepare(&launch(), &SandboxConfig::default())
+            .expect("sandbox command");
         let arguments: Vec<&str> = command
             .get_args()
             .map(|argument| argument.to_str().expect("UTF-8 argument"))
@@ -615,6 +676,19 @@ mod tests {
         assert!(arguments.contains(&"literal argument"));
         assert!(!arguments.contains(&"fake/../executor"));
         assert!(!observation.path.to_string_lossy().contains(".."));
+    }
+
+    #[test]
+    fn hardening_sandboxes_when_called_return_unimplemented_without_preparing_io() {
+        let config = SandboxConfig::default();
+        assert_eq!(
+            SeccompSandbox.prepare(&launch(), &config).err().as_deref(),
+            Some("seccomp sandbox is unimplemented")
+        );
+        assert_eq!(
+            LandlockSandbox.prepare(&launch(), &config).err().as_deref(),
+            Some("Landlock sandbox is unimplemented")
+        );
     }
 
     #[test]

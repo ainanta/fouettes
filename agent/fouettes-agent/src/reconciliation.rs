@@ -116,7 +116,9 @@ impl<'a> SqliteReconciler<'a> {
         }
         let actual = measure_source(source, "reconciliation_measurement_failed")
             .map_err(ReconciliationError::Measurement)?;
-        Ok(SizeWalReconciler.reconcile(&chain.baseline, &chain.attributed_writes, actual))
+        SizeWalReconciler
+            .reconcile(&chain.baseline, &chain.attributed_writes, actual)
+            .map_err(ReconciliationError::Decision)
     }
 }
 
@@ -181,6 +183,8 @@ fn lock_failure(message: &str) -> ReconciliationError {
 /// 对账无法产生可信证据；调用方不得将其视为 clean。
 #[derive(Debug)]
 pub(crate) enum ReconciliationError {
+    /// The selected pure algorithm is unavailable. 选定的纯算法不可用。
+    Decision(fouettes_agent_core::reconciliation::ReconcileError),
     /// Durable journal loading failed. 持久 journal 加载失败。
     Journal(JournalError),
     /// Selected service and snapshot have no durable baseline. 指定服务与快照没有持久基线。
@@ -198,6 +202,12 @@ pub(crate) enum ReconciliationError {
 impl fmt::Display for ReconciliationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Decision(error) => {
+                write!(
+                    formatter,
+                    "reconciliation algorithm is unavailable: {error}"
+                )
+            }
             Self::Journal(error) => {
                 write!(formatter, "reconciliation journal load failed: {error}")
             }
@@ -227,6 +237,7 @@ impl fmt::Display for ReconciliationError {
 impl Error for ReconciliationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Decision(error) => Some(error),
             Self::Journal(error) => Some(error),
             _ => None,
         }

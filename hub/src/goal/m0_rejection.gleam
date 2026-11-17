@@ -7,8 +7,18 @@ import manifest/types
 
 /// Summary: one data-driven availability rule evaluated after registry and selector checks.
 /// 在注册表与 selector 检查后求值的一条数据驱动可用性规则。
+/// Invariants: field, capability and M1 prerequisite are non-empty readiness metadata;
+/// rejection.field duplicates field for the structured client error.
+/// 不变量：字段路径、绑定能力和 M1 前置条件均为非空 readiness 元数据；
+/// rejection.field 为结构化客户端错误重复记录相同字段路径。
 pub type Rule {
-  Rule(field: String, rejection: Rejection, matches: fn(types.Manifest) -> Bool)
+  Rule(
+    field: String,
+    capability: String,
+    m1_prerequisite: String,
+    rejection: Rejection,
+    matches: fn(types.Manifest) -> Bool,
+  )
 }
 
 /// Summary: returns the complete M0 static rejection table in evaluation order.
@@ -22,6 +32,8 @@ pub fn rules() -> List(Rule) {
     // M1 切换：多节点 saga 编排落地时删除此行。
     Rule(
       field: "strategy.canary",
+      capability: "multi-node saga orchestration",
+      m1_prerequisite: "durable saga state, multi-node planning, compensation, recovery, and exactly-once intent settlement are implemented",
       rejection: rejection.Rejection(
         code: "reserved_strategy_canary",
         field: "strategy.canary",
@@ -34,6 +46,8 @@ pub fn rules() -> List(Rule) {
     // M1 切换：离线排队投递落地时删除此行。
     Rule(
       field: "delivery.queue",
+      capability: "offline node queue and intent delivery",
+      m1_prerequisite: "durable offline queue, TTL expiry, target-lock queueing, retry, and fenced intent delivery are implemented",
       rejection: rejection.Rejection(
         code: "reserved_delivery_queue",
         field: "delivery.queue",
@@ -52,6 +66,8 @@ pub fn rules() -> List(Rule) {
     // M1 切换：canary 批次使失败率具备语义时删除此行；M0 探活以任一失败作为中止触发。
     Rule(
       field: "abort.probe-fail-rate",
+      capability: "canary-batch probe failure-rate aborts",
+      m1_prerequisite: "canary batches and per-batch probe accounting define and test the percentage trigger",
       rejection: rejection.Rejection(
         code: "reserved_abort_probe_fail_rate",
         field: "abort.probe-fail-rate",

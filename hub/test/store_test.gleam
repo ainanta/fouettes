@@ -110,7 +110,7 @@ pub fn migrate_when_run_twice_applies_each_file_once_test() {
       with: [],
       expecting: text_decoder(),
     )
-  assert list.length(rows) == 14
+  assert list.length(rows) == 15
   assert list.all(rows, fn(checksum) { string.byte_size(checksum) == 64 })
 
   let assert Ok(tables) =
@@ -138,6 +138,30 @@ pub fn migrate_when_run_twice_applies_each_file_once_test() {
       "intent_responses_reject_delete",
       "intent_responses_reject_update",
     ]
+
+  let assert Ok(_) = connection.close(store)
+  remove_recursive(dir)
+}
+
+pub fn migrate_when_saga_scaffold_applies_creates_only_empty_state_table_test() {
+  let #(store, dir) = migrated_store()
+  let assert Ok(columns) =
+    sqlight.query(
+      "SELECT name FROM pragma_table_info('saga_states') ORDER BY cid",
+      on: connection.connection(store),
+      with: [],
+      expecting: text_decoder(),
+    )
+  assert columns == ["goal_id", "step", "status", "updated_at"]
+
+  let assert Ok(rows) =
+    sqlight.query(
+      "SELECT COUNT(*) FROM saga_states",
+      on: connection.connection(store),
+      with: [],
+      expecting: int_decoder(),
+    )
+  assert rows == [0]
 
   let assert Ok(_) = connection.close(store)
   remove_recursive(dir)
@@ -183,7 +207,7 @@ pub fn migrate_when_older_version_appears_late_rejects_regression_test() {
       "CREATE TABLE late_arrival (id INTEGER);\n",
     )
   let result = migrate.migrate(store:, migrations_dir: mdir)
-  assert result == Error(migrate.VersionRegression(version: 0, max_applied: 14))
+  assert result == Error(migrate.VersionRegression(version: 0, max_applied: 15))
 
   let assert Ok(_) = connection.close(store)
   remove_recursive(dir)
@@ -195,7 +219,7 @@ pub fn migrate_when_file_has_bad_sql_rolls_back_atomically_test() {
   let assert Ok(_) = copy_files(migrations_dir(), mdir)
   let assert Ok(_) =
     write_file(
-      mdir <> "/0015_bad.sql",
+      mdir <> "/0016_bad.sql",
       "CREATE TABLE half_applied (id INTEGER);\nTHIS IS NOT SQL;\n",
     )
 
@@ -209,7 +233,7 @@ pub fn migrate_when_file_has_bad_sql_rolls_back_atomically_test() {
       with: [],
       expecting: int_decoder(),
     )
-  assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+  assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 
   let assert Ok(tables) =
     sqlight.query(

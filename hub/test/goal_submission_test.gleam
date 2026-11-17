@@ -9,6 +9,7 @@ import gleam/dynamic/decode
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
+import goal/m0_rejection
 import goal/playbook
 import goal/runtime
 import goal/submission
@@ -68,6 +69,18 @@ pub fn submit_when_budget_is_narrowed_persists_effective_limits_test() {
     assert entry.ledger.deadline_at == 1_762_000_060_000
     assert entry.ledger.actions_reserved == 0
     assert entry.ledger.actions_settled == 0
+  })
+}
+
+pub fn rejection_rules_when_m1_is_scaffolded_expose_complete_switch_metadata_test() {
+  let rules = m0_rejection.rules()
+  assert list.length(rules) == 3
+  list.each(rules, fn(rule) {
+    assert rule.field != ""
+    assert rule.capability != ""
+    assert rule.m1_prerequisite != ""
+    assert rule.rejection.field == rule.field
+    assert rule.rejection.reserved_until == Some("M1")
   })
 }
 

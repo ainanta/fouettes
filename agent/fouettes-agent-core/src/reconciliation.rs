@@ -94,10 +94,32 @@ pub struct Reconciliation {
     pub evidence: ReconciliationEvidence,
 }
 
+/// Summary: a reconciliation algorithm cannot produce a trustworthy verdict.
+/// 对账算法无法产生可信判定。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReconcileError {
+    /// The named algorithm is declared but has no implementation. 指定算法只有声明，尚无实现。
+    Unimplemented(&'static str),
+}
+
+impl fmt::Display for ReconcileError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unimplemented(algorithm) => {
+                write!(formatter, "{algorithm} reconciliation is unimplemented")
+            }
+        }
+    }
+}
+
+impl Error for ReconcileError {}
+
 /// Summary: derives a rollback verdict from a baseline, subsequent attributed writes and current state.
 /// 根据基线、后续归因写和当前状态推导回滚判定。
 /// Invariants: implementations must not expose a suspected-but-allowed outcome.
 /// 实现不得暴露“疑似但放行”结果。
+/// Errors: unavailable algorithms return an error instead of clean or suspected evidence.
+/// 不可用算法返回错误，绝不伪造 clean 或 suspected 证据。
 pub trait Reconciler {
     /// Summary: compares the latest attributable expectation with the measured state.
     /// 比较最新可归因预期与实测状态。
@@ -106,7 +128,7 @@ pub trait Reconciler {
         baseline: &SnapshotBaseline,
         attributed_writes: &[AttributedWrite],
         actual: DataState,
-    ) -> Reconciliation;
+    ) -> Result<Reconciliation, ReconcileError>;
 }
 
 /// Summary: M0 reconciler using only checkpointed main-file size and WAL-frame count.
@@ -120,7 +142,7 @@ impl Reconciler for SizeWalReconciler {
         baseline: &SnapshotBaseline,
         attributed_writes: &[AttributedWrite],
         actual: DataState,
-    ) -> Reconciliation {
+    ) -> Result<Reconciliation, ReconcileError> {
         let last = attributed_writes.last();
         let expected = last.map_or(baseline.state, |write| write.state);
         let status = if expected == actual {
@@ -128,7 +150,7 @@ impl Reconciler for SizeWalReconciler {
         } else {
             ReconciliationStatus::SuspectedHumanWrite
         };
-        Reconciliation {
+        Ok(Reconciliation {
             status,
             evidence: ReconciliationEvidence {
                 expected,
@@ -136,7 +158,25 @@ impl Reconciler for SizeWalReconciler {
                 attributed_writes: attributed_writes.len(),
                 last_idempotency_key: last.map(|write| write.idempotency_key.clone()),
             },
-        }
+        })
+    }
+}
+
+/// Summary: declared xxhash64 extension that always rejects invocation before reading evidence.
+/// 已声明的 xxhash64 扩展；调用时在读取证据前直接拒绝。
+/// Errors: always returns `ReconcileError::Unimplemented("xxhash64")` in every feature configuration.
+/// 在所有 feature 配置下始终返回 `ReconcileError::Unimplemented("xxhash64")`。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Xxhash64Reconciler;
+
+impl Reconciler for Xxhash64Reconciler {
+    fn reconcile(
+        &self,
+        _baseline: &SnapshotBaseline,
+        _attributed_writes: &[AttributedWrite],
+        _actual: DataState,
+    ) -> Result<Reconciliation, ReconcileError> {
+        Err(ReconcileError::Unimplemented("xxhash64"))
     }
 }
 
@@ -255,7 +295,9 @@ mod tests {
 
     #[test]
     fn reconcile_when_no_unattributed_write_exists_returns_clean_with_baseline_evidence() {
-        let result = SizeWalReconciler.reconcile(&baseline(), &[], baseline().state);
+        let result = SizeWalReconciler
+            .reconcile(&baseline(), &[], baseline().state)
+            .expect("M0 size/WAL reconciliation is infallible");
         assert_eq!(result.status, ReconciliationStatus::Clean);
         assert_eq!(result.status.as_str(), "clean");
         assert_eq!(result.evidence.expected, baseline().state);
@@ -267,7 +309,9 @@ mod tests {
     #[test]
     fn reconcile_when_adapter_writes_match_returns_clean_with_last_write_evidence() {
         let writes = [write("first", 8192), write("second", 12288)];
-        let result = SizeWalReconciler.reconcile(&baseline(), &writes, writes[1].state);
+        let result = SizeWalReconciler
+            .reconcile(&baseline(), &writes, writes[1].state)
+            .expect("M0 size/WAL reconciliation is infallible");
         assert_eq!(result.status, ReconciliationStatus::Clean);
         assert_eq!(result.evidence.expected, writes[1].state);
         assert_eq!(result.evidence.attributed_writes, 2);
@@ -289,12 +333,41 @@ mod tests {
                 wal_frames: 3,
             },
         ] {
-            let result = SizeWalReconciler.reconcile(&baseline(), &[], actual);
+            let result = SizeWalReconciler
+                .reconcile(&baseline(), &[], actual)
+                .expect("M0 size/WAL reconciliation is infallible");
             assert_eq!(result.status, ReconciliationStatus::SuspectedHumanWrite);
             assert_eq!(result.status.as_str(), "suspected-human-write");
             assert_eq!(result.evidence.expected, baseline().state);
             assert_eq!(result.evidence.actual, actual);
         }
+    }
+
+    #[test]
+    fn xxhash64_reconciler_when_called_returns_unimplemented_without_a_verdict() {
+        let result = Xxhash64Reconciler.reconcile(&baseline(), &[], baseline().state);
+        assert_eq!(result, Err(ReconcileError::Unimplemented("xxhash64")));
+        assert_eq!(
+            ReconcileError::Unimplemented("xxhash64").to_string(),
+            "xxhash64 reconciliation is unimplemented"
+        );
+    }
+
+    #[test]
+    fn size_wal_reconciler_when_hash_scaffold_exists_preserves_m0_verdict() {
+        let result = SizeWalReconciler
+            .reconcile(&baseline(), &[], baseline().state)
+            .expect("M0 size/WAL reconciliation is infallible");
+        assert_eq!(result.status, ReconciliationStatus::Clean);
+        assert_eq!(
+            result.evidence,
+            ReconciliationEvidence {
+                expected: baseline().state,
+                actual: baseline().state,
+                attributed_writes: 0,
+                last_idempotency_key: None,
+            }
+        );
     }
 
     #[test]

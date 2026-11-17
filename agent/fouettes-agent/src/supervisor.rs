@@ -21,7 +21,7 @@ use tokio::time::{sleep, timeout, Instant};
 use tracing::{error, info, warn};
 
 use crate::builtins::is_builtin;
-use crate::sandbox::{self, CgroupObservation};
+use crate::sandbox::{CgroupObservation, M0Sandbox, Sandbox};
 use crate::state_machine::{Clock, IntentExecutor, SystemClock};
 
 type CommandFactory = Arc<
@@ -644,7 +644,7 @@ fn sandbox_launch_command(
     launch: &ExecutorLaunch,
     config: &SandboxConfig,
 ) -> Result<(Command, Option<CgroupObservation>), String> {
-    let (command, observation) = sandbox::sandboxed_command(launch, config)?;
+    let (command, observation) = M0Sandbox.prepare(launch, config)?;
     Ok((command.into(), Some(observation)))
 }
 
@@ -1453,7 +1453,7 @@ pub fn invoke(
                 verbs: vec!["svc.stop".to_owned()],
             };
             let (mut command, _observation) =
-                sandbox::sandboxed_command(&probe, &config.sandbox).expect("probe command");
+                crate::sandbox::sandboxed_command(&probe, &config.sandbox).expect("probe command");
             let status = command.status().expect("run privileged spawn probe");
             assert!(status.success(), "privileged spawn probe failed: {status}");
             let installed_script = self

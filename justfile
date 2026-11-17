@@ -3,7 +3,7 @@
 
 set shell := ["sh", "-eu", "-c"]
 
-ci: fmt lint test prompt-cards skill-context build
+ci: fmt lint m1-readiness test prompt-cards skill-context build
     @echo "ci: ok"
 
 fmt:
@@ -38,6 +38,9 @@ prompt-cards:
 
 skill-context:
     scripts/check-skill-context.sh
+
+m1-readiness:
+    python3 scripts/check-m1-readiness.py
 
 test-sandbox:
     scripts/test-executor-sandbox.sh

@@ -7,6 +7,12 @@ authors.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# NOTE: placeholder only; enabling this feature still returns unimplemented and never changes M0 reconciliation.
+# 仅占位；启用此 feature 仍返回未实现，绝不改变 M0 对账行为。
+m1-xxhash64 = []
+
 [dependencies]
 # NOTE: pure logic excludes the optional asynchronous frame transport. 纯逻辑层排除可选异步帧传输。
 fouettes-proto = { path = "../../proto", default-features = false }
