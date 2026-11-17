@@ -1,4 +1,4 @@
-# NOTE: quality gate: one job runs `just ci`; merge gate for all later modules. 质量门：单 job 执行 `just ci`，作为后续所有模块的合并闸门。
+# NOTE: quality gate: separate jobs run `just ci` and `just e2e`; both gate later modules. 质量门：独立 job 分别执行 `just ci` 与 `just e2e`，共同作为后续模块的合并闸门。
 # NOTE: security: GITHUB_TOKEN is read-only; every third-party action is pinned to a full commit SHA. 安全：GITHUB_TOKEN 只读；第三方 action 全部 pin 到完整 commit SHA。
 # WARN: PR branch files (workflows, scripts, tool configs) are untrusted input; never run PR code under pull_request_target. PR 分支的工作流、脚本与工具配置一律视为不可信输入；不得在 pull_request_target 下执行 PR 代码。
 name: quality-gate
@@ -43,3 +43,41 @@ jobs:
 
       - name: quality gate
         run: just ci
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: install erlang
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          otp-version: "29.1.1"
+
+      - name: install gleam and just
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+        with:
+          tool: gleam@1.19.2, just
+
+      - name: install rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: cache cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: create isolated python environment
+        run: |
+          python3 -m venv /tmp/fouettes-e2e-venv
+          /tmp/fouettes-e2e-venv/bin/python -m pip install --disable-pip-version-check -e sdks/python-executor -r e2e/requirements.txt
+
+      # NOTE: the disposable orchestrator owns the helper binary; Agent itself always runs demoted. 一次性编排器拥有 helper 二进制；Agent 自身始终降权运行。
+      - name: build root-owned sandbox helper
+        run: |
+          sudo env "PATH=$PATH" "HOME=$HOME" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" cargo build -p fouettes-agent
+
+      - name: prepare disposable sandbox accounts and policy
+        run: sudo -- scripts/prepare-e2e-sandbox.sh
+
+      - name: process-level e2e
+        run: |
+          sudo env "PATH=/tmp/fouettes-e2e-venv/bin:$PATH" "HOME=$HOME" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" FOUETTES_E2E_HARNESS_SANDBOX_READY=1 FOUETTES_E2E_REQUIRE_SANDBOX=1 just e2e
