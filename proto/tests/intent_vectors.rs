@@ -321,3 +321,28 @@ fn response_decode_when_variant_payload_does_not_match_rejects() {
         Err(IntentError::MissingField("result"))
     );
 }
+
+#[test]
+fn data_result_when_snapshot_is_canonical_round_trips_and_rejects_overflow() {
+    let response = IntentResponse::DataResult {
+        intent_id: Ulid::from_bytes([7; 16]),
+        result: vec![0xa0],
+        snapshot_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+    };
+    let encoded = response.encode().expect("valid data result");
+    assert_eq!(IntentResponse::decode(&encoded), Ok(response));
+    assert!(fouettes_proto::visible_fields::is_field_visible(
+        "intent_response",
+        "snapshot_id"
+    ));
+
+    let invalid = IntentResponse::DataResult {
+        intent_id: Ulid::from_bytes([7; 16]),
+        result: vec![0xa0],
+        snapshot_id: "81ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+    };
+    assert_eq!(
+        invalid.encode(),
+        Err(IntentError::InvalidField("snapshot_id"))
+    );
+}

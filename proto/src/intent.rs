@@ -316,6 +316,18 @@ pub enum IntentResponse {
         /// 原始或缓存结果字节，此处绝不重新编码。
         result: Vec<u8>,
     },
+    /// Successful data result carrying the durable snapshot needed by its inverse.
+    /// 成功数据结果，携带逆操作所需的持久快照引用。
+    DataResult {
+        /// Completed intent identifier. 已完成 intent 的标识。
+        intent_id: Ulid,
+        /// Original or cached result bytes, never re-encoded here.
+        /// 原始或缓存结果字节，此处绝不重新编码。
+        result: Vec<u8>,
+        /// Canonical snapshot ULID from the Agent's committed before-image.
+        /// Agent 已提交 before-image 中的规范快照 ULID。
+        snapshot_id: String,
+    },
     /// Definitive execution failure with structured non-secret diagnostics.
     /// 确定的执行失败，携带结构化的非机密诊断。
     Failure {
@@ -353,6 +365,9 @@ impl IntentResponse {
                 return Err(IntentError::InvalidField("error.code"));
             }
         }
+        if let Self::DataResult { snapshot_id, .. } = self {
+            validate_snapshot_id(snapshot_id)?;
+        }
         let entries = match self {
             Self::Ack { intent_id } => vec![
                 text_entry("intent_id", Value::Bytes(intent_id.0.to_vec())),
@@ -362,6 +377,16 @@ impl IntentResponse {
                 text_entry("intent_id", Value::Bytes(intent_id.0.to_vec())),
                 text_entry("status", Value::Text("result".to_owned())),
                 text_entry("result", Value::Bytes(result.clone())),
+            ],
+            Self::DataResult {
+                intent_id,
+                result,
+                snapshot_id,
+            } => vec![
+                text_entry("intent_id", Value::Bytes(intent_id.0.to_vec())),
+                text_entry("status", Value::Text("result".to_owned())),
+                text_entry("result", Value::Bytes(result.clone())),
+                text_entry("snapshot_id", Value::Text(snapshot_id.clone())),
             ],
             Self::Failure { intent_id, error } => vec![
                 text_entry("intent_id", Value::Bytes(intent_id.0.to_vec())),
@@ -395,6 +420,7 @@ impl IntentResponse {
         let mut intent_id = None;
         let mut status = None;
         let mut result = None;
+        let mut snapshot_id = None;
         let mut reason = None;
         let mut error = None;
         for (key, value) in entries {
@@ -405,6 +431,11 @@ impl IntentResponse {
                 "intent_id" => intent_id = Some(parse_identifier(value)?),
                 "status" => status = Some(parse_text(value, "status")?),
                 "result" => result = Some(parse_bytes(value, "result")?),
+                "snapshot_id" => {
+                    let identifier = parse_text(value, "snapshot_id")?;
+                    validate_snapshot_id(&identifier)?;
+                    snapshot_id = Some(identifier);
+                }
                 "reason" => reason = Some(parse_text(value, "reason")?),
                 "error" => error = Some(decode_execution_error(&value)?),
                 _ => return Err(IntentError::InvalidField("unknown field")),
@@ -413,28 +444,33 @@ impl IntentResponse {
         let intent_id = required(intent_id, "intent_id")?;
         let status = required(status, "status")?;
         match status.as_str() {
-            "ack" => match (result, reason, error) {
-                (None, None, None) => Ok(Self::Ack { intent_id }),
+            "ack" => match (result, snapshot_id, reason, error) {
+                (None, None, None, None) => Ok(Self::Ack { intent_id }),
                 _ => Err(IntentError::InvalidField("ack payload")),
             },
-            "result" => match (result, reason, error) {
-                (Some(result), None, None) => Ok(Self::Result { intent_id, result }),
-                (None, None, None) => Err(IntentError::MissingField("result")),
+            "result" => match (result, snapshot_id, reason, error) {
+                (Some(result), None, None, None) => Ok(Self::Result { intent_id, result }),
+                (Some(result), Some(snapshot_id), None, None) => Ok(Self::DataResult {
+                    intent_id,
+                    result,
+                    snapshot_id,
+                }),
+                (None, None, None, None) => Err(IntentError::MissingField("result")),
                 _ => Err(IntentError::InvalidField("result payload")),
             },
-            "failure" => match (result, reason, error) {
-                (None, None, Some(error)) => Ok(Self::Failure { intent_id, error }),
-                (None, None, None) => Err(IntentError::MissingField("error")),
+            "failure" => match (result, snapshot_id, reason, error) {
+                (None, None, None, Some(error)) => Ok(Self::Failure { intent_id, error }),
+                (None, None, None, None) => Err(IntentError::MissingField("error")),
                 _ => Err(IntentError::InvalidField("failure payload")),
             },
-            "uncertain" => match (result, reason, error) {
-                (None, Some(reason), None) => Ok(Self::Uncertain { intent_id, reason }),
-                (None, None, None) => Err(IntentError::MissingField("reason")),
+            "uncertain" => match (result, snapshot_id, reason, error) {
+                (None, None, Some(reason), None) => Ok(Self::Uncertain { intent_id, reason }),
+                (None, None, None, None) => Err(IntentError::MissingField("reason")),
                 _ => Err(IntentError::InvalidField("uncertain payload")),
             },
-            "rejected" => match (result, reason, error) {
-                (None, Some(reason), None) => Ok(Self::Rejected { intent_id, reason }),
-                (None, None, None) => Err(IntentError::MissingField("reason")),
+            "rejected" => match (result, snapshot_id, reason, error) {
+                (None, None, Some(reason), None) => Ok(Self::Rejected { intent_id, reason }),
+                (None, None, None, None) => Err(IntentError::MissingField("reason")),
                 _ => Err(IntentError::InvalidField("rejected payload")),
             },
             _ => Err(IntentError::InvalidField("status")),
@@ -521,6 +557,15 @@ fn decode_execution_error(value: &Value) -> Result<ExecutionError, IntentError> 
 
 fn required<T>(value: Option<T>, name: &'static str) -> Result<T, IntentError> {
     value.ok_or(IntentError::MissingField(name))
+}
+
+fn validate_snapshot_id(value: &str) -> Result<(), IntentError> {
+    let identifier = Ulid::parse(value).map_err(|_| IntentError::InvalidField("snapshot_id"))?;
+    if identifier.to_string() == value {
+        Ok(())
+    } else {
+        Err(IntentError::InvalidField("snapshot_id"))
+    }
 }
 
 fn parse_identifier(value: Value) -> Result<Ulid, IntentError> {

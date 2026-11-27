@@ -285,7 +285,7 @@ fn parse_probe(
       case string.split_once(verb_name, ".") {
         Ok(#(service, probe)) ->
           case service == target_service && service != "" && probe != "" {
-            True -> Ok(verb_name)
+            True -> Ok("svc." <> probe)
             False -> Error(invalid_probe(reference, target_service))
           }
         Error(Nil) -> Error(invalid_probe(reference, target_service))

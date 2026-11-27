@@ -472,7 +472,7 @@ mod tests {
         let receipt = machine.receive(&work).expect("receive");
         assert_eq!(receipt.disposition, ReceiveDisposition::Advance);
         let response = machine.advance("key").await.expect("execution");
-        assert!(matches!(response, IntentResponse::Result { .. }));
+        assert!(matches!(response, IntentResponse::DataResult { .. }));
         let snapshot_id = persisted_snapshot_id(&machine);
         let result = SqliteReconciler::new(machine.journal_for_test(), &sources)
             .reconcile("db", &snapshot_id, &source)
@@ -575,7 +575,7 @@ mod tests {
         let work = intent();
         machine.receive(&work).expect("receive");
         let response = machine.advance("key").await.expect("adapter result");
-        assert!(matches!(response, IntentResponse::Result { .. }));
+        assert!(matches!(response, IntentResponse::DataResult { .. }));
         let snapshot_id = persisted_snapshot_id(&machine);
         let concurrent_write = || {
             Connection::open(&source)

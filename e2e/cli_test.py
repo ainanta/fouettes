@@ -365,7 +365,7 @@ class CliCommandTest(unittest.TestCase):
                 (GOAL_ID, NODE_NAME, NODE_NAME),
             )
             connection.execute(
-                "INSERT INTO goal_budgets VALUES (?, 8, 2, 4000000000000, 4000000000000, 3, 5, 2, 0, 0, 0, 0)",
+                "INSERT INTO goal_budgets (goal_id, max_actions, max_replans, deadline_ms, deadline_at, replan_cooldown, plan_commit_window, actions_reserved, actions_settled, replans_used, last_replan_step, plan_started_step) VALUES (?, 8, 2, 4000000000000, 4000000000000, 3, 5, 2, 0, 0, 0, 0)",
                 (GOAL_ID,),
             )
             connection.execute(

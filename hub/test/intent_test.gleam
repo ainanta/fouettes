@@ -296,6 +296,26 @@ pub fn response_shared_vectors_when_encoded_match_hex_and_round_trip_test() {
   assert intent.decode_response(rejected_expected) == Ok(rejected_response)
 }
 
+pub fn data_response_when_snapshot_is_canonical_round_trips_and_rejects_lowercase_test() {
+  let intent_id = ulid_bytes("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+  let response =
+    intent.ResponseDataResult(
+      intent_id:,
+      result: <<0xa0>>,
+      snapshot_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    )
+  let assert Ok(encoded) = intent.encode_response(response)
+  assert intent.decode_response(encoded) == Ok(response)
+  let invalid =
+    intent.ResponseDataResult(
+      intent_id:,
+      result: <<0xa0>>,
+      snapshot_id: "01arz3ndektsv4rrffq69g5fav",
+    )
+  assert intent.encode_response(invalid)
+    == Error(intent.InvalidField(name: "snapshot_id"))
+}
+
 fn minimal_intent() -> intent.Intent {
   intent.Intent(
     intent_id: <<1, 0:120>>,

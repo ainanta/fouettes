@@ -10,6 +10,7 @@ import gleam/string
 import goal/approval as goal_approval
 import goal/budget
 import goal/orchestration
+import goal/planner
 import goal/playbook
 import intent
 import manifest/types
@@ -42,6 +43,39 @@ fn metadata_io(now: Int) -> #(BitArray, String, Int, String)
 const goal_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 
 const occurred_at = "2026-11-22T00:00:00.000Z"
+
+pub fn accepted_goal_when_advanced_dispatches_durable_plan_in_order_test() {
+  with_store("rollback", fn(store) {
+    let assert Ok([active]) = orchestration_store.list_active_goal_ids(store)
+    assert active == goal_id
+    let plans =
+      planner.from_actions("deploy", "web", [
+        planner.Action(
+          "web.first",
+          cbor.encode(cbor.Map([])),
+          cbor.encode(cbor.Map([])),
+        ),
+        planner.Action(
+          "web.second",
+          cbor.encode(cbor.Map([])),
+          cbor.encode(cbor.Map([])),
+        ),
+      ])
+    let assert Ok(Nil) = advance_with_plans(store, 0, plans)
+    let assert [first] = actions(store)
+    assert work_verb(first) == "web.first"
+    record_result(store, first, 1)
+    let assert Ok(Nil) = advance_with_plans(store, 1, plans)
+    let assert [_, second] = actions(store)
+    assert work_verb(second) == "web.second"
+    record_result(store, second, 2)
+    let assert Ok(Nil) = advance_with_plans(store, 2, plans)
+    assert goal_status(store) == "verifying"
+    let assert Ok(Nil) = advance_with_plans(store, 2, plans)
+    let assert [_] = probes(store)
+    Nil
+  })
+}
 
 pub fn probes_when_stable_for_full_window_complete_success_and_consume_budget_test() {
   with_store("rollback", fn(store) {
@@ -395,7 +429,6 @@ fn dispatch_action(
       cbor.encode(
         cbor.Map([
           #(cbor.Text("service"), cbor.Text("web")),
-          #(cbor.Text("snapshot_id"), cbor.Text(goal_id)),
           #(cbor.Text("unit"), cbor.Text("web.service")),
         ]),
       )
@@ -446,12 +479,28 @@ fn advance_with_sender(
   )
 }
 
+fn advance_with_plans(
+  store: connection.Store,
+  now: Int,
+  plans: planner.Plans,
+) -> Result(Nil, orchestration.OrchestrationError) {
+  orchestration.advance(
+    store,
+    projection.list_services,
+    goal_id,
+    now,
+    occurred_at,
+    orchestration.Dependencies(..dependencies(now), plans:),
+  )
+}
+
 fn dependencies(now: Int) -> orchestration.Dependencies {
   orchestration.Dependencies(
     metadata: fn() { metadata(now) },
     fencing_token: node_identity.next_fencing_token,
     sender: agent_channel.in_process_stub,
     occurred_at: fn() { occurred_at },
+    plans: planner.empty(),
   )
 }
 
@@ -495,10 +544,16 @@ fn record_result(
   work: orchestration_store.Work,
   now: Int,
 ) -> Nil {
+  let assert Ok(work_order) = intent.decode(work.encoded_intent)
+  let result = cbor.encode(cbor.Map([]))
+  let message = case work_order.touches_data {
+    True -> intent.ResponseDataResult(work.intent_id, result, goal_id)
+    False -> intent.ResponseResult(work.intent_id, result)
+  }
   let assert Ok(Nil) =
     response.record(
       store:,
-      response: intent.ResponseResult(work.intent_id, cbor.encode(cbor.Map([]))),
+      response: message,
       node_name: "web",
       actor: "node-fingerprint",
       received_at: now,
@@ -526,6 +581,12 @@ fn record_failure(
       occurred_at:,
     )
   Nil
+}
+
+fn actions(store: connection.Store) -> List(orchestration_store.Work) {
+  let assert Ok(work) =
+    orchestration_store.list_work(store, goal_id, orchestration_store.Action)
+  work
 }
 
 fn probes(store: connection.Store) -> List(orchestration_store.Work) {
@@ -653,7 +714,7 @@ fn register_verbs(store: connection.Store, policy: String) -> Nil {
     verb("web.second", "web.second-undo", policy, False),
     verb("web.second-undo", "web.second", "rollback", False),
     verb("web.data-write", "snapshot-replace", policy, True),
-    verb("web.healthy", "web.noop", policy, False),
+    verb("svc.healthy", "web.noop", policy, False),
     verb("web.noop", "web.noop", "rollback", False),
   ]
   let assert Ok(Nil) =

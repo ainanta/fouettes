@@ -9,10 +9,12 @@ import json
 import os
 import pwd
 import re
+import select
 import shlex
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import time
@@ -75,7 +77,7 @@ class E2EEnvironment:
     启动进程组并创建特权每用例沙箱资源。
     """
 
-    def __init__(self, node_name: str = "development-key") -> None:
+    def __init__(self, node_name: str = "web") -> None:
         if os.name != "posix":
             raise HarnessError("process-group E2E requires a POSIX host")
         self.node_name = node_name
@@ -93,10 +95,12 @@ class E2EEnvironment:
         self.quarantine_root.mkdir(mode=0o755)
         self.work_root.chmod(0o755)
         self.quarantine_root.chmod(0o755)
+        self.sample_root = self.work_root / EXECUTOR_COMPONENT
+        self.sample_root.mkdir(mode=0o755)
         self.cgroup_root = (
             Path("/sys/fs/cgroup") / f"fouettes-e2e-{self.root.name.rsplit('-', 1)[-1]}"
         )
-        self.database_path = self.agent_dir / "db.sqlite3"
+        self.database_path = self.sample_root / "db.sqlite3"
         self.hub_database_path = self.hub_dir / "hub.db"
         self.agent_journal_path = self.agent_dir / "agent.db"
         self.hub_process: ManagedProcess | None = None
@@ -106,10 +110,11 @@ class E2EEnvironment:
         self.intent_port: int | None = None
         self.sample_web_port: int | None = None
         self._processes: list[ManagedProcess] = []
-        self._extra_group_ids: set[int] = set()
+        self._goal_sequence = 0
         self._closed = False
         self._disposed = False
         self._issue_certificates()
+        self._seed_sample_web_baseline()
         self._create_empty_data_service()
 
     @property
@@ -174,6 +179,7 @@ class E2EEnvironment:
                 "FOUETTES_HUB_9P_PORT": "0",
                 "FOUETTES_HUB_INTENT_PORT": "0",
                 "FOUETTES_HUB_DB_PATH": str(self.hub_database_path),
+                "FOUETTES_HUB_PLAYBOOK_PATH": str(ROOT / "examples" / "playbook.json"),
                 "FOUETTES_HUB_TLS_CA_CERT": str(self.pki_dir / "ca-cert.pem"),
                 "FOUETTES_HUB_TLS_SERVER_CERT": str(
                     self.pki_dir / "localhost-cert.pem"
@@ -217,6 +223,8 @@ class E2EEnvironment:
             )
         account = pwd.getpwnam("fouettes-agent")
         group = grp.getgrnam("fouettes-agent")
+        executor_account = pwd.getpwnam("fouettes-exec")
+        executor_group = grp.getgrnam("fouettes-exec")
         setpriv = shutil.which("setpriv")
         sudo = shutil.which("sudo")
         if setpriv is None or sudo is None:
@@ -237,10 +245,11 @@ class E2EEnvironment:
             self.agent_dir,
             agent_pki,
             *agent_pki.iterdir(),
-            self.database_path,
         ):
             os.chown(path, account.pw_uid, group.gr_gid)
-        sample_root = self.work_root / EXECUTOR_COMPONENT
+        sample_root = self.sample_root
+        self._prepare_sample_tree(executor_account, executor_group)
+        self._prepare_snapshot_tree(account, group)
         executor_program = ROOT / "executors" / "gleam-ref" / "fouettes_gleam_ref"
         if not executor_program.is_file():
             raise HarnessError("Gleam Executor escript has not been exported")
@@ -299,7 +308,7 @@ class E2EEnvironment:
             setpriv,
             f"--reuid={account.pw_uid}",
             f"--regid={group.gr_gid}",
-            "--clear-groups",
+            f"--groups={executor_group.gr_gid}",
             "--",
             str(ROOT / "target" / "debug" / "fouettes-agent"),
         ]
@@ -309,7 +318,9 @@ class E2EEnvironment:
             self._require_running()
             agent_log = self._read_log(self.agent_process.log_path)
             if "agent.executor.registered" in agent_log:
-                return self.wait_for_sample_verbs()
+                rows = self.wait_for_sample_verbs()
+                self._share_sample_data(account, executor_group)
+                return rows
             if (
                 "agent.executor.restart.exhausted" in agent_log
                 or "agent.executor.restart.policy_failed" in agent_log
@@ -391,6 +402,7 @@ class E2EEnvironment:
                 "FOUETTES_CLI_TLS_CERT": str(cert),
                 "FOUETTES_CLI_TLS_KEY": str(key),
                 "FOUETTES_CLI_IO_TIMEOUT_MS": "2000",
+                "FOUETTES_HUB_DB_PATH": str(self.hub_database_path),
             }
         )
         command = [str(ROOT / "target" / "debug" / "fouettes"), *arguments]
@@ -414,6 +426,201 @@ class E2EEnvironment:
             f"exit={result.returncode}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}",
         )
         return result
+
+    def submit_goal(
+        self,
+        goal_kind: str = "deploy",
+        probe_duration: str = "1s",
+        deadline: str = "10m",
+    ) -> str:
+        """Submit one real M0 manifest through the human CLI.
+        通过人员 CLI 提交一个真实 M0 manifest。
+        Returns: the accepted canonical Goal identifier.
+        返回已受理的规范 Goal 标识。
+        """
+        self._goal_sequence += 1
+        manifest = self.root / f"goal-{self._goal_sequence}.yaml"
+        manifest.write_text(
+            f"goal: {goal_kind}\n"
+            f"target: {{ svc: {self.node_name}, nodes: {{ selector: {{}} }} }}\n"
+            f"budget: {{ deadline: {deadline} }}\n"
+            f"success: [ {{ probe: svc/{self.node_name}.healthy, duration: {probe_duration} }} ]\n"
+            "rollback: { scope: failed-stage, approval: human-if-data-written }\n",
+            encoding="utf-8",
+        )
+        result = self.run_cli("goal", "submit", str(manifest), "--json", timeout=20)
+        if result.returncode != 0:
+            raise HarnessError(
+                f"Goal submission failed: {result.stdout}{result.stderr}\n{self.log_summary()}"
+            )
+        return json.loads(result.stdout)["goal_id"]
+
+    def goal_show(self, goal_id: str) -> dict[str, object]:
+        """Read the complete durable Goal chain through the official CLI.
+        通过官方 CLI 读取完整持久 Goal 链。
+        """
+        result = self.run_cli("goal", "show", goal_id, "--json", timeout=20)
+        if result.returncode != 0:
+            raise HarnessError(
+                f"Goal report failed: {result.stdout}{result.stderr}\n{self.log_summary()}"
+            )
+        return json.loads(result.stdout)
+
+    def wait_for_goal(
+        self, goal_id: str, status: str, timeout: float = 90
+    ) -> dict[str, object]:
+        """Wait for one terminal or approval state without reading Hub internals.
+        不读取 Hub 内部状态，等待一个终态或批准状态。
+        """
+        return self.wait_for_goal_report(
+            goal_id, lambda report: report["status"] == status, timeout
+        )
+
+    def wait_for_successful_probe(
+        self, goal_id: str, timeout: float = 30
+    ) -> dict[str, object]:
+        """Wait until a real registered probe has a persisted successful result.
+        等待真实注册 probe 具有持久成功结果。
+        """
+
+        def has_success(report: dict[str, object]) -> bool:
+            return any(
+                intent["role"] == "probe"
+                and (intent.get("outcome") or {}).get("status") == "result"
+                for intent in report["intents"]
+            )
+
+        return self.wait_for_goal_report(goal_id, has_success, timeout)
+
+    def wait_for_goal_report(self, goal_id: str, predicate, timeout: float):
+        """Poll public Goal reports until a condition or timeout is reached.
+        轮询公开 Goal 报告，直至条件满足或超时。
+        """
+        deadline = time.monotonic() + timeout
+        latest = None
+        while time.monotonic() < deadline:
+            self._require_running()
+            latest = self.goal_show(goal_id)
+            if predicate(latest):
+                return latest
+            time.sleep(0.05)
+        raise HarnessError(
+            f"Goal condition did not arrive: {goal_id}\n{json.dumps(latest, indent=2)}\n"
+            f"{self.log_summary()}"
+        )
+
+    def approve_rollback(self, goal_id: str) -> None:
+        """Approve exactly the visible pending gate with the operations certificate.
+        使用运维证书批准当前可见的待处理闸门。
+        """
+        result = self.run_cli("goal", "approve-rollback", goal_id, "--json", timeout=20)
+        if result.returncode != 0:
+            raise HarnessError(
+                f"rollback approval failed: {result.stdout}{result.stderr}\n{self.log_summary()}"
+            )
+
+    def kill_sample_web(self) -> None:
+        """Kill only the validated deployed Web process through a pinned pidfd.
+        仅通过固定 pidfd 杀死经过校验的部署 Web 进程。
+        """
+        state_path = self.sample_root / "runtime" / "web.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        pid = state["pid"]
+        if not isinstance(pid, int) or pid <= 0:
+            raise HarnessError("sample runtime published an invalid process identifier")
+        try:
+            pidfd = os.pidfd_open(pid)
+        except OSError as error:
+            raise HarnessError(
+                "sample Web process identifier cannot be pinned"
+            ) from error
+        try:
+            command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+            process_stat = Path(f"/proc/{pid}/stat").read_bytes()
+            fields = process_stat.rsplit(b") ", 1)[1].split()
+            cgroup_processes = (
+                (self.cgroup_root / EXECUTOR_COMPONENT / "cgroup.procs")
+                .read_text(encoding="utf-8")
+                .split()
+            )
+            uid_line = next(
+                line for line in status.splitlines() if line.startswith("Uid:")
+            )
+            actual_uid = int(uid_line.split()[1])
+            expected_server = os.fsencode(ROOT / "examples" / "web_server.py")
+            expected_state = os.fsencode(state_path)
+            expected_uid = pwd.getpwnam("fouettes-exec").pw_uid
+            if (
+                expected_server not in command
+                or expected_state not in command
+                or actual_uid != expected_uid
+                or int(fields[2]) != pid
+                or int(fields[3]) != pid
+                or str(pid) not in cgroup_processes
+            ):
+                raise HarnessError("sample Web process failed ownership validation")
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            poller = select.poll()
+            poller.register(pidfd, select.POLLIN)
+            if not poller.poll(STOP_TIMEOUT_SECONDS * 1000):
+                raise HarnessError("deployed Web process did not die after SIGKILL")
+        except (OSError, ValueError, IndexError, StopIteration) as error:
+            raise HarnessError("sample Web process validation failed") from error
+        finally:
+            os.close(pidfd)
+
+    def simulate_human_database_write(self) -> None:
+        """Modify the database as the demoted fixture identity outside registered verbs.
+        以降权 fixture 身份在注册动词之外修改数据库。
+        """
+        account = pwd.getpwnam("fouettes-exec")
+        group = grp.getgrnam("fouettes-exec")
+        program = (
+            "import os,sqlite3,sys\n"
+            "os.umask(0o007)\n"
+            "with sqlite3.connect(sys.argv[1], timeout=5) as connection:\n"
+            "    connection.execute('DROP TABLE items')\n"
+            "    connection.execute('CREATE TABLE human_write(value BLOB NOT NULL)')\n"
+            "    connection.execute('INSERT INTO human_write(value) VALUES (zeroblob(262144))')\n"
+            "    connection.commit()\n"
+            "    result = connection.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()\n"
+            "if result != (0, 0, 0):\n"
+            "    raise SystemExit('human write checkpoint failed')\n"
+        )
+        command = [
+            shutil.which("setpriv") or "setpriv",
+            f"--reuid={account.pw_uid}",
+            f"--regid={group.gr_gid}",
+            "--clear-groups",
+            "--",
+            shutil.which("python3") or "python3",
+            "-I",
+            "-c",
+            program,
+            str(self.database_path),
+        ]
+        result = subprocess.run(
+            command,
+            cwd=ROOT,
+            env=self._base_environment(),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise HarnessError(f"human database write failed: {result.stderr}")
+
+    def sample_web_payload(self) -> dict[str, object]:
+        """Read the real deployed HTTP root resource for release verification.
+        读取真实部署 HTTP 根资源以验证版本。
+        """
+        state = json.loads(
+            (self.sample_root / "runtime" / "web.json").read_text(encoding="utf-8")
+        )
+        with urlopen(f"http://127.0.0.1:{state['port']}/", timeout=2) as response:
+            return json.loads(response.read(16_384))
 
     def wait_for_sample_verbs(self) -> list[dict[str, object]]:
         """Poll only the public CLI until all six sample verbs are visible.
@@ -451,10 +658,7 @@ class E2EEnvironment:
             return
         self._closed = True
         errors: list[str] = []
-        self._track_detached_sample_web()
-        groups = {
-            process.group_id for process in self._processes
-        } | self._extra_group_ids
+        groups = {process.group_id for process in self._processes}
         for group_id in groups:
             self._signal_group(group_id, signal.SIGTERM)
         deadline = time.monotonic() + STOP_TIMEOUT_SECONDS
@@ -490,9 +694,7 @@ class E2EEnvironment:
         断言全部跟踪进程组不含存活或僵尸成员。
         """
 
-        groups = {
-            process.group_id for process in self._processes
-        } | self._extra_group_ids
+        groups = {process.group_id for process in self._processes}
         alive = sorted(
             group_id for group_id in groups if self._group_is_alive(group_id)
         )
@@ -569,11 +771,63 @@ class E2EEnvironment:
                 self._base_environment(),
             )
 
+    def _seed_sample_web_baseline(self) -> None:
+        release = self.sample_root / "releases" / "baseline"
+        release.mkdir(parents=True, mode=0o755)
+        configuration = release / "config.json"
+        configuration.write_text(
+            json.dumps({"message": "baseline", "port": 0, "version": "baseline"}),
+            encoding="utf-8",
+        )
+        configuration.chmod(0o600)
+        (self.sample_root / "current").symlink_to(
+            Path("releases") / "baseline", target_is_directory=True
+        )
+
+    def _prepare_sample_tree(self, account, group) -> None:
+        for path in (self.sample_root, *self.sample_root.rglob("*")):
+            os.chown(path, account.pw_uid, group.gr_gid, follow_symlinks=False)
+        self.sample_root.chmod(0o755)
+        self.database_path.chmod(0o660)
+
+    def _prepare_snapshot_tree(self, account, group) -> None:
+        snapshots = self.quarantine_root / "snapshots"
+        snapshots.mkdir(mode=0o700)
+        os.chown(snapshots, account.pw_uid, group.gr_gid)
+        snapshots.chmod(0o700)
+
+    def _share_sample_data(self, account, executor_group) -> None:
+        os.chown(self.sample_root, account.pw_uid, executor_group.gr_gid)
+        self.sample_root.chmod(0o770)
+        # NOTE: the Executor can replace this directory entry; never follow it with root chown. Executor 可替换此目录项；root chown 绝不跟随该路径。
+        descriptor = os.open(self.database_path, os.O_RDWR | os.O_NOFOLLOW)
+        try:
+            opened = os.fstat(descriptor)
+            if not stat.S_ISREG(opened.st_mode):
+                raise HarnessError("sample database is not a regular file")
+            os.fchown(descriptor, account.pw_uid, executor_group.gr_gid)
+            os.fchmod(descriptor, 0o660)
+            current = os.stat(self.database_path, follow_symlinks=False)
+            if not stat.S_ISREG(current.st_mode) or (
+                current.st_dev,
+                current.st_ino,
+            ) != (opened.st_dev, opened.st_ino):
+                raise HarnessError("sample database changed during permission setup")
+        finally:
+            os.close(descriptor)
+
     def _create_empty_data_service(self) -> None:
-        with sqlite3.connect(self.database_path) as connection:
+        connection = sqlite3.connect(self.database_path)
+        try:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.execute("CREATE TABLE items(value TEXT NOT NULL) STRICT")
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            connection.commit()
+        finally:
+            connection.close()
         self.database_path.chmod(0o600)
+        for suffix in ("-wal", "-shm"):
+            Path(f"{self.database_path}{suffix}").unlink(missing_ok=True)
 
     def _run_setup(
         self,
@@ -652,21 +906,6 @@ class E2EEnvironment:
             return data.decode("utf-8", errors="replace")
         except FileNotFoundError:
             return ""
-
-    def _track_detached_sample_web(self) -> None:
-        state = self.work_root / EXECUTOR_COMPONENT / "runtime" / "web.json"
-        try:
-            report = json.loads(state.read_text(encoding="utf-8"))
-            pid = report["pid"]
-            if not isinstance(pid, int) or pid <= 0:
-                return
-            command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-        except (FileNotFoundError, OSError, ValueError, TypeError):
-            return
-        expected_server = os.fsencode(ROOT / "examples" / "web_server.py")
-        expected_state = os.fsencode(state)
-        if expected_server in command and expected_state in command:
-            self._extra_group_ids.add(pid)
 
     def _cleanup_executor_cgroup(self) -> None:
         helper = ROOT / "target" / "debug" / "fouettes-agent"

@@ -1,0 +1,42 @@
+{
+  "plans": [
+    {
+      "goal": "deploy",
+      "service": "web",
+      "actions": [
+        {
+          "verb": "svc.deploy",
+          "args_hex": "a364706f727400676d6573736167656963616e6469646174656776657273696f6e6963616e646964617465",
+          "inverse_args_hex": "a364706f727400676d65737361676568626173656c696e656776657273696f6e68626173656c696e65"
+        },
+        {
+          "verb": "svc.start",
+          "args_hex": "a0",
+          "inverse_args_hex": "a0"
+        }
+      ]
+    },
+    {
+      "goal": "heal",
+      "service": "web",
+      "actions": [
+        {
+          "verb": "svc.start",
+          "args_hex": "a0",
+          "inverse_args_hex": "a0"
+        }
+      ]
+    },
+    {
+      "goal": "deploy",
+      "service": "db",
+      "actions": [
+        {
+          "verb": "db.write",
+          "args_hex": "a16576616c756564676f616c",
+          "inverse_args_hex": "a16773657276696365626462"
+        }
+      ]
+    }
+  ]
+}

@@ -211,7 +211,7 @@ pub fn submit_when_probe_reference_is_malformed_rejects_test() {
 
 pub fn submit_when_probe_verb_is_registered_accepts_test() {
   with_store(fn(store) {
-    register_verb(store, "web.healthy", "svc")
+    register_verb(store, "svc.healthy", "svc")
     let source = manifest_with_success("svc/web.healthy")
     let assert Ok(accepted) = execute(store, source, [node_a()])
     assert accepted.goal_id == fixed_goal_id
@@ -221,7 +221,7 @@ pub fn submit_when_probe_verb_is_registered_accepts_test() {
 
 pub fn submit_when_probe_verb_does_not_apply_to_service_rejects_test() {
   with_store(fn(store) {
-    register_verb(store, "web.healthy", "me")
+    register_verb(store, "svc.healthy", "me")
     let result =
       execute(store, manifest_with_success("svc/web.healthy"), [node_a()])
     assert_rejection_code(result, "verb_not_applicable")

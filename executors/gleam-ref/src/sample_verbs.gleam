@@ -52,7 +52,7 @@ pub fn invoke(
     "svc.deploy" | "svc.rollback-deploy" -> deploy(config, invocation)
     "svc.stop" -> empty_service_command(config, invocation, "web-stop")
     "svc.start" -> empty_service_command(config, invocation, "web-start")
-    "svc.healthy" -> empty_service_command(config, invocation, "web-healthy")
+    "svc.healthy" -> healthy(config, invocation)
     "db.write" -> write(config, invocation)
     _ -> Error(failure("verb_not_registered", "sample verb is not registered"))
   }
@@ -110,6 +110,26 @@ fn empty_service_command(
     arguments,
     invocation.deadline,
     category,
+  ))
+  empty_success()
+}
+
+fn healthy(
+  config: Config,
+  invocation: InvokeMessage,
+) -> Result(ResultOutcome, ExecutionError) {
+  use _ <- result.try(decode_fields(invocation.args, []))
+  let arguments = case invocation.target {
+    "/svc/web" -> Ok(["web-healthy", config.root])
+    "/svc/db" -> Ok(["db-healthy", config.root <> "/db.sqlite3"])
+    _ -> Error(failure("invalid_target", "sample verb target is invalid"))
+  }
+  use arguments <- result.try(arguments)
+  use _ <- result.try(run(
+    config.runtime,
+    arguments,
+    invocation.deadline,
+    "probe",
   ))
   empty_success()
 }

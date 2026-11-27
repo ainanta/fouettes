@@ -111,7 +111,7 @@ pub(crate) fn require_allowed(
         Ok(RollbackDecision::Replace) => Ok(reconciliation.evidence.actual),
         Ok(RollbackDecision::RequireHumanApproval) => Err(failure(
             "human_approval_required",
-            "snapshot rollback requires human approval",
+            "suspected human write requires rollback approval",
         )),
         Err(_) => Err(failure(
             "invalid_approval",

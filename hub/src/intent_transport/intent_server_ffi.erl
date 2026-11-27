@@ -3,7 +3,7 @@
 -module(intent_server_ffi).
 
 -export([
-    start_listener/7,
+    start_listener/8,
     stop_listener/1,
     activate_socket/1,
     next_event/0,
@@ -20,7 +20,7 @@
     port_from_env/1
 ]).
 
-start_listener(Port, DatabasePath, Manager, CaCertificate, ServerCertificate, ServerKey, RevocationPath) ->
+start_listener(Port, DatabasePath, Manager, CaCertificate, ServerCertificate, ServerKey, RevocationPath, Plans) ->
     case certificate_ffi:load_revocations(RevocationPath) of
         {error, Message} -> {error, Message};
         {ok, RevokedSerials} ->
@@ -30,7 +30,7 @@ start_listener(Port, DatabasePath, Manager, CaCertificate, ServerCertificate, Se
                     Pid = spawn(fun() ->
                         acceptor(
                             Port, DatabasePath, Manager, CaCertificate, ServerCertificate,
-                            ServerKey, RevokedSerials, Parent
+                            ServerKey, RevokedSerials, Plans, Parent
                         )
                     end),
                     receive
@@ -44,7 +44,7 @@ start_listener(Port, DatabasePath, Manager, CaCertificate, ServerCertificate, Se
             end
     end.
 
-acceptor(Port, DatabasePath, Manager, CaCertificate, ServerCertificate, ServerKey, Revoked, Parent) ->
+acceptor(Port, DatabasePath, Manager, CaCertificate, ServerCertificate, ServerKey, Revoked, Plans, Parent) ->
     Options = [
         binary,
         {packet, 4},
@@ -63,7 +63,7 @@ acceptor(Port, DatabasePath, Manager, CaCertificate, ServerCertificate, ServerKe
     case ssl:listen(Port, Options) of
         {ok, Socket} ->
             {ok, {_, BoundPort}} = ssl:sockname(Socket),
-            spawn_link(fun() -> 'intent_transport@server':run_reaper(DatabasePath, Manager) end),
+            spawn_link(fun() -> 'intent_transport@server':run_reaper(DatabasePath, Manager, Plans) end),
             Parent ! {self(), {ok, BoundPort}},
             accept_loop(Socket, DatabasePath, Manager);
         {error, Reason} ->

@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use fouettes_agent_core::journal::{JournalState, RecoveryAction};
 use fouettes_agent_core::partition::LinkMode;
-use fouettes_agent_core::reconciliation::{DataState, SnapshotBaseline};
+use fouettes_agent_core::reconciliation::{decode_snapshot_baseline, DataState, SnapshotBaseline};
 use fouettes_proto::{
     encode, DataWriteProof, ExecutionError, Intent, IntentError, IntentResponse, ResultOutcome,
     Ulid, Value,
@@ -528,10 +528,7 @@ where
                             state,
                             timestamp,
                         )?;
-                        IntentResponse::Result {
-                            intent_id,
-                            result: output,
-                        }
+                        data_result(&entry, output)?
                     }
                     Err(error) => {
                         self.journal.record_failure(
@@ -617,12 +614,37 @@ fn cached_result(entry: &JournalEntry) -> Result<IntentResponse, StateMachineErr
             error: error.clone(),
         });
     }
-    Ok(IntentResponse::Result {
+    let result = entry
+        .result
+        .clone()
+        .ok_or(StateMachineError::InvalidEntry)?;
+    if entry.intent.touches_data {
+        data_result(entry, result)
+    } else {
+        Ok(IntentResponse::Result {
+            intent_id: entry.intent.intent_id,
+            result,
+        })
+    }
+}
+
+fn data_result(entry: &JournalEntry, result: Vec<u8>) -> Result<IntentResponse, StateMachineError> {
+    let service = entry
+        .intent
+        .target
+        .strip_prefix("/svc/")
+        .ok_or(StateMachineError::InvalidEntry)?;
+    let before_image = entry
+        .before_image
+        .as_deref()
+        .ok_or(StateMachineError::InvalidEntry)?;
+    let baseline = decode_snapshot_baseline(before_image, service)
+        .map_err(|_| StateMachineError::InvalidEntry)?
+        .ok_or(StateMachineError::InvalidEntry)?;
+    Ok(IntentResponse::DataResult {
         intent_id: entry.intent.intent_id,
-        result: entry
-            .result
-            .clone()
-            .ok_or(StateMachineError::InvalidEntry)?,
+        result,
+        snapshot_id: baseline.snapshot_id,
     })
 }
 

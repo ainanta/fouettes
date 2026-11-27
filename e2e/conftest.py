@@ -23,7 +23,7 @@ def process_environment(request):
     提供一个隔离环境，并保证删除前输出诊断。
     """
 
-    environment = E2EEnvironment()
+    environment = E2EEnvironment(node_name=getattr(request, "param", "web"))
     try:
         yield environment
     finally:

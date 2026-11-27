@@ -70,7 +70,7 @@ class RegisterVerbsTest(unittest.TestCase):
         self.assertEqual(len(first[1]), 6)
         self.assertEqual(
             first[0][0][:4],
-            ("db.write", "snapshot-replace", 1, "sqlite.snapshot"),
+            ("db.write", "quarantine-restore", 1, "sqlite.snapshot"),
         )
         self.assertTrue(all(len(row[4]) == 64 for row in first[0]))
 

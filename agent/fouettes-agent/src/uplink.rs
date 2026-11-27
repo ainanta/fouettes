@@ -274,13 +274,14 @@ where
     let intent_id = match &response {
         IntentResponse::Ack { intent_id }
         | IntentResponse::Result { intent_id, .. }
+        | IntentResponse::DataResult { intent_id, .. }
         | IntentResponse::Failure { intent_id, .. }
         | IntentResponse::Uncertain { intent_id, .. }
         | IntentResponse::Rejected { intent_id, .. } => *intent_id,
     };
     let status = match &response {
         IntentResponse::Ack { .. } => "ack",
-        IntentResponse::Result { .. } => "result",
+        IntentResponse::Result { .. } | IntentResponse::DataResult { .. } => "result",
         IntentResponse::Failure { .. } => "failure",
         IntentResponse::Uncertain { .. } => "uncertain",
         IntentResponse::Rejected { .. } => "rejected",

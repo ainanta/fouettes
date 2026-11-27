@@ -43,6 +43,83 @@ pub fn effective_rollback(
   && list.all(policy_defaults, fn(policy) { policy == "rollback" })
 }
 
+/// Summary: validates an action inverse before execution, allowing only data snapshots to be unresolved.
+/// 在执行前校验动作逆操作，仅允许数据快照引用暂缺。
+/// Invariants: non-data inverses are complete immediately; data inverses are closed
+/// snapshot-restore templates without a snapshot_id field. 非数据逆操作立即完整；
+/// 数据逆操作是不含 snapshot_id 的封闭快照恢复模板。
+pub fn validate_inverse_template(
+  original: intent.Intent,
+  inverse_args: BitArray,
+) -> Result(Nil, CompensationError) {
+  case original.touches_data {
+    False -> inverse_plan(original, inverse_args) |> result.replace(Nil)
+    True -> {
+      use completed <- result.try(complete_snapshot_template(
+        original,
+        inverse_args,
+        "00000000000000000000000000",
+      ))
+      inverse_plan(original, completed) |> result.replace(Nil)
+    }
+  }
+}
+
+/// Summary: binds an authenticated Agent snapshot reference into one durable inverse template.
+/// 将经认证的 Agent 快照引用绑定到一个持久逆操作模板。
+/// Returns: complete deterministic inverse arguments validated by the ordinary compensation path.
+/// 返回经普通补偿路径校验的完整确定性逆操作参数。
+pub fn bind_snapshot(
+  original: intent.Intent,
+  inverse_args: BitArray,
+  snapshot_id: String,
+) -> Result(BitArray, CompensationError) {
+  case original.touches_data {
+    False -> Error(InvalidInverseArguments)
+    True -> complete_snapshot_template(original, inverse_args, snapshot_id)
+  }
+}
+
+fn complete_snapshot_template(
+  original: intent.Intent,
+  inverse_args: BitArray,
+  snapshot_id: String,
+) -> Result(BitArray, CompensationError) {
+  use name <- result.try(inverse_name(original.saga.compensation))
+  use kind <- result.try(case inverse_kind(original, name) {
+    Ok(SnapshotReplace) -> Ok(SnapshotReplace)
+    Ok(QuarantineRestore) -> Ok(QuarantineRestore)
+    _ -> Error(UnsafeDataInverse)
+  })
+  use decoded <- result.try(
+    cbor.decode(inverse_args) |> result.replace_error(InvalidInverseArguments),
+  )
+  case decoded {
+    cbor.Map(entries) ->
+      case list.key_find(entries, cbor.Text("snapshot_id")) {
+        Ok(_) -> Error(InvalidInverseArguments)
+        Error(Nil) -> {
+          let completed =
+            cbor.encode(
+              cbor.Map([
+                #(cbor.Text("snapshot_id"), cbor.Text(snapshot_id)),
+                ..entries
+              ]),
+            )
+          use _ <- result.try(inverse_plan(original, completed))
+          Ok(completed)
+        }
+      }
+    _ -> Error(InvalidInverseArguments)
+  }
+  |> result.try(fn(completed) {
+    case kind {
+      SnapshotReplace | QuarantineRestore -> Ok(completed)
+      _ -> Error(UnsafeDataInverse)
+    }
+  })
+}
+
 /// Summary: validates the registered inverse and its durable arguments without IO.
 /// 不执行 IO，校验注册逆操作及其持久参数。
 /// Invariants: data writes may only use the compiled SQLite restore capabilities;
@@ -161,6 +238,10 @@ fn required_text(
 fn is_canonical_ulid(value: String) -> Bool {
   let characters = string.to_graphemes(value)
   string.length(value) == 26
+  && case string.first(value) {
+    Ok(first) -> string.contains("01234567", first)
+    Error(Nil) -> False
+  }
   && list.all(characters, fn(character) {
     string.contains("0123456789ABCDEFGHJKMNPQRSTVWXYZ", character)
   })

@@ -48,6 +48,8 @@ intent-result = {
   status: "result",
   ; NOTE: original result CBOR bytes, including cached results; never decoded or re-encoded here. 原始结果 CBOR 字节，包括缓存结果；此处不解码或重编码。
   result: bytes,
+  ; NOTE: optional canonical Agent snapshot reference for successful data work; absent from legacy and non-data results. 成功数据工作可携带规范 Agent 快照引用；旧结果与非数据结果不包含此字段。
+  ? snapshot_id: text .size 26,
 }
 
 intent-failure = {

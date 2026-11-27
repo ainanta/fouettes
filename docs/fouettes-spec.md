@@ -55,6 +55,7 @@
 - Executor 启动清单由 `FOUETTES_AGENT_EXECUTORS` 配置，是 `[{"name":"...","program":"...","args":["..."],"verbs":["..."]}]` 形式的 JSON 数组，默认空数组；`program/args` 不经过 shell，name 必须唯一，verb 必须非空且全局唯一，内置回滚名称不得分配给 executor。握手、health、TERM/KILL 宽限、重启初始/最大退避分别由 `FOUETTES_AGENT_EXECUTOR_HANDSHAKE_TIMEOUT_MS`、`FOUETTES_AGENT_EXECUTOR_HEALTH_TIMEOUT_MS`、`FOUETTES_AGENT_EXECUTOR_TERMINATION_GRACE_MS`、`FOUETTES_AGENT_EXECUTOR_RESTART_INITIAL_MS`、`FOUETTES_AGENT_EXECUTOR_RESTART_MAX_MS` 配置，默认 2000/3000/500/100/2000 毫秒；`FOUETTES_AGENT_EXECUTOR_MAX_RESTARTS` 是每种 executor 在 agent 生命周期内的总重启预算，默认 5，允许配置为 0。
 - Executor 沙箱没有关闭开关。`FOUETTES_AGENT_SANDBOX_CPU_QUOTA_PERCENT`、`FOUETTES_AGENT_SANDBOX_MEMORY_MAX_BYTES`、`FOUETTES_AGENT_SANDBOX_PIDS_MAX` 分别配置 CPU 单核百分比、内存字节数与任务数上限，默认 100、268435456、64，必须为正。cgroup、工作区、quarantine 根目录分别由 `FOUETTES_AGENT_SANDBOX_CGROUP_ROOT`、`FOUETTES_AGENT_SANDBOX_WORK_ROOT`、`FOUETTES_AGENT_SANDBOX_QUARANTINE_ROOT` 配置；helper 与 sudo 的绝对路径由 `FOUETTES_AGENT_SANDBOX_HELPER_PATH`、`FOUETTES_AGENT_SANDBOX_SUDO_PATH` 配置。默认值见 `config/agent.env.example`。
 - 传输帧为四字节大端长度前缀加封闭确定性 CBOR envelope，body 上限 1 MiB。控制消息承载租约请求/授予及关键 executor 事件；Intent 与 ACK/result/failure/uncertain/rejected 以嵌套原始 CBOR 字节承载，字段与拒绝规则见 `proto/intent.cddl`，未知类型、错误方向、缺字段及变体外字段一律拒绝。`failure` 是带 `error { code, message }` 的确定执行失败，与成功和不确定终态严格区分；`rejected` 仅表示执行前的 fencing 或断链准入拒收，不表示执行结果不确定，也不触发 uncertain 审计与人工处理。握手拒绝与重启耗尽事件仅包含 executor 种类、封闭事件类别及非机密诊断，不携带命令参数或执行载荷，取得租约后发送，断链期间待报。
+- 数据类成功 `result` 可额外携带规范 `snapshot_id`，其值来自 Agent 持久 before-image；原始 result 字节不变，无该字段的旧结果编码保持兼容。字段仅用于绑定同一 Goal 数据动作的恢复模板，非数据工作不得携带。
 - Hub 从已验证证书取得节点名与 node_class，以 DER 证书的小写 SHA-256 指纹核验持久身份；同名异证书或 node_class 变化拒绝续租。连接建立与周期消息均通过 P15 事务续租。断连只停止续租，不立即删除租约或提升 epoch；后台仅按 `expires_at <= now` 过期租约并单调 fencing，重连不引入其他死亡信号。
 
 ```cddl
@@ -193,10 +194,13 @@ rollback: { scope: failed-stage, approval: human-if-data-written }  # 默认人�
 
 **探活与补偿编排（M0）**：Goal 动作由 Hub 内部 planner 边界按普通注册动词管道派发，同时持久化逆操作参数；planner 明确通知全部动作成功后才进入验证，不新增客户端控制路径。逆操作名称必须与注册表 `inverse` 一致；五个编译内置恢复能力可以作为 inverse 目标，不视为悬空引用。非法逆操作声明在动作受理时拒绝；补偿时仍无法形成合法参数或安全执行路径的，不猜测、不试执行，Goal 进入 `failed-unresolved`。
 
+M0 动作来源是服务端本地 playbook，可由 `FOUETTES_HUB_PLAYBOOK_PATH` 指定 JSON 文件；键为 Goal 类型与服务名，动作参数和逆操作参数使用确定性 CBOR 十六进制，客户端不能下发或修改计划。缺省空配置不自动建立编排游标，已配置 playbook 缺少目标键则失败关闭。首次派发前完整计划复制到 `goal_plan_actions`，随后按持久序号一次执行一个动作，配置后续变化不改写已接受 Goal。`svc/<service>.<probe>` 映射到注册动词 `svc.<probe>`，target 仍为实际服务。
+
 - 每个 success criterion 在观察窗开始时立即派发一次 probe，之后固定每 60 秒一次；只有 `next_probe_at < started_at + duration` 且已到调度点才派发。即使首次调度被延迟到观察窗之后，也必须先取得至少一次成功 probe，禁止零探活成功。criterion 按 manifest 顺序串行，同一 Goal 同时至多一个在途 probe。到达观察窗终点且至少一次成功、所有已派发 probe 均成功即通过；空 success 列表在动作完成后直接成功。probe 参数为空确定性 CBOR map，仍经过 registry/schema/precondition/journal/fencing/Agent 管道并计入 `max-actions`，发送或准入失败同样按失败处理。
 - 任一 probe 确定失败都停止后续探活。只有 manifest 显式声明 rollback 且所有相关已派发动作与 probe 的 `policy_default` 都为 `rollback` 时才自动补偿；`abort` 或未知策略不能被 Goal 放宽。未启用自动补偿的失败进入 `failed-unresolved`。
 - 补偿只覆盖成功执行的普通动作，严格按执行逆序逐动作派发；probe 自身不补偿。数据动作只允许经 `snapshot-replace` / `quarantine-restore` 进入既有对账与人工批准路径，注册 inverse 自身碰数据但绕过该路径时同样拒绝。补偿确定失败、参数拒绝或补偿预算耗尽都停止剩余补偿并进入 `failed-unresolved`；任何 `uncertain` 都优先停止全部自动工作。
 - `awaiting-approval` 是中间状态，批准 continuation 只完成当前补偿步骤，不提前完结 Goal；全部逆操作成功后为 `failed-rolled-back`，全部 probe 通过后为 `success`。每次状态、result、events 与 audit 原子写入，目标锁仅在最终完结时释放。
+- 数据动作执行前只持久化不含 `snapshot_id` 的封闭恢复模板。Agent 成功 result 携带实际快照标识后，Hub 在同一响应事务内校验并补全逆参数；缺失、错配或非数据引用均拒绝。首次补偿使用 Goal 总 deadline，避免长观察窗继承过期的单动作 deadline；批准 continuation 保留原补偿 Intent deadline。若补偿由已经到期的 Goal deadline 触发，则在同一干预事务写入 `changed_at + 10min` 的补偿专用期限；原 `deadline_at/deadline_ms` 不变，预算准入与后续过期扫描使用该持久补偿期限，补偿途中再次超限仍进入 `failed-unresolved`。
 - 编排游标、工作角色与派发状态持久化。崩溃后未确认发送的工作按 journal 原 Intent 字节重发，不分配新 ID、不重复预扣；`uncertain` 或已完结 Goal 不重发。重复终态响应只驱动一次后续状态迁移。
 
 ### 4.3 预算记账
@@ -268,7 +272,7 @@ agent 持久化单行表 `fencing(epoch)`，记录最近准入的新 Intent toke
 
 MVP：专用低权限用户 + cgroup v2，第一行代码起非 root。seccomp/Landlock 进 M2；Windows Job Objects 进 M3（Windows 节点本身 M0 不进，Job Objects 是 Windows 执行面加固，随 Windows 一起走）。
 
-普通 Agent 固定以 `fouettes-agent` 非 root 系统用户运行，有效 UID 为 0 时拒绝进入配置与 journal 路径。Executor 固定以独立的 `fouettes-exec` 用户运行，账号 UID/GID 为 0 时 helper 拒绝启动；生产启动只能经过 root 所有的同二进制 `--sandbox-helper` 固定入口，由最小 sudoers 规则授权。helper 仅接收沙箱参数与 literal program/args，不提供通用特权命令，清除附加组后完成 setgid/setuid 与 `no_new_privs`。固定 `--sandbox-cleanup` 入口只负责向该 Executor 的 `cgroup.kill` 写入并等待清空；正常退出显式关闭并等待 worker 清理，异常中止由子进程 guard 同步调用同一固定入口兜底；失败与正常关闭都执行整体清理，确保后代不能脱离监管或阻断重启。清理失败形成 `sandbox_cleanup_failed` 并进入既有失败与重启预算路径，不得当作正常停止。安装与权限模型见 `docs/adr/0002-executor-sandbox.md`。
+普通 Agent 固定以 `fouettes-agent` 非 root 系统用户运行，有效 UID 为 0 时拒绝进入配置与 journal 路径。Executor 固定以独立的 `fouettes-exec` 用户运行，账号 UID/GID 为 0 时 helper 拒绝启动；生产启动只能经过 root 所有的同二进制 `--sandbox-helper` 固定入口，由最小 sudoers 规则授权。helper 仅接收沙箱参数与 literal program/args，不提供通用特权命令，清除附加组后完成 setgid/setuid 与 `no_new_privs`。固定 `--sandbox-cleanup` 入口只负责向该 Executor 的 `cgroup.kill` 写入并等待清空；正常退出显式关闭并等待 worker 清理，异常中止由子进程 guard 同步调用同一固定入口兜底；失败与正常关闭都执行整体清理，确保后代不能脱离监管或阻断重启。清理失败形成 `sandbox_cleanup_failed` 并进入既有失败与重启预算路径，不得当作正常停止。普通 Agent 与 helper 均使用 `umask 0007`，共享 SQLite 主库及 WAL/SHM 必须保持专用共享组与组写权限，其他身份不可访问。安装与权限模型见 `docs/adr/0002-executor-sandbox.md`。
 
 每种 Executor 使用独立 cgroup v2，CPU、内存、PID 限额均有集中默认值且必须为正。`memory.oom.group=1` 使内存超限由内核终止；Agent 观测 `memory.events.oom_kill` 增量，将调用形成 `executor_oom_killed` 确定失败，记录结构化日志并通过既有 uplink 上报 `oom_killed` 事件，重启预算仍按原规则生效。
 

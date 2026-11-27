@@ -66,12 +66,31 @@ pub fn initialize_in_transaction(
   |> result.replace(Nil)
 }
 
+/// Summary: records the bounded compensation-only deadline inside the intervention transaction.
+/// 在干预事务内记录有界补偿专用 deadline。
+/// Invariants: the original Goal deadline and deadline_ms remain unchanged.
+/// 原 Goal deadline 与 deadline_ms 保持不变。
+pub fn set_compensation_deadline_in_transaction(
+  store: Store,
+  goal_id: String,
+  deadline_at: Int,
+) -> Result(Nil, BudgetError) {
+  sqlight.query(
+    "UPDATE goal_budgets SET compensation_deadline_at = ? WHERE goal_id = ? AND compensation_deadline_at IS NULL",
+    on: connection.connection(store),
+    with: [sqlight.int(deadline_at), sqlight.text(goal_id)],
+    expecting: decode.success(Nil),
+  )
+  |> result.map_error(SqlError)
+  |> result.replace(Nil)
+}
+
 /// Summary: loads one ledger without retaining a cached copy.
 /// 读取一个账本，不保留缓存副本。
 pub fn get(store: Store, goal_id: String) -> Result(Entry, BudgetError) {
   use rows <- result.try(
     sqlight.query(
-      "SELECT b.goal_id, b.max_actions, b.max_replans, b.deadline_ms, b.deadline_at, b.replan_cooldown, b.plan_commit_window, b.actions_reserved, b.actions_settled, b.replans_used, b.last_replan_step, b.plan_started_step, g.finished_at FROM goal_budgets b JOIN goals g ON g.id = b.goal_id WHERE b.goal_id = ?",
+      "SELECT b.goal_id, b.max_actions, b.max_replans, b.deadline_ms, COALESCE(b.compensation_deadline_at, b.deadline_at), b.replan_cooldown, b.plan_commit_window, b.actions_reserved, b.actions_settled, b.replans_used, b.last_replan_step, b.plan_started_step, g.finished_at FROM goal_budgets b JOIN goals g ON g.id = b.goal_id WHERE b.goal_id = ?",
       on: connection.connection(store),
       with: [sqlight.text(goal_id)],
       expecting: entry_decoder(),
@@ -243,7 +262,7 @@ pub fn list_expired(
   now: Int,
 ) -> Result(List(String), BudgetError) {
   sqlight.query(
-    "SELECT b.goal_id FROM goal_budgets b JOIN goals g ON g.id = b.goal_id WHERE g.finished_at IS NULL AND b.deadline_at <= ? ORDER BY b.goal_id",
+    "SELECT b.goal_id FROM goal_budgets b JOIN goals g ON g.id = b.goal_id WHERE g.finished_at IS NULL AND COALESCE(b.compensation_deadline_at, b.deadline_at) <= ? ORDER BY b.goal_id",
     on: connection.connection(store),
     with: [sqlight.int(now)],
     expecting: decode.at([0], decode.string),

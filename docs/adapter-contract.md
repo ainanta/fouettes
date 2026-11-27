@@ -17,7 +17,7 @@
 `db.write` 的注册约束为：
 
 - `touches_data = 1`；`snapshot_hook = "sqlite.snapshot"`。
-- `inverse = "snapshot-replace"`，由 Agent 编译内置能力执行，Executor 不得实现同名恢复路径。
+- `inverse = "quarantine-restore"`，由 Agent 编译内置能力执行，Executor 不得实现同名恢复路径。
 - `idempotent = 0`：执行后发生中断时进入 `uncertain`，不得自动重放或补造证明。
 - `request_schema` 只接受 `value` 字段，缺失或额外字段均拒绝。
 - 注册必须经过 reviewer Ed25519 签名、enrollment CA 路径校验、有效期与静态吊销检查；相同注册重复执行是幂等跳过，同名不同定义不得更新。
@@ -31,13 +31,13 @@
 3. Adapter 使用同一连接完成写前 checkpoint、读取 `data_version` 与主库大小。
 4. 一个 `BEGIN IMMEDIATE` 事务同时写入 `items` 和当前 16 字节 `intent_id` 对应的归因标记；任一步失败均回滚。
 5. 提交后在同一连接执行写后 checkpoint 并测量大小与 `data_version`，返回六个字段组成的 `data_write_proof`。
-6. Agent 复核写前状态等于快照基线、写后状态等于实测、两个 data version 相等且归因标记存在，然后把写后对账事件和原始 result 同事务落 journal。
+6. Agent 复核写前状态等于快照基线、写后状态等于实测、两个 data version 相等且归因标记存在，然后把写后对账事件和原始 result 同事务落 journal；Intent 成功响应另行携带同一 before-image 的规范 `snapshot_id`，供 Hub 补全持久逆操作模板。
 
 缺少标记或证明、checkpoint 不完整、版本变化、基线或写后实测不匹配均形成确定失败，不得形成成功归因。`data_version` 只检测同一连接观察窗口内的其他连接提交，不是全局提交计数。
 
 ## 4. Probe 与周期对账
 
-Probe 必须只读，不得借健康检查执行 checkpoint、清理、建表或其他写入。示例 Web probe 对真实回环监听地址请求 `/healthy`，只有有效 HTTP 200 与成功载荷才通过；进程停止后必须失败。
+Probe 必须只读，不得借健康检查执行 checkpoint、清理、建表或其他写入。示例 Web probe 对真实回环监听地址请求 `/healthy`，只有有效 HTTP 200 与成功载荷才通过；进程停止后必须失败。示例 SQLite probe 使用只读连接执行固定 `items` 表查询，表缺失或文件不可读时失败，不接受 SQL 参数。
 
 运行巡检应把只读 probe 与 journal 对账结合：probe 判断服务可用性，对账从指定快照基线开始依次采用同一服务的成功写后事件；失败、不确定或缺少写后测量的调用不进入归因链。账外任何文件变化都按疑似人工写入处理，误报只能阻塞恢复，不能放行覆盖。
 
@@ -47,4 +47,4 @@ Probe 必须只读，不得借健康检查执行 checkpoint、清理、建表或
 
 ## 6. 部署权限边界
 
-数据库文件及其父目录只允许 Agent、示例 Executor 和受控服务身份所需的最低读写权限；快照树只归 Agent 管理，不进入 Executor 可写 bind。安装时应为源库配置专用共享组与 `0660` 文件权限，父目录不得向其他用户开放写权限。签名私钥仅由服务端注册命令读取，Hub 验签只加载公开证书与吊销列表；日志、结果和错误消息不得包含密钥材料或受保护配置。
+数据库文件及其父目录只允许 Agent、示例 Executor 和受控服务身份所需的最低读写权限；快照树只归 Agent 管理，不进入 Executor 可写 bind。安装时应为源库配置专用共享组与 `0660` 文件权限，父目录不得向其他用户开放写权限。Agent 与 Executor 均以 `umask 0007` 运行，WAL/SHM 附属文件也必须保持同一共享组和组写权限。签名私钥仅由服务端注册命令读取，Hub 验签只加载公开证书与吊销列表；日志、结果和错误消息不得包含密钥材料或受保护配置。

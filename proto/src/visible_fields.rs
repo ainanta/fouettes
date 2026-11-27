@@ -27,8 +27,14 @@ pub const SAGA_VISIBLE_FIELDS: [&str; 2] = ["step", "compensation"];
 
 /// Summary: union of fields visible in ACK, result, failure, uncertain, and rejected responses.
 /// ACK、result、failure、uncertain 与 rejected 响应中可见字段的并集。
-pub const INTENT_RESPONSE_VISIBLE_FIELDS: [&str; 5] =
-    ["intent_id", "status", "result", "reason", "error"];
+pub const INTENT_RESPONSE_VISIBLE_FIELDS: [&str; 6] = [
+    "intent_id",
+    "status",
+    "result",
+    "snapshot_id",
+    "reason",
+    "error",
+];
 
 /// Summary: union of fields visible in agent lease, response, and executor-event envelopes.
 /// Agent 租约、响应与 executor 事件 envelope 中可见字段的并集。

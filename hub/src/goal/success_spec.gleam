@@ -69,7 +69,7 @@ pub fn probe_path(
       case string.split_once(verb_name, ".") {
         Ok(#(service, probe))
           if service == target_service && service != "" && probe != ""
-        -> Ok("/svc/" <> service <> "/ctl/" <> verb_name)
+        -> Ok("/svc/" <> service <> "/ctl/svc." <> probe)
         _ -> Error(InvalidSuccessSpec)
       }
     }

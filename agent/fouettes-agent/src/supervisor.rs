@@ -1166,7 +1166,15 @@ pub fn invoke(
             .advance(&write.idempotency_key)
             .await
             .expect("execute data write");
-        assert!(matches!(response, IntentResponse::Result { result, .. } if result == vec![0xa0]));
+        let IntentResponse::DataResult {
+            result,
+            snapshot_id,
+            ..
+        } = &response
+        else {
+            panic!("data write must return its durable snapshot reference");
+        };
+        assert_eq!(result, &vec![0xa0]);
 
         let entry = machine
             .journal_for_test()
@@ -1182,6 +1190,7 @@ pub fn invoke(
         )
         .expect("decode snapshot baseline")
         .expect("data snapshot baseline");
+        assert_eq!(&baseline.snapshot_id, snapshot_id);
         assert!(directory
             .path()
             .join("quarantine/snapshots/db")

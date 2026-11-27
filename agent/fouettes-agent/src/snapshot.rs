@@ -803,7 +803,7 @@ mod tests {
         receive(&machine, &work);
         let response = machine.advance("key").await.expect("snapshot result");
         assert!(
-            matches!(response, IntentResponse::Result { .. }),
+            matches!(response, IntentResponse::DataResult { .. }),
             "{response:?}"
         );
         assert_eq!(machine.executor_for_test().calls.get(), 1);

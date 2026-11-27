@@ -9,6 +9,7 @@ import gleam/string
 import goal/budget
 import goal/compensation
 import goal/engine
+import goal/planner
 import goal/probe
 import goal/runtime as goal_runtime
 import goal/success_spec
@@ -22,6 +23,7 @@ import store/goal as goal_store
 import store/journal
 import store/node_identity
 import store/orchestration as orchestration_store
+import store/plan as plan_store
 import store/registry
 import store/response as response_store
 import verb/agent_channel
@@ -38,6 +40,7 @@ pub type Dependencies {
     fencing_token: node_identity.TokenSource,
     sender: agent_channel.Sender,
     occurred_at: fn() -> String,
+    plans: planner.Plans,
   )
 }
 
@@ -65,12 +68,16 @@ type Progress {
 
 /// Summary: builds production dependencies with injected infrastructure implementations.
 /// 使用注入的基础设施实现构造生产依赖。
-pub fn dependencies(sender: agent_channel.Sender) -> Dependencies {
+pub fn dependencies(
+  sender: agent_channel.Sender,
+  plans: planner.Plans,
+) -> Dependencies {
   Dependencies(
     metadata: runtime.approval_metadata,
     fencing_token: node_identity.next_fencing_token,
     sender:,
     occurred_at: goal_runtime.occurred_at,
+    plans:,
   )
 }
 
@@ -92,7 +99,7 @@ pub fn dispatch_action(
   use deadline_at <- result.try(goal_deadline(store, goal_id))
   let context = goal_context(dependencies, goal_id, deadline_at)
   let writer = fn(store, entry: journal.Entry) {
-    case compensation.inverse_plan(entry.intent, inverse_args) {
+    case compensation.validate_inverse_template(entry.intent, inverse_args) {
       Ok(_) -> orchestration_store.append_action(store, entry, inverse_args)
       Error(_) ->
         Error(journal.SqlError(invalid_data("invalid inverse declaration")))
@@ -188,7 +195,12 @@ pub fn advance(
     orchestration_store.get_state(store, goal_id) |> result.map_error(SqlError),
   )
   case state_option {
-    None -> Ok(Nil)
+    None ->
+      case goal.finished_at, planner.is_configured(dependencies.plans) {
+        Some(_), _ | _, False -> Ok(Nil)
+        None, True ->
+          start_plan(store, services, goal, now, occurred_at, dependencies)
+      }
     Some(state) ->
       case goal.finished_at {
         Some(_) ->
@@ -243,6 +255,16 @@ pub fn advance(
                     occurred_at,
                     dependencies,
                   )
+                _, orchestration_store.Actions ->
+                  advance_actions(
+                    store,
+                    services,
+                    goal,
+                    state,
+                    now,
+                    occurred_at,
+                    dependencies,
+                  )
                 _, orchestration_store.Verifying ->
                   advance_verifying(
                     store,
@@ -269,6 +291,188 @@ pub fn advance(
           }
         }
       }
+  }
+}
+
+type ActionProgress {
+  ActionsReady
+  ActionsFailed
+  ActionsWaiting
+}
+
+fn start_plan(
+  store: Store,
+  services: projection.ServiceSource,
+  goal: goal_store.GoalState,
+  now: Int,
+  occurred_at: String,
+  dependencies: Dependencies,
+) -> Result(Nil, OrchestrationError) {
+  let state =
+    orchestration_store.State(
+      goal_id: goal.id,
+      phase: orchestration_store.Actions,
+      probe_index: 0,
+      window_started_at: None,
+      next_probe_at: None,
+    )
+  case goal.status {
+    "compensation-required" -> {
+      use _ <- result.try(
+        plan_store.initialize(store, goal.id, [], now)
+        |> result.map_error(SqlError),
+      )
+      begin_rollback(
+        store,
+        services,
+        goal,
+        state,
+        now,
+        occurred_at,
+        dependencies,
+      )
+    }
+    "accepted" ->
+      case
+        planner.actions(dependencies.plans, goal.goal_kind, goal.target_service)
+      {
+        Ok(actions) -> {
+          use _ <- result.try(
+            plan_store.initialize(store, goal.id, actions, now)
+            |> result.map_error(SqlError),
+          )
+          advance_actions(
+            store,
+            services,
+            goal,
+            state,
+            now,
+            occurred_at,
+            dependencies,
+          )
+        }
+        Error(Nil) -> {
+          use _ <- result.try(
+            plan_store.initialize(store, goal.id, [], now)
+            |> result.map_error(SqlError),
+          )
+          finish(
+            store,
+            state,
+            "failed-unresolved",
+            "plan_unavailable",
+            occurred_at,
+            now,
+          )
+        }
+      }
+    _ -> {
+      use _ <- result.try(
+        plan_store.initialize(store, goal.id, [], now)
+        |> result.map_error(SqlError),
+      )
+      finish(
+        store,
+        state,
+        "failed-unresolved",
+        "invalid_plan_state",
+        occurred_at,
+        now,
+      )
+    }
+  }
+}
+
+fn advance_actions(
+  store: Store,
+  services: projection.ServiceSource,
+  goal: goal_store.GoalState,
+  state: orchestration_store.State,
+  now: Int,
+  occurred_at: String,
+  dependencies: Dependencies,
+) -> Result(Nil, OrchestrationError) {
+  use work <- result.try(
+    orchestration_store.list_work(store, goal.id, orchestration_store.Action)
+    |> result.map_error(SqlError),
+  )
+  use progress <- result.try(inspect_actions(store, work))
+  case progress {
+    ActionsFailed ->
+      begin_rollback(
+        store,
+        services,
+        goal,
+        state,
+        now,
+        occurred_at,
+        dependencies,
+      )
+    ActionsWaiting -> Ok(Nil)
+    ActionsReady -> {
+      use plan <- result.try(
+        plan_store.list_actions(store, goal.id) |> result.map_error(SqlError),
+      )
+      case list.length(work) > list.length(plan) {
+        True ->
+          Error(InvalidState(reason: "goal work exceeds its durable plan"))
+        False ->
+          case list.drop(plan, list.length(work)) {
+            [next, ..] ->
+              case
+                dispatch_action(
+                  store,
+                  services,
+                  goal.id,
+                  "/svc/" <> goal.target_service <> "/ctl/" <> next.verb,
+                  next.args,
+                  next.inverse_args,
+                  now,
+                  dependencies,
+                )
+              {
+                Ok(_) -> Ok(Nil)
+                Error(PipelineFailed(_)) ->
+                  begin_rollback(
+                    store,
+                    services,
+                    goal,
+                    state,
+                    now,
+                    occurred_at,
+                    dependencies,
+                  )
+                Error(error) -> Error(error)
+              }
+            [] -> complete_actions(store, goal.id, now, occurred_at)
+          }
+      }
+    }
+  }
+}
+
+fn inspect_actions(
+  store: Store,
+  work: List(orchestration_store.Work),
+) -> Result(ActionProgress, OrchestrationError) {
+  case work {
+    [] -> Ok(ActionsReady)
+    [action, ..rest] -> {
+      use terminal <- result.try(
+        orchestration_store.terminal(store, action.intent_id)
+        |> result.map_error(SqlError),
+      )
+      case action.dispatch_status, terminal {
+        orchestration_store.Failed, _ -> Ok(ActionsFailed)
+        _, Some(orchestration_store.Terminal(status: "result", ..)) ->
+          inspect_actions(store, rest)
+        _, Some(orchestration_store.Terminal(status: "failure", ..)) ->
+          Ok(ActionsFailed)
+        _, Some(orchestration_store.Terminal(status: "uncertain", ..)) ->
+          Ok(ActionsFailed)
+        _, _ -> Ok(ActionsWaiting)
+      }
+    }
   }
 }
 
@@ -769,6 +973,7 @@ fn dispatch_registered_inverse(
   dependencies: Dependencies,
 ) -> Result(Nil, OrchestrationError) {
   let path = original.target <> "/ctl/" <> plan.name
+  use deadline <- result.try(goal_deadline(store, goal.id))
   let context = fn(_registered, _target) {
     let metadata = dependencies.metadata()
     runtime.IntentContext(
@@ -776,7 +981,7 @@ fn dispatch_registered_inverse(
       goal_id: goal.id,
       idempotency_key: metadata.idempotency_key,
       accepted_at: metadata.accepted_at,
-      deadline: original.deadline,
+      deadline:,
       saga: intent.Saga(step: original.saga.step, compensation: [original.verb]),
     )
   }
@@ -820,6 +1025,7 @@ fn dispatch_builtin_inverse(
   dependencies: Dependencies,
 ) -> Result(Nil, OrchestrationError) {
   use node_name <- result.try(target_node(original.target))
+  use deadline <- result.try(goal_deadline(store, goal.id))
   let metadata = dependencies.metadata()
   use fencing_token <- result.try(
     dependencies.fencing_token(store, node_name, metadata.accepted_at)
@@ -838,7 +1044,7 @@ fn dispatch_builtin_inverse(
       verb: plan.name,
       target: original.target,
       args: plan.args,
-      deadline: original.deadline,
+      deadline:,
       saga: intent.Saga(step: original.saga.step, compensation: [original.verb]),
     )
   let entry =

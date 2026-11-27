@@ -6,7 +6,7 @@
 - applies_to: "svc"
 - parameters: {"value":"text"}
 - preconditions: "true"
-- inverse: "snapshot-replace"
+- inverse: "quarantine-restore"
 - timeout_ms: 30000
 - policy_default: "rollback"
 - idempotent: 0
@@ -17,7 +17,7 @@
 
 - verb: "svc.deploy"
 - applies_to: "svc"
-- parameters: {"messag":"dtext","port":"uint","version":"text"}
+- parameters: {"message":"text","port":"uint","version":"text"}
 - preconditions: "true"
 - inverse: "svc.rollback-deploy"
 - timeout_ms: 30000
@@ -43,7 +43,7 @@
 
 - verb: "svc.rollback-deploy"
 - applies_to: "svc"
-- parameters: {"messag":"dtext","port":"uint","version":"text"}
+- parameters: {"message":"text","port":"uint","version":"text"}
 - preconditions: "true"
 - inverse: "svc.deploy"
 - timeout_ms: 30000

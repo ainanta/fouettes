@@ -194,6 +194,19 @@ def checkpoint(connection):
         raise sqlite3.Error("SQLite checkpoint did not fully truncate")
 
 
+def database_healthy(database):
+    """Read the fixed data-service table through a read-only SQLite connection.
+    通过只读 SQLite 连接读取固定数据服务表。
+    """
+    if not database.is_file() or database.is_symlink():
+        raise ValueError("database source must be a regular non-link file")
+    connection = sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)
+    try:
+        connection.execute("SELECT value FROM items LIMIT 1").fetchone()
+    finally:
+        connection.close()
+
+
 def database_write(database, intent_id, value):
     """Insert one item and its Intent marker in one transaction and print proof integers.
     在一个事务中插入一个条目及其 Intent 标记，并打印证明整数。
@@ -256,6 +269,8 @@ def main():
             start(Path(sys.argv[2]), Path(sys.argv[3]))
         elif command == "web-healthy" and len(sys.argv) == 3:
             probe(Path(sys.argv[2]))
+        elif command == "db-healthy" and len(sys.argv) == 3:
+            database_healthy(Path(sys.argv[2]))
         elif command == "db-write" and len(sys.argv) == 5:
             database_write(Path(sys.argv[2]), sys.argv[3], sys.argv[4])
         else:

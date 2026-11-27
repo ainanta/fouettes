@@ -4,6 +4,8 @@
 import gleam/dynamic/decode
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import goal/compensation
+import intent
 import sqlight.{type Connection}
 import store/connection.{type Store}
 import store/journal
@@ -165,6 +167,43 @@ pub fn continue_in_transaction(
       )
     }
     _ -> Ok(Nil)
+  }
+}
+
+/// Summary: completes one data action's inverse with its Agent-generated snapshot reference.
+/// 使用 Agent 生成的快照引用补全一个数据动作的逆操作。
+/// Invariants: only an ordinary action with an unbound template can be updated; the
+/// terminal response and this update commit in the caller's transaction. 只有带未绑定模板的
+/// 普通动作可以更新；终态响应与此更新在调用方事务内提交。
+pub fn bind_snapshot(
+  store: Store,
+  work_order: intent.Intent,
+  snapshot_id: String,
+) -> Result(Nil, sqlight.Error) {
+  use work <- result.try(get_work(store, work_order.intent_id))
+  case work {
+    Some(Work(role: Action, inverse_args: Some(template), ..)) -> {
+      use completed <- result.try(
+        compensation.bind_snapshot(work_order, template, snapshot_id)
+        |> result.replace_error(invalid_data("invalid data snapshot reference")),
+      )
+      use rows <- result.try(sqlight.query(
+        "UPDATE goal_work SET inverse_args = ? WHERE intent_id = ? AND inverse_args = ? RETURNING intent_id",
+        on: connection.connection(store),
+        with: [
+          sqlight.blob(completed),
+          sqlight.blob(work_order.intent_id),
+          sqlight.blob(template),
+        ],
+        expecting: decode.at([0], decode.bit_array),
+      ))
+      case rows {
+        [_] -> Ok(Nil)
+        _ ->
+          Error(invalid_data("data snapshot binding did not update one action"))
+      }
+    }
+    _ -> Error(invalid_data("snapshot reference has no matching data action"))
   }
 }
 
@@ -343,7 +382,7 @@ pub fn list_active_goal_ids(
   store: Store,
 ) -> Result(List(String), sqlight.Error) {
   sqlight.query(
-    "SELECT o.goal_id FROM goal_orchestrations o JOIN goals g ON g.id = o.goal_id WHERE g.finished_at IS NULL ORDER BY o.goal_id",
+    "SELECT g.id FROM goals g LEFT JOIN goal_orchestrations o ON o.goal_id = g.id WHERE g.finished_at IS NULL AND (o.goal_id IS NOT NULL OR g.status IN ('accepted', 'compensation-required')) ORDER BY g.id",
     on: connection.connection(store),
     with: [],
     expecting: decode.at([0], decode.string),

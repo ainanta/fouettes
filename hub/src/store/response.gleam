@@ -32,6 +32,7 @@ pub type ResponseError {
   UnknownIntent
   UnexpectedNode
   ConflictingResponse
+  InvalidSnapshotReference
   InvalidAuditPath(reason: qid.PathError)
   GoalFailed(error: goal_store.GoalError)
   BudgetFailed(error: budget_store.BudgetError)
@@ -43,7 +44,12 @@ type JournalRow {
 }
 
 type Terminal {
-  Terminal(status: String, result: Option(BitArray), reason: Option(String))
+  Terminal(
+    status: String,
+    result: Option(BitArray),
+    reason: Option(String),
+    snapshot_id: Option(String),
+  )
 }
 
 /// Summary: atomically records a terminal response and its highest-level uncertainty audit.
@@ -142,7 +148,19 @@ fn record_in_transaction(
       record_terminal(
         store,
         conn,
-        Terminal("result", Some(result), None),
+        Terminal("result", Some(result), None, None),
+        response,
+        work_order,
+        journal,
+        actor,
+        received_at,
+        occurred_at,
+      )
+    intent.ResponseDataResult(_, result, snapshot_id) ->
+      record_terminal(
+        store,
+        conn,
+        Terminal("result", Some(result), None, Some(snapshot_id)),
         response,
         work_order,
         journal,
@@ -154,7 +172,12 @@ fn record_in_transaction(
       record_terminal(
         store,
         conn,
-        Terminal("failure", None, Some(error.code <> ": " <> error.message)),
+        Terminal(
+          "failure",
+          None,
+          Some(error.code <> ": " <> error.message),
+          None,
+        ),
         response,
         work_order,
         journal,
@@ -166,7 +189,7 @@ fn record_in_transaction(
       record_terminal(
         store,
         conn,
-        Terminal("uncertain", None, Some(reason)),
+        Terminal("uncertain", None, Some(reason), None),
         response,
         work_order,
         journal,
@@ -203,6 +226,12 @@ fn record_terminal(
     Some(stored) if stored == terminal -> Ok(Nil)
     Some(_) -> Error(ConflictingResponse)
     None -> {
+      use _ <- result.try(bind_snapshot_reference(
+        store,
+        response,
+        work_order,
+        terminal.snapshot_id,
+      ))
       use _ <- result.try(insert_terminal(
         conn,
         response_intent_id(response),
@@ -211,7 +240,8 @@ fn record_terminal(
         received_at,
       ))
       let settlement = case response {
-        intent.ResponseResult(_, _) -> budget.Result
+        intent.ResponseResult(_, _) | intent.ResponseDataResult(_, _, _) ->
+          budget.Result
         intent.ResponseFailure(_, _) -> budget.Failure
         intent.ResponseUncertain(_, _) -> budget.Uncertain
         _ -> budget.Rejected
@@ -243,6 +273,27 @@ fn record_terminal(
         occurred_at,
       )
     }
+  }
+}
+
+fn bind_snapshot_reference(
+  store: Store,
+  response: intent.IntentResponse,
+  work_order: intent.Intent,
+  snapshot_id: Option(String),
+) -> Result(Nil, ResponseError) {
+  case response, work_order.touches_data, work_order.goal_id, snapshot_id {
+    intent.ResponseDataResult(..), True, "", Some(_) -> Ok(Nil)
+    intent.ResponseDataResult(..), True, _, Some(snapshot_id) ->
+      orchestration_store.bind_snapshot(store, work_order, snapshot_id)
+      |> result.map_error(SqlError)
+      |> result.replace(Nil)
+    intent.ResponseResult(..), True, goal_id, None if goal_id != "" ->
+      Error(InvalidSnapshotReference)
+    intent.ResponseResult(..), _, _, None -> Ok(Nil)
+    intent.ResponseFailure(..), _, _, None -> Ok(Nil)
+    intent.ResponseUncertain(..), _, _, None -> Ok(Nil)
+    _, _, _, _ -> Error(InvalidSnapshotReference)
   }
 }
 
@@ -389,7 +440,7 @@ fn record_gate_for_active_goal(
         }
         False -> Ok(Nil)
       }
-    intent.ResponseResult(_, _) -> {
+    intent.ResponseResult(_, _) | intent.ResponseDataResult(_, _, _) -> {
       use completed <- result.try(
         approval.complete(store, work_order.intent_id, received_at)
         |> result.map_error(SqlError),
@@ -531,7 +582,7 @@ fn load_terminal(
 ) -> Result(Option(Terminal), ResponseError) {
   use rows <- result.try(
     sqlight.query(
-      "SELECT status, result, uncertain_reason FROM intent_responses WHERE intent_id = ?",
+      "SELECT status, result, uncertain_reason, snapshot_id FROM intent_responses WHERE intent_id = ?",
       on: conn,
       with: [sqlight.blob(intent_id)],
       expecting: terminal_decoder(),
@@ -553,7 +604,7 @@ fn insert_terminal(
   received_at: Int,
 ) -> Result(Nil, ResponseError) {
   sqlight.query(
-    "INSERT INTO intent_responses (intent_id, goal_id, status, result, uncertain_reason, received_at) VALUES (?, ?, ?, ?, ?, ?)",
+    "INSERT INTO intent_responses (intent_id, goal_id, status, result, uncertain_reason, snapshot_id, received_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
     on: conn,
     with: [
       sqlight.blob(intent_id),
@@ -565,6 +616,10 @@ fn insert_terminal(
       },
       case terminal.reason {
         Some(reason) -> sqlight.text(reason)
+        None -> sqlight.null()
+      },
+      case terminal.snapshot_id {
+        Some(snapshot_id) -> sqlight.text(snapshot_id)
         None -> sqlight.null()
       },
       sqlight.int(received_at),
@@ -681,6 +736,7 @@ fn response_intent_id(response: intent.IntentResponse) -> BitArray {
   case response {
     intent.ResponseAck(intent_id) -> intent_id
     intent.ResponseResult(intent_id, _) -> intent_id
+    intent.ResponseDataResult(intent_id, _, _) -> intent_id
     intent.ResponseFailure(intent_id, _) -> intent_id
     intent.ResponseUncertain(intent_id, _) -> intent_id
     intent.ResponseRejected(intent_id, _) -> intent_id
@@ -698,7 +754,8 @@ fn terminal_decoder() -> decode.Decoder(Terminal) {
   use status <- decode.subfield([0], decode.string)
   use result <- decode.subfield([1], decode.optional(decode.bit_array))
   use reason <- decode.subfield([2], decode.optional(decode.string))
-  decode.success(Terminal(status:, result:, reason:))
+  use snapshot_id <- decode.subfield([3], decode.optional(decode.string))
+  decode.success(Terminal(status:, result:, reason:, snapshot_id:))
 }
 
 fn uncertain_detail_decoder() -> decode.Decoder(UncertainDetail) {

@@ -15,6 +15,8 @@ import store/connection.{type Store}
 import store/goal as goal_store
 import store/qid_versions
 
+const compensation_window_ms = 600_000
+
 /// Summary: outcome of the Hub-internal replan admission interface.
 /// Hub 内部 replan 准入接口的结果。
 pub type ReplanDecision {
@@ -198,6 +200,18 @@ fn intervene_in_transaction(
           )
           let compensation_required =
             !gate_closed && current.status != "compensating"
+          use _ <- result.try(
+            case compensation_required && dimension == budget.Deadline {
+              True ->
+                budget_store.set_compensation_deadline_in_transaction(
+                  store,
+                  goal_id,
+                  changed_at + compensation_window_ms,
+                )
+                |> result.map_error(BudgetFailed)
+              False -> Ok(Nil)
+            },
+          )
           use _ <- result.try(case compensation_required {
             True ->
               goal_store.transition_in_transaction(

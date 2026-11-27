@@ -100,6 +100,7 @@ struct BudgetReport {
     max_replans: i64,
     deadline_ms: i64,
     deadline_at: i64,
+    compensation_deadline_at: Option<i64>,
     replan_cooldown: i64,
     plan_commit_window: i64,
     actions_reserved: i64,
@@ -342,24 +343,25 @@ fn load_goal(connection: &Connection, goal_id: &str) -> Result<RawGoal, ShowErro
 fn load_budget(connection: &Connection, goal_id: &str) -> Result<Option<BudgetReport>, ShowError> {
     let budget = connection
         .query_row(
-            "SELECT max_actions, max_replans, deadline_ms, deadline_at, replan_cooldown, plan_commit_window, actions_reserved, actions_settled, replans_used, last_replan_step, plan_started_step FROM goal_budgets WHERE goal_id = ?1",
+            "SELECT max_actions, max_replans, deadline_ms, deadline_at, compensation_deadline_at, replan_cooldown, plan_commit_window, actions_reserved, actions_settled, replans_used, last_replan_step, plan_started_step FROM goal_budgets WHERE goal_id = ?1",
             [goal_id],
             |row| {
-                let actions_reserved: i64 = row.get(6)?;
-                let actions_settled: i64 = row.get(7)?;
+                let actions_reserved: i64 = row.get(7)?;
+                let actions_settled: i64 = row.get(8)?;
                 Ok(BudgetReport {
                     max_actions: row.get(0)?,
                     max_replans: row.get(1)?,
                     deadline_ms: row.get(2)?,
                     deadline_at: row.get(3)?,
-                    replan_cooldown: row.get(4)?,
-                    plan_commit_window: row.get(5)?,
+                    compensation_deadline_at: row.get(4)?,
+                    replan_cooldown: row.get(5)?,
+                    plan_commit_window: row.get(6)?,
                     actions_reserved,
                     actions_settled,
                     actions_consumed: actions_reserved.saturating_add(actions_settled),
-                    replans_used: row.get(8)?,
-                    last_replan_step: row.get(9)?,
-                    plan_started_step: row.get(10)?,
+                    replans_used: row.get(9)?,
+                    last_replan_step: row.get(10)?,
+                    plan_started_step: row.get(11)?,
                 })
             },
         )

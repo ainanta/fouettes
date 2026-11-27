@@ -63,6 +63,11 @@ async fn main() -> ExitCode {
         error!(event = "agent.sandbox.root_rejected");
         return ExitCode::FAILURE;
     }
+    // NOTE: shared SQLite sidecars stay owner/group only; explicit private modes still win. 共享 SQLite 附属文件仅 owner/group 可访问；显式私有权限仍优先。
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(0o007);
+    }
     let config = match load_agent_from_env() {
         Ok(config) => config,
         Err(error) => {

@@ -321,6 +321,8 @@ pub(crate) fn run_helper(arguments: Vec<OsString>) -> Result<(), String> {
     let cgroup = prepare_cgroup(&request, &component)?;
     join_cgroup(&cgroup)?;
     prepare_mount_view(&work, &quarantine)?;
+    // NOTE: shared SQLite WAL/SHM files must be group-writable and never world-accessible. 共享 SQLite WAL/SHM 文件必须组内可写且其他身份不可访问。
+    unsafe { libc::umask(0o007) };
     drop_privileges(uid, gid)?;
     let error = Command::new(&request.program)
         .args(&request.args)

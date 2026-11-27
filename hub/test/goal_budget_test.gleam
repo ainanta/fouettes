@@ -199,6 +199,28 @@ pub fn deadline_when_now_reaches_limit_closes_inflight_exactly_once_test() {
   })
 }
 
+pub fn deadline_when_compensation_starts_at_expiry_uses_fresh_bounded_window_test() {
+  with_store(fn(store) {
+    goal_fixtures.ensure_with_budget(
+      store,
+      goal_id,
+      limits(
+        max_actions: 2,
+        max_replans: 0,
+        deadline_ms: 100,
+        cooldown: 0,
+        window: 0,
+      ),
+    )
+    let assert Ok([_]) = engine.expire(store, 100, occurred_at)
+    assert ledger(store).ledger.deadline_at == 600_100
+    let assert Duration(milliseconds: 100) =
+      ledger(store).ledger.limits.deadline
+    let assert Ok(Nil) = append_at(store, 1, 100)
+    assert_counts(store, reserved: 1, settled: 0)
+  })
+}
+
 pub fn deadline_when_it_is_one_millisecond_early_does_not_expire_test() {
   with_store(fn(store) {
     goal_fixtures.ensure_with_budget(

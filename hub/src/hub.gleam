@@ -1,5 +1,6 @@
 import gleam/io
 import gleam/result
+import goal/planner
 import goal/runtime as goal_runtime
 import intent_transport/server as intent_server
 import ninep/server
@@ -28,7 +29,17 @@ pub fn main() -> Nil {
               case tls.from_env() {
                 Error(message) -> io.println("error: " <> message)
                 Ok(tls_config) ->
-                  run_hub(port, intent_port, database_path, tls_config)
+                  case planner.load_from_env() {
+                    Error(message) -> io.println("error: " <> message)
+                    Ok(plans) ->
+                      run_hub(
+                        port,
+                        intent_port,
+                        database_path,
+                        tls_config,
+                        plans,
+                      )
+                  }
               }
           }
       }
@@ -40,6 +51,7 @@ fn run_hub(
   intent_port: Int,
   database_path: String,
   tls_config: tls.Config,
+  plans: planner.Plans,
 ) -> Nil {
   case connection.open(database_path) {
     Error(_) -> io.println("error: could not open hub store")
@@ -66,7 +78,13 @@ fn run_hub(
             Ok(_) -> {
               let manager = agent_channel.start()
               case
-                intent_server.start(intent_port, store, manager, tls_config)
+                intent_server.start(
+                  intent_port,
+                  store,
+                  manager,
+                  tls_config,
+                  plans,
+                )
               {
                 Error(message) -> io.println("error: " <> message)
                 Ok(running_intent) -> {

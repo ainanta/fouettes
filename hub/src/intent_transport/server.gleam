@@ -6,6 +6,7 @@ import gleam/result
 import goal/approval_notifier
 import goal/engine
 import goal/orchestration
+import goal/planner
 import intent
 import namespace/projection
 import security/tls
@@ -71,6 +72,7 @@ pub fn start(
   store: store_connection.Store,
   manager: agent_channel.Manager,
   tls_config: tls.Config,
+  plans: planner.Plans,
 ) -> Result(Server, String) {
   case
     start_listener(
@@ -81,6 +83,7 @@ pub fn start(
       tls_config.server_certificate_file,
       tls_config.server_private_key_file,
       tls_config.revocation_file,
+      plans,
     )
   {
     Ok(#(listener, bound_port)) -> Ok(Server(listener:, port: bound_port))
@@ -224,7 +227,8 @@ fn handle_response(
     True -> {
       let status = case response {
         intent.ResponseAck(_) -> "ack"
-        intent.ResponseResult(_, _) -> "result"
+        intent.ResponseResult(_, _) | intent.ResponseDataResult(_, _, _) ->
+          "result"
         intent.ResponseFailure(_, _) -> "failure"
         intent.ResponseUncertain(_, _) -> "uncertain"
         intent.ResponseRejected(_, _) -> "rejected"
@@ -320,16 +324,18 @@ fn close_connection(state: ConnectionState) -> Nil {
 pub fn run_reaper(
   database_path: String,
   manager: agent_channel.Manager,
+  plans: planner.Plans,
 ) -> Nil {
   case store_connection.open(database_path) {
     Error(_) -> log_transport("could not open lease reaper store")
-    Ok(store) -> reaper_loop(store, manager)
+    Ok(store) -> reaper_loop(store, manager, plans)
   }
 }
 
 fn reaper_loop(
   store: store_connection.Store,
   manager: agent_channel.Manager,
+  plans: planner.Plans,
 ) -> Nil {
   sleep(lease_reaper_interval_ms)
   let now = unix_time_ms()
@@ -352,13 +358,13 @@ fn reaper_loop(
       projection.list_services,
       now,
       occurred_at,
-      orchestration.dependencies(agent_channel.sender(manager)),
+      orchestration.dependencies(agent_channel.sender(manager), plans),
     )
   {
     Ok(Nil) -> Nil
     Error(_) -> log_transport("goal orchestration pass failed")
   }
-  reaper_loop(store, manager)
+  reaper_loop(store, manager, plans)
 }
 
 @external(erlang, "intent_server_ffi", "start_listener")
@@ -370,6 +376,7 @@ fn start_listener(
   server_certificate: String,
   server_private_key: String,
   revocations: String,
+  plans: planner.Plans,
 ) -> Result(#(Listener, Int), String)
 
 @external(erlang, "intent_server_ffi", "stop_listener")

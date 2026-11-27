@@ -9,6 +9,7 @@ import gleam/bit_array
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
 
 /// Summary: saga structure carried in M0 without multi-node execution semantics.
 /// M0 承载的 saga 结构，不包含多节点执行语义。
@@ -68,6 +69,9 @@ pub type IntentResponse {
   ResponseAck(intent_id: BitArray)
   /// Successful result carrying original CBOR bytes. 成功结果，承载原始 CBOR 字节。
   ResponseResult(intent_id: BitArray, result: BitArray)
+  /// Successful data result with the Agent's canonical snapshot reference.
+  /// 成功数据结果，携带 Agent 的规范快照引用。
+  ResponseDataResult(intent_id: BitArray, result: BitArray, snapshot_id: String)
   /// Definitive execution failure with structured diagnostics.
   /// 确定的执行失败，携带结构化诊断。
   ResponseFailure(intent_id: BitArray, error: ExecutionError)
@@ -140,6 +144,12 @@ pub fn encode_response(
       #(cbor.Text("status"), cbor.Text("result")),
       #(cbor.Text("result"), cbor.Bytes(result)),
     ])
+    ResponseDataResult(intent_id:, result:, snapshot_id:) -> #(intent_id, [
+      #(cbor.Text("intent_id"), cbor.Bytes(intent_id)),
+      #(cbor.Text("status"), cbor.Text("result")),
+      #(cbor.Text("result"), cbor.Bytes(result)),
+      #(cbor.Text("snapshot_id"), cbor.Text(snapshot_id)),
+    ])
     ResponseFailure(intent_id:, error:) -> #(intent_id, [
       #(cbor.Text("intent_id"), cbor.Bytes(intent_id)),
       #(cbor.Text("status"), cbor.Text("failure")),
@@ -160,6 +170,11 @@ pub fn encode_response(
   use Nil <- result.try(case response {
     ResponseFailure(error: ExecutionError(code: "", ..), ..) ->
       Error(InvalidField(name: "error.code"))
+    ResponseDataResult(snapshot_id:, ..) ->
+      case is_canonical_ulid(snapshot_id) {
+        True -> Ok(Nil)
+        False -> Error(InvalidField(name: "snapshot_id"))
+      }
     _ -> Ok(Nil)
   })
   Ok(cbor.encode(cbor.Map(entries)))
@@ -245,6 +260,7 @@ type ResponseFields {
     intent_id: Option(BitArray),
     status: Option(String),
     result: Option(BitArray),
+    snapshot_id: Option(String),
     reason: Option(String),
     error: Option(ExecutionError),
   )
@@ -261,42 +277,50 @@ pub fn decode_response(bytes: BitArray) -> Result(IntentResponse, IntentError) {
     cbor.Map(entries) -> {
       use fields <- result.try(list.try_fold(
         entries,
-        ResponseFields(None, None, None, None, None),
+        ResponseFields(None, None, None, None, None, None),
         response_field,
       ))
       use intent_id <- result.try(required(fields.intent_id, "intent_id"))
       use status <- result.try(required(fields.status, "status"))
       case status {
         "ack" ->
-          case fields.result, fields.reason, fields.error {
-            None, None, None -> Ok(ResponseAck(intent_id:))
-            _, _, _ -> Error(InvalidField(name: "ack payload"))
+          case fields.result, fields.snapshot_id, fields.reason, fields.error {
+            None, None, None, None -> Ok(ResponseAck(intent_id:))
+            _, _, _, _ -> Error(InvalidField(name: "ack payload"))
           }
         "result" ->
-          case fields.result, fields.reason, fields.error {
-            Some(result), None, None -> Ok(ResponseResult(intent_id:, result:))
-            None, None, None -> Error(MissingField(name: "result"))
-            _, _, _ -> Error(InvalidField(name: "result payload"))
+          case fields.result, fields.snapshot_id, fields.reason, fields.error {
+            Some(result), None, None, None ->
+              Ok(ResponseResult(intent_id:, result:))
+            Some(result), Some(snapshot_id), None, None ->
+              case is_canonical_ulid(snapshot_id) {
+                True ->
+                  Ok(ResponseDataResult(intent_id:, result:, snapshot_id:))
+                False -> Error(InvalidField(name: "snapshot_id"))
+              }
+            None, None, None, None -> Error(MissingField(name: "result"))
+            _, _, _, _ -> Error(InvalidField(name: "result payload"))
           }
         "failure" ->
-          case fields.result, fields.reason, fields.error {
-            None, None, Some(error) -> Ok(ResponseFailure(intent_id:, error:))
-            None, None, None -> Error(MissingField(name: "error"))
-            _, _, _ -> Error(InvalidField(name: "failure payload"))
+          case fields.result, fields.snapshot_id, fields.reason, fields.error {
+            None, None, None, Some(error) ->
+              Ok(ResponseFailure(intent_id:, error:))
+            None, None, None, None -> Error(MissingField(name: "error"))
+            _, _, _, _ -> Error(InvalidField(name: "failure payload"))
           }
         "uncertain" ->
-          case fields.result, fields.reason, fields.error {
-            None, Some(reason), None ->
+          case fields.result, fields.snapshot_id, fields.reason, fields.error {
+            None, None, Some(reason), None ->
               Ok(ResponseUncertain(intent_id:, reason:))
-            None, None, None -> Error(MissingField(name: "reason"))
-            _, _, _ -> Error(InvalidField(name: "uncertain payload"))
+            None, None, None, None -> Error(MissingField(name: "reason"))
+            _, _, _, _ -> Error(InvalidField(name: "uncertain payload"))
           }
         "rejected" ->
-          case fields.result, fields.reason, fields.error {
-            None, Some(reason), None ->
+          case fields.result, fields.snapshot_id, fields.reason, fields.error {
+            None, None, Some(reason), None ->
               Ok(ResponseRejected(intent_id:, reason:))
-            None, None, None -> Error(MissingField(name: "reason"))
-            _, _, _ -> Error(InvalidField(name: "rejected payload"))
+            None, None, None, None -> Error(MissingField(name: "reason"))
+            _, _, _, _ -> Error(InvalidField(name: "rejected payload"))
           }
         _ -> Error(InvalidField(name: "status"))
       }
@@ -376,6 +400,10 @@ fn response_field(
       use parsed <- result.try(parse_bytes(value, "result"))
       Ok(ResponseFields(..fields, result: Some(parsed)))
     }
+    #(cbor.Text("snapshot_id"), value) -> {
+      use parsed <- result.try(parse_text(value, "snapshot_id"))
+      Ok(ResponseFields(..fields, snapshot_id: Some(parsed)))
+    }
     #(cbor.Text("reason"), value) -> {
       use parsed <- result.try(parse_text(value, "reason"))
       Ok(ResponseFields(..fields, reason: Some(parsed)))
@@ -387,6 +415,19 @@ fn response_field(
     #(cbor.Text(_), _) -> Error(InvalidField(name: "unknown field"))
     _ -> Error(InvalidField(name: "field name must be text"))
   }
+}
+
+fn is_canonical_ulid(value: String) -> Bool {
+  string.length(value) == 26
+  && case string.first(value) {
+    Ok(first) -> string.contains("01234567", first)
+    Error(Nil) -> False
+  }
+  && value
+  |> string.to_graphemes
+  |> list.all(fn(character) {
+    string.contains("0123456789ABCDEFGHJKMNPQRSTVWXYZ", character)
+  })
 }
 
 fn required(value: Option(a), name: String) -> Result(a, IntentError) {
