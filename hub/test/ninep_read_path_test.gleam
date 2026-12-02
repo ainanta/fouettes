@@ -90,12 +90,12 @@ pub fn root_readdir_when_paginated_preserves_order_and_whole_entries_test() {
       )
     let entries = decode_dirents(read_data(first))
     assert list.map(entries, fn(entry) { entry.0 })
-      == ["goal", "intent", "node", "svc", "sys"]
-    assert list.map(entries, fn(entry) { entry.3 }) == [1, 2, 3, 4, 5]
-    assert list.map(entries, fn(entry) { entry.4 }) == [4, 4, 4, 4, 4]
+      == ["config", "goal", "intent", "node", "svc", "sys"]
+    assert list.map(entries, fn(entry) { entry.3 }) == [1, 2, 3, 4, 5, 6]
+    assert list.map(entries, fn(entry) { entry.4 }) == [4, 4, 4, 4, 4, 4]
     assert_entries_match_paths(
       entries,
-      ["/goal", "/intent", "/node", "/svc", "/sys"],
+      ["/config", "/goal", "/intent", "/node", "/svc", "/sys"],
       qid.Directory,
     )
 
@@ -121,8 +121,8 @@ pub fn root_readdir_when_paginated_preserves_order_and_whole_entries_test() {
       )
     let remaining = decode_dirents(read_data(second))
     assert list.map(remaining, fn(entry) { entry.0 })
-      == ["intent", "node", "svc", "sys"]
-    assert list.map(remaining, fn(entry) { entry.3 }) == [2, 3, 4, 5]
+      == ["goal", "intent", "node", "svc", "sys"]
+    assert list.map(remaining, fn(entry) { entry.3 }) == [2, 3, 4, 5, 6]
 
     let past_end =
       connection.handle_frame(

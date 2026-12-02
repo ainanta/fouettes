@@ -156,7 +156,7 @@ fn resolve_canonical(
   now: Int,
 ) -> Result(Entry, ProjectionError) {
   case path {
-    "/" | "/svc" | "/goal" | "/node" | "/sys" | "/intent" ->
+    "/" | "/svc" | "/goal" | "/node" | "/sys" | "/intent" | "/config" ->
       directory(store, path)
     "/goal/new" -> file(store, path, <<>>)
     "/sys/status" -> file(store, path, <<"ok\n">>)
@@ -284,13 +284,14 @@ fn list_children(
       static_children(
         store,
         path,
-        ["goal", "intent", "node", "svc", "sys"],
+        ["config", "goal", "intent", "node", "svc", "sys"],
         services,
         now,
       )
     "/goal" -> goal_children(store, path, services, now)
     "/sys" ->
       static_children(store, path, ["last-accepted", "status"], services, now)
+    "/config" -> static_children(store, path, [], services, now)
     "/intent" -> intent_children(store, path)
     "/node" | "/svc" -> identity_children(store, path, services)
     _ ->

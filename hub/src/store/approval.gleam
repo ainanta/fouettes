@@ -393,7 +393,7 @@ fn approve_in_transaction(
           occurred_at:,
         )
       use version <- result.try(
-        journal.append_in_transaction(store, entry)
+        journal.append_compensation_in_transaction(store, entry)
         |> result.map_error(JournalError),
       )
       use _ <- result.try(

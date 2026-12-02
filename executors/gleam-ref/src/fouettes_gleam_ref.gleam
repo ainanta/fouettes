@@ -109,7 +109,13 @@ fn run_registered(configuration: config.Config) -> Nil {
         }
         None -> Nil
       }
-      runtime_loop(runtime, writer, registry, watcher)
+      runtime_loop(
+        runtime,
+        writer,
+        registry,
+        watcher,
+        configuration.invoke_delay_ms,
+      )
     }
   }
 }
@@ -119,6 +125,7 @@ fn runtime_loop(
   writer: Subject(ExecutorMessage),
   registry: Registry,
   watcher: Option(HotReload),
+  invoke_delay_ms: Int,
 ) -> Nil {
   case process.receive_forever(runtime) {
     ReaderClosed | WriterFailed -> Nil
@@ -133,14 +140,15 @@ fn runtime_loop(
       report_reload_events(writer, events)
       case hot_reload.has_rollback_failure(events) {
         True -> Nil
-        False -> runtime_loop(runtime, writer, registry, watcher)
+        False ->
+          runtime_loop(runtime, writer, registry, watcher, invoke_delay_ms)
       }
     }
     ReaderFrame(body) ->
       case protocol.decode(body) {
         Ok(Invoke(invocation)) -> {
-          handle_invoke(writer, registry, invocation)
-          runtime_loop(runtime, writer, registry, watcher)
+          handle_invoke(writer, registry, invocation, invoke_delay_ms)
+          runtime_loop(runtime, writer, registry, watcher, invoke_delay_ms)
         }
         _ -> Nil
       }
@@ -151,6 +159,7 @@ fn handle_invoke(
   writer: Subject(ExecutorMessage),
   registry: Registry,
   invocation: InvokeMessage,
+  invoke_delay_ms: Int,
 ) -> Nil {
   send(
     writer,
@@ -160,6 +169,10 @@ fn handle_invoke(
       message: "invocation started",
     )),
   )
+  case invoke_delay_ms {
+    0 -> Nil
+    delay -> process.sleep(delay)
+  }
   let outcome = dispatcher.dispatch(registry, invocation, hot_reload.invoke)
   case outcome {
     Ok(outcome) -> {

@@ -22,6 +22,7 @@ Options 参数：
 - `--verbs`：逗号分隔、顺序固定且非空的去重白名单；必须与 agent 启动清单完全一致。
 - `--hot-reload-dir`：可选热加载目录。
 - `--health-interval-ms` / `--reload-interval-ms`：正整数毫秒周期，默认 500/200。
+- `--invoke-delay-ms`：调用前的 0..10000 毫秒延迟，默认 0；在串行 runtime loop 内阻塞当前种类的 action、probe 与补偿，用于确定性慢动作与时序验证。
 
 `demo.echo` 与 `demo.undo` 是内置参考实现，原样返回 opaque `args`。调用已预声明但尚未加载的 verb 返回 `verb_not_registered`，不触发协议错误。
 

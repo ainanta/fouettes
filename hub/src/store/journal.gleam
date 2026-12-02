@@ -5,6 +5,7 @@ import cbor
 import gleam/dynamic/decode
 import gleam/option.{None, Some}
 import gleam/result
+import goal/budget as budget_kind
 import intent
 import qid
 import sqlight.{type Connection}
@@ -128,6 +129,25 @@ pub fn append_in_transaction(
   store: Store,
   entry: Entry,
 ) -> Result(Int, JournalError) {
+  append_with_budget_in_transaction(store, entry, budget_kind.Action)
+}
+
+/// Summary: appends a compensation or approved continuation with separate accounting.
+/// 以独立账务追加补偿或批准 continuation。
+/// Concurrency: caller must hold BEGIN IMMEDIATE; this function never commits or rolls back.
+/// 调用方必须持有 BEGIN IMMEDIATE；本函数不提交或回滚事务。
+pub fn append_compensation_in_transaction(
+  store: Store,
+  entry: Entry,
+) -> Result(Int, JournalError) {
+  append_with_budget_in_transaction(store, entry, budget_kind.Compensation)
+}
+
+fn append_with_budget_in_transaction(
+  store: Store,
+  entry: Entry,
+  kind: budget_kind.ReservationKind,
+) -> Result(Int, JournalError) {
   use encoded <- result.try(
     intent.encode(entry.intent) |> result.map_error(IntentEncoding),
   )
@@ -137,7 +157,16 @@ pub fn append_in_transaction(
   )
   use _ <- result.try(insert(connection.connection(store), entry, encoded))
   use _ <- result.try(
-    budget.reserve_in_transaction(store, entry.intent, entry.accepted_at)
+    case kind {
+      budget_kind.Action ->
+        budget.reserve_in_transaction(store, entry.intent, entry.accepted_at)
+      budget_kind.Compensation ->
+        budget.reserve_compensation_in_transaction(
+          store,
+          entry.intent,
+          entry.accepted_at,
+        )
+    }
     |> result.map_error(BudgetFailed),
   )
   use _ <- result.try(append_dispatch_audit(store, entry, version))

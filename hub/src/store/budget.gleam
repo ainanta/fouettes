@@ -23,6 +23,7 @@ pub type Reservation {
   Reservation(
     intent_id: BitArray,
     goal_id: String,
+    kind: budget.ReservationKind,
     settlement: Option(budget.Settlement),
     settled_at: Option(Int),
   )
@@ -90,7 +91,7 @@ pub fn set_compensation_deadline_in_transaction(
 pub fn get(store: Store, goal_id: String) -> Result(Entry, BudgetError) {
   use rows <- result.try(
     sqlight.query(
-      "SELECT b.goal_id, b.max_actions, b.max_replans, b.deadline_ms, COALESCE(b.compensation_deadline_at, b.deadline_at), b.replan_cooldown, b.plan_commit_window, b.actions_reserved, b.actions_settled, b.replans_used, b.last_replan_step, b.plan_started_step, g.finished_at FROM goal_budgets b JOIN goals g ON g.id = b.goal_id WHERE b.goal_id = ?",
+      "SELECT b.goal_id, b.max_actions, b.max_replans, b.deadline_ms, COALESCE(b.compensation_deadline_at, b.deadline_at), b.replan_cooldown, b.plan_commit_window, b.actions_reserved, b.actions_settled, b.compensation_reserved, b.compensation_settled, b.replans_used, b.last_replan_step, b.plan_started_step, g.finished_at FROM goal_budgets b JOIN goals g ON g.id = b.goal_id WHERE b.goal_id = ?",
       on: connection.connection(store),
       with: [sqlight.text(goal_id)],
       expecting: entry_decoder(),
@@ -115,6 +116,31 @@ pub fn reserve_in_transaction(
   work_order: intent.Intent,
   accepted_at: Int,
 ) -> Result(Nil, BudgetError) {
+  reserve_kind_in_transaction(store, work_order, accepted_at, budget.Action)
+}
+
+/// Summary: reserves one bounded compensation independently of ordinary actions.
+/// 独立于普通动作，为有界补偿预扣一步。
+/// Concurrency: caller must hold BEGIN IMMEDIATE. 调用方必须持有 BEGIN IMMEDIATE。
+pub fn reserve_compensation_in_transaction(
+  store: Store,
+  work_order: intent.Intent,
+  accepted_at: Int,
+) -> Result(Nil, BudgetError) {
+  reserve_kind_in_transaction(
+    store,
+    work_order,
+    accepted_at,
+    budget.Compensation,
+  )
+}
+
+fn reserve_kind_in_transaction(
+  store: Store,
+  work_order: intent.Intent,
+  accepted_at: Int,
+  kind: budget.ReservationKind,
+) -> Result(Nil, BudgetError) {
   case work_order.goal_id {
     "" -> Ok(Nil)
     goal_id -> {
@@ -127,29 +153,50 @@ pub fn reserve_in_transaction(
         True -> Error(LimitExceeded(budget.Deadline))
         False -> Ok(Nil)
       })
-      use _ <- result.try(
-        budget.admit_action(entry.ledger)
-        |> result.map_error(LimitExceeded),
-      )
-      use _ <- result.try(
-        sqlight.query(
-          "UPDATE goal_budgets SET actions_reserved = actions_reserved + 1 WHERE goal_id = ?",
-          on: connection.connection(store),
-          with: [sqlight.text(goal_id)],
-          expecting: decode.success(Nil),
-        )
-        |> result.map_error(SqlError),
-      )
+      use _ <- result.try(case kind {
+        budget.Action ->
+          budget.admit_action(entry.ledger)
+          |> result.map_error(LimitExceeded)
+        budget.Compensation ->
+          budget.admit_compensation(entry.ledger)
+          |> result.map_error(LimitExceeded)
+      })
+      use _ <- result.try(reserve_count(store, goal_id, kind))
       sqlight.query(
-        "INSERT INTO goal_budget_reservations (intent_id, goal_id) VALUES (?, ?)",
+        "INSERT INTO goal_budget_reservations (intent_id, goal_id, kind) VALUES (?, ?, ?)",
         on: connection.connection(store),
-        with: [sqlight.blob(work_order.intent_id), sqlight.text(goal_id)],
+        with: [
+          sqlight.blob(work_order.intent_id),
+          sqlight.text(goal_id),
+          sqlight.text(reservation_kind_name(kind)),
+        ],
         expecting: decode.success(Nil),
       )
       |> result.map_error(SqlError)
       |> result.replace(Nil)
     }
   }
+}
+
+fn reserve_count(
+  store: Store,
+  goal_id: String,
+  kind: budget.ReservationKind,
+) -> Result(Nil, BudgetError) {
+  let sql = case kind {
+    budget.Action ->
+      "UPDATE goal_budgets SET actions_reserved = actions_reserved + 1 WHERE goal_id = ?"
+    budget.Compensation ->
+      "UPDATE goal_budgets SET compensation_reserved = compensation_reserved + 1 WHERE goal_id = ?"
+  }
+  sqlight.query(
+    sql,
+    on: connection.connection(store),
+    with: [sqlight.text(goal_id)],
+    expecting: decode.success(Nil),
+  )
+  |> result.map_error(SqlError)
+  |> result.replace(Nil)
 }
 
 /// Summary: settles one reservation idempotently in its own transaction.
@@ -202,18 +249,32 @@ pub fn settle_in_transaction(
             )
             |> result.map_error(SqlError),
           )
-          sqlight.query(
-            "UPDATE goal_budgets SET actions_reserved = actions_reserved - 1, actions_settled = actions_settled + 1 WHERE goal_id = ? AND actions_reserved > 0",
-            on: conn,
-            with: [sqlight.text(goal_id)],
-            expecting: decode.success(Nil),
-          )
-          |> result.map_error(SqlError)
-          |> result.replace(True)
+          settle_count(store, goal_id, reservation.kind)
         }
       }
     }
   }
+}
+
+fn settle_count(
+  store: Store,
+  goal_id: String,
+  kind: budget.ReservationKind,
+) -> Result(Bool, BudgetError) {
+  let sql = case kind {
+    budget.Action ->
+      "UPDATE goal_budgets SET actions_reserved = actions_reserved - 1, actions_settled = actions_settled + 1 WHERE goal_id = ? AND actions_reserved > 0"
+    budget.Compensation ->
+      "UPDATE goal_budgets SET compensation_reserved = compensation_reserved - 1, compensation_settled = compensation_settled + 1 WHERE goal_id = ? AND compensation_reserved > 0"
+  }
+  sqlight.query(
+    sql,
+    on: connection.connection(store),
+    with: [sqlight.text(goal_id)],
+    expecting: decode.success(Nil),
+  )
+  |> result.map_error(SqlError)
+  |> result.replace(True)
 }
 
 /// Summary: returns one reservation for accounting verification.
@@ -224,7 +285,7 @@ pub fn get_reservation(
 ) -> Result(Reservation, BudgetError) {
   use rows <- result.try(
     sqlight.query(
-      "SELECT intent_id, goal_id, settlement, settled_at FROM goal_budget_reservations WHERE intent_id = ?",
+      "SELECT intent_id, goal_id, kind, settlement, settled_at FROM goal_budget_reservations WHERE intent_id = ?",
       on: connection.connection(store),
       with: [sqlight.blob(intent_id)],
       expecting: raw_reservation_decoder(),
@@ -303,6 +364,7 @@ type RawReservation {
   RawReservation(
     intent_id: BitArray,
     goal_id: String,
+    kind: String,
     settlement: String,
     settled_at: Option(Int),
   )
@@ -319,9 +381,15 @@ fn decode_reservation(raw: RawReservation) -> Result(Reservation, BudgetError) {
     "intervened" -> Ok(Some(budget.Intervened))
     _ -> Error(SqlError(invalid_data("unknown reservation settlement")))
   })
+  use kind <- result.try(case raw.kind {
+    "action" -> Ok(budget.Action)
+    "compensation" -> Ok(budget.Compensation)
+    _ -> Error(SqlError(invalid_data("unknown reservation kind")))
+  })
   Ok(Reservation(
     intent_id: raw.intent_id,
     goal_id: raw.goal_id,
+    kind:,
     settlement:,
     settled_at: raw.settled_at,
   ))
@@ -337,10 +405,12 @@ fn entry_decoder() -> decode.Decoder(Entry) {
   use plan_commit_window <- decode.subfield([6], decode.int)
   use actions_reserved <- decode.subfield([7], decode.int)
   use actions_settled <- decode.subfield([8], decode.int)
-  use replans_used <- decode.subfield([9], decode.int)
-  use last_replan_step <- decode.subfield([10], decode.int)
-  use plan_started_step <- decode.subfield([11], decode.int)
-  use finished_at <- decode.subfield([12], decode.optional(decode.int))
+  use compensation_reserved <- decode.subfield([9], decode.int)
+  use compensation_settled <- decode.subfield([10], decode.int)
+  use replans_used <- decode.subfield([11], decode.int)
+  use last_replan_step <- decode.subfield([12], decode.int)
+  use plan_started_step <- decode.subfield([13], decode.int)
+  use finished_at <- decode.subfield([14], decode.optional(decode.int))
   decode.success(Entry(
     ledger: budget.Ledger(
       goal_id:,
@@ -354,6 +424,8 @@ fn entry_decoder() -> decode.Decoder(Entry) {
       deadline_at:,
       actions_reserved:,
       actions_settled:,
+      compensation_reserved:,
+      compensation_settled:,
       replans_used:,
       last_replan_step:,
       plan_started_step:,
@@ -365,9 +437,23 @@ fn entry_decoder() -> decode.Decoder(Entry) {
 fn raw_reservation_decoder() -> decode.Decoder(RawReservation) {
   use intent_id <- decode.subfield([0], decode.bit_array)
   use goal_id <- decode.subfield([1], decode.string)
-  use settlement <- decode.subfield([2], decode.string)
-  use settled_at <- decode.subfield([3], decode.optional(decode.int))
-  decode.success(RawReservation(intent_id:, goal_id:, settlement:, settled_at:))
+  use kind <- decode.subfield([2], decode.string)
+  use settlement <- decode.subfield([3], decode.string)
+  use settled_at <- decode.subfield([4], decode.optional(decode.int))
+  decode.success(RawReservation(
+    intent_id:,
+    goal_id:,
+    kind:,
+    settlement:,
+    settled_at:,
+  ))
+}
+
+fn reservation_kind_name(kind: budget.ReservationKind) -> String {
+  case kind {
+    budget.Action -> "action"
+    budget.Compensation -> "compensation"
+  }
 }
 
 fn run(

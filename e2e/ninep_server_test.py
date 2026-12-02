@@ -275,8 +275,8 @@ class NinePServerTest(unittest.TestCase):
             names.append(name)
             offsets.append(offset)
             data = data[24 + name_length :]
-        self.assertEqual(names, ["goal", "intent", "node", "svc", "sys"])
-        self.assertEqual(offsets, [1, 2, 3, 4, 5])
+        self.assertEqual(names, ["config", "goal", "intent", "node", "svc", "sys"])
+        self.assertEqual(offsets, [1, 2, 3, 4, 5, 6])
 
     def test_frame_above_msize_when_received_disconnects_without_response(self):
         connection = self.connect()

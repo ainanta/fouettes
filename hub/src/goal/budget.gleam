@@ -9,6 +9,8 @@ pub type Dimension {
   MaxActions
   MaxReplans
   Deadline
+  ReplanCooldown
+  PlanCommitWindow
 }
 
 /// Summary: durable action and replan consumption for one goal.
@@ -24,10 +26,19 @@ pub type Ledger {
     deadline_at: Int,
     actions_reserved: Int,
     actions_settled: Int,
+    compensation_reserved: Int,
+    compensation_settled: Int,
     replans_used: Int,
     last_replan_step: Int,
     plan_started_step: Int,
   )
+}
+
+/// Summary: durable accounting class for one reserved Intent.
+/// 一条预扣 Intent 的持久账务类别。
+pub type ReservationKind {
+  Action
+  Compensation
 }
 
 /// Summary: terminal accounting outcome for one reserved Intent.
@@ -54,6 +65,18 @@ pub type ReplanRejection {
 pub fn admit_action(ledger: Ledger) -> Result(Nil, Dimension) {
   case
     ledger.actions_reserved + ledger.actions_settled < ledger.limits.max_actions
+  {
+    True -> Ok(Nil)
+    False -> Error(MaxActions)
+  }
+}
+
+/// Summary: admits one compensation from its independent bounded allowance.
+/// 从独立有界补偿额度中准入一个逆操作。
+pub fn admit_compensation(ledger: Ledger) -> Result(Nil, Dimension) {
+  case
+    ledger.compensation_reserved + ledger.compensation_settled
+    < ledger.limits.max_actions
   {
     True -> Ok(Nil)
     False -> Error(MaxActions)
@@ -94,13 +117,27 @@ pub fn is_expired(ledger: Ledger, now: Int) -> Bool {
   now >= ledger.deadline_at
 }
 
-/// Summary: checks the per-goal reserve/settle/in-flight balance and nonnegative counts.
-/// 检查每个 Goal 的预扣、结算、在途平衡及非负计数。
+/// Summary: checks both per-goal reserve/settle/in-flight balances and bounds.
+/// 检查每个 Goal 的正向与补偿预扣、结算、在途平衡及各自上限。
 pub fn has_balanced_actions(ledger: Ledger) -> Bool {
   ledger.actions_reserved >= 0
   && ledger.actions_settled >= 0
   && ledger.actions_reserved + ledger.actions_settled
   <= ledger.limits.max_actions
+  && ledger.compensation_reserved >= 0
+  && ledger.compensation_settled >= 0
+  && ledger.compensation_reserved + ledger.compensation_settled
+  <= ledger.limits.max_actions
+}
+
+/// Summary: maps every replan rejection to its intervention audit dimension.
+/// 把每类 replan 拒绝映射到对应的干预审计维度。
+pub fn rejection_dimension(rejection: ReplanRejection) -> Dimension {
+  case rejection {
+    BudgetExceeded(dimension) -> dimension
+    CooldownViolated(_) -> ReplanCooldown
+    CommitWindowViolated(_) -> PlanCommitWindow
+  }
 }
 
 /// Summary: returns the stable audit and persistence name for a budget dimension.
@@ -110,6 +147,8 @@ pub fn dimension_name(dimension: Dimension) -> String {
     MaxActions -> "max-actions"
     MaxReplans -> "max-replans"
     Deadline -> "deadline"
+    ReplanCooldown -> "replan-cooldown"
+    PlanCommitWindow -> "plan-commit-window"
   }
 }
 

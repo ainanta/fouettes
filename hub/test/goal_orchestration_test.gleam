@@ -77,6 +77,40 @@ pub fn accepted_goal_when_advanced_dispatches_durable_plan_in_order_test() {
   })
 }
 
+pub fn max_actions_when_plan_exceeds_limit_compensates_successful_action_test() {
+  with_store_budget("rollback", 1, fn(store) {
+    let plans =
+      planner.from_actions("deploy", "web", [
+        planner.Action(
+          "web.first",
+          cbor.encode(cbor.Map([])),
+          cbor.encode(cbor.Map([])),
+        ),
+        planner.Action(
+          "web.second",
+          cbor.encode(cbor.Map([])),
+          cbor.encode(cbor.Map([])),
+        ),
+      ])
+    let assert Ok(Nil) = advance_with_plans(store, 0, plans)
+    let assert [first] = actions(store)
+    record_result(store, first, 1)
+    let assert Ok(Nil) = advance_with_plans(store, 1, plans)
+    let assert [inverse] = compensation_work(store)
+    assert work_verb(inverse) == "web.first-undo"
+    assert count_rows(store, "audit WHERE action = 'goal.budget_exceeded'") == 1
+    record_result(store, inverse, 2)
+    let assert Ok(Nil) = advance_with_plans(store, 2, plans)
+
+    assert goal_status(store) == "failed-rolled-back"
+    let assert Ok(entry) = budget_store.get(store, goal_id)
+    assert entry.ledger.actions_settled == 1
+    assert entry.ledger.compensation_reserved == 0
+    assert entry.ledger.compensation_settled == 1
+    assert budget.has_balanced_actions(entry.ledger)
+  })
+}
+
 pub fn probes_when_stable_for_full_window_complete_success_and_consume_budget_test() {
   with_store("rollback", fn(store) {
     let action = dispatch_action(store, "web.first", 0)
@@ -389,7 +423,9 @@ pub fn rejected_probe_when_admission_fails_triggers_rollback_and_settles_budget_
     assert goal_status(store) == "failed-rolled-back"
     let assert Ok(entry) = budget_store.get(store, goal_id)
     assert entry.ledger.actions_reserved == 0
-    assert entry.ledger.actions_settled == 3
+    assert entry.ledger.actions_settled == 2
+    assert entry.ledger.compensation_reserved == 0
+    assert entry.ledger.compensation_settled == 1
   })
 }
 
@@ -637,6 +673,14 @@ fn count_rows(store: connection.Store, table: String) -> Int {
 }
 
 fn with_store(policy: String, run: fn(connection.Store) -> Nil) -> Nil {
+  with_store_budget(policy, 50, run)
+}
+
+fn with_store_budget(
+  policy: String,
+  max_actions: Int,
+  run: fn(connection.Store) -> Nil,
+) -> Nil {
   let dir = make_temp_dir("hub-goal-orchestration-test")
   let assert Ok(store) = connection.open(dir <> "/hub.db")
   let assert Ok(priv) = priv_dir("hub")
@@ -644,14 +688,14 @@ fn with_store(policy: String, run: fn(connection.Store) -> Nil) -> Nil {
     migrate.migrate(store:, migrations_dir: priv <> "/migrations")
   register_node(store)
   register_verbs(store, policy)
-  create_goal(store)
+  create_goal(store, max_actions)
   run(store)
   let assert Ok(_) = connection.close(store)
   remove_recursive(dir)
 }
 
-fn create_goal(store: connection.Store) -> Nil {
-  let limits = types.BudgetLimits(..playbook.default_limits(), max_actions: 50)
+fn create_goal(store: connection.Store, max_actions: Int) -> Nil {
+  let limits = types.BudgetLimits(..playbook.default_limits(), max_actions:)
   let manifest =
     cbor.encode(
       cbor.Map([

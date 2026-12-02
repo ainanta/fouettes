@@ -114,9 +114,7 @@ impl CgroupObservation {
     /// Side effects: invokes the non-interactive privilege broker; no Executor output is captured or logged.
     /// 副作用：调用非交互权限代理；不捕获或记录 Executor 输出。
     pub(crate) async fn cleanup(&self, config: &SandboxConfig) -> Result<(), String> {
-        if !self.path.exists() {
-            return Ok(());
-        }
+        // NOTE: the root helper owns existence checks; an unprivileged exists() hides EACCES and skips cleanup. 是否存在由 root helper 判断；非特权 exists() 会把 EACCES 隐藏为不存在并跳过清理。
         let status = tokio::process::Command::from(self.cleanup_command(config))
             .status()
             .await
@@ -132,9 +130,7 @@ impl CgroupObservation {
     /// WARN: this is a blocking last-resort Drop path; normal shutdown must use `cleanup`.
     /// 这是 Drop 最后防线中的阻塞路径；正常关闭必须使用 cleanup。
     pub(crate) fn cleanup_blocking(&self, config: &SandboxConfig) -> Result<(), String> {
-        if !self.path.exists() {
-            return Ok(());
-        }
+        // NOTE: the root helper owns existence checks here as well; never preflight with Agent privileges. 这里同样由 root helper 判断路径；绝不以 Agent 权限预检。
         let status = self
             .cleanup_command(config)
             .status()

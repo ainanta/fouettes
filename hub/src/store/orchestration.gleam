@@ -406,7 +406,10 @@ fn append_work(
     )
     |> result.map_error(journal.TargetLocked),
   )
-  use _version <- result.try(journal.append_in_transaction(store, entry))
+  use _version <- result.try(case role {
+    Compensation -> journal.append_compensation_in_transaction(store, entry)
+    Action | Probe -> journal.append_in_transaction(store, entry)
+  })
   use sequence <- result.try(
     next_sequence(store, entry.intent.goal_id)
     |> result.map_error(journal.SqlError),

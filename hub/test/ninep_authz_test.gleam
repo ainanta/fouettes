@@ -3,6 +3,7 @@
 
 import authz/identity
 import gleam/bit_array
+import gleam/dynamic/decode
 import gleam/list
 import gleam/option.{None}
 import gleam/string
@@ -10,6 +11,7 @@ import namespace/projection
 import ninep/connection
 import ninep/wire
 import reviewer_fixtures
+import sqlight
 import store/connection as store_connection
 import store/migrate
 import store/registry
@@ -33,14 +35,34 @@ pub fn walk_when_development_requests_hidden_or_missing_path_returns_enoent_test
         walk(tag: 3, fid: 1, new_fid: 2, names: ["node"]),
       )
     assert hidden.response == wire.ErrorReply(tag: 3, errno: 2)
+    let hidden_config =
+      connection.handle_request(
+        hidden.state,
+        walk(tag: 8, fid: 1, new_fid: 2, names: ["config"]),
+      )
+    assert hidden_config.response == wire.ErrorReply(tag: 8, errno: 2)
 
     let missing =
       connection.handle_request(
-        hidden.state,
+        hidden_config.state,
         walk(tag: 4, fid: 1, new_fid: 2, names: ["missing"]),
       )
     assert missing.response == wire.ErrorReply(tag: 4, errno: 2)
     assert connection.fid_count(missing.state) == 1
+    let assert Ok([3]) =
+      sqlight.query(
+        "SELECT COUNT(*) FROM audit WHERE action = 'namespace.access_rejected'",
+        on: store_connection.connection(store),
+        with: [],
+        expecting: decode.at([0], decode.int),
+      )
+    let assert Ok(["test-fingerprint"]) =
+      sqlight.query(
+        "SELECT DISTINCT actor FROM audit WHERE action = 'namespace.access_rejected'",
+        on: store_connection.connection(store),
+        with: [],
+        expecting: decode.at([0], decode.string),
+      )
 
     let operations = attached_state(store, identity.Operations)
     let visible =
@@ -49,6 +71,18 @@ pub fn walk_when_development_requests_hidden_or_missing_path_returns_enoent_test
         walk(tag: 5, fid: 1, new_fid: 2, names: ["node"]),
       )
     let assert wire.WalkReply(tag: 5, qids: [_]) = visible.response
+    let config =
+      connection.handle_request(
+        visible.state,
+        walk(tag: 6, fid: 1, new_fid: 3, names: ["config"]),
+      )
+    let stated =
+      connection.handle_request(
+        config.state,
+        wire.Getattr(tag: 7, fid: 3, request_mask: 0x7FF),
+      )
+    let assert wire.GetattrReply(tag: 7, mode: 2_147_484_096, ..) =
+      stated.response
     Nil
   })
 }
@@ -77,7 +111,7 @@ pub fn readdir_when_development_reads_root_filters_before_pagination_test() {
     assert list.map(decode_directory_entries(operation_data), fn(entry) {
         entry.0
       })
-      == ["goal", "intent", "node", "svc", "sys"]
+      == ["config", "goal", "intent", "node", "svc", "sys"]
   })
 }
 

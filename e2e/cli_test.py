@@ -399,7 +399,7 @@ class CliCommandTest(unittest.TestCase):
                     ),
                 )
                 connection.execute(
-                    "INSERT INTO goal_budget_reservations VALUES (?, ?, 'in_flight', NULL)",
+                    "INSERT INTO goal_budget_reservations (intent_id, goal_id, settlement, settled_at) VALUES (?, ?, 'in_flight', NULL)",
                     (identifier, GOAL_ID),
                 )
 

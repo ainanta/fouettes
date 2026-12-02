@@ -113,6 +113,7 @@ class E2EEnvironment:
         self._goal_sequence = 0
         self._closed = False
         self._disposed = False
+        self._agent_paused = False
         self._issue_certificates()
         self._seed_sample_web_baseline()
         self._create_empty_data_service()
@@ -164,7 +165,12 @@ class E2EEnvironment:
             timeout=120,
         )
 
-    def start_hub(self) -> None:
+    def start_hub(
+        self,
+        *,
+        configure_playbook: bool = True,
+        playbook_path: Path | None = None,
+    ) -> None:
         """Start a real Hub on kernel-assigned loopback ports and await both listeners.
         在内核分配的回环端口启动真实 Hub 并等待两个监听器。
         Errors: any early process exit fails even when its status is zero.
@@ -179,7 +185,6 @@ class E2EEnvironment:
                 "FOUETTES_HUB_9P_PORT": "0",
                 "FOUETTES_HUB_INTENT_PORT": "0",
                 "FOUETTES_HUB_DB_PATH": str(self.hub_database_path),
-                "FOUETTES_HUB_PLAYBOOK_PATH": str(ROOT / "examples" / "playbook.json"),
                 "FOUETTES_HUB_TLS_CA_CERT": str(self.pki_dir / "ca-cert.pem"),
                 "FOUETTES_HUB_TLS_SERVER_CERT": str(
                     self.pki_dir / "localhost-cert.pem"
@@ -188,6 +193,11 @@ class E2EEnvironment:
                 "FOUETTES_HUB_TLS_REVOCATIONS": str(self.pki_dir / "revoked.txt"),
             }
         )
+        selected_playbook = playbook_path
+        if selected_playbook is None and configure_playbook:
+            selected_playbook = ROOT / "examples" / "playbook.json"
+        if selected_playbook is not None:
+            environment["FOUETTES_HUB_PLAYBOOK_PATH"] = str(selected_playbook)
         self.hub_process = self._start_process(
             "hub", ["gleam", "run"], ROOT / "hub", environment
         )
@@ -204,7 +214,12 @@ class E2EEnvironment:
             time.sleep(0.05)
         raise HarnessError(f"Hub listeners did not start:\n{self.log_summary()}")
 
-    def start_agent(self) -> list[dict[str, object]]:
+    def start_agent(
+        self,
+        *,
+        invoke_delay_ms: int = 0,
+        executor_max_restarts: int = 0,
+    ) -> list[dict[str, object]]:
         """Start a demoted real Agent and its sandboxed Gleam Executor.
         启动降权真实 Agent 及其沙箱化 Gleam Executor。
         Returns: the six verb rows observed through `fouettes verbs list --json`.
@@ -215,6 +230,10 @@ class E2EEnvironment:
 
         if self.agent_process is not None:
             raise HarnessError("Agent is already started")
+        if invoke_delay_ms < 0 or executor_max_restarts < 0:
+            raise HarnessError(
+                "Executor delays and restart budgets must be nonnegative"
+            )
         if self.intent_port is None:
             raise HarnessError("Hub must start before Agent")
         if os.geteuid() != 0:
@@ -253,24 +272,41 @@ class E2EEnvironment:
         executor_program = ROOT / "executors" / "gleam-ref" / "fouettes_gleam_ref"
         if not executor_program.is_file():
             raise HarnessError("Gleam Executor escript has not been exported")
+        tool_dir = self.root / "executor-tools"
+        tool_dir.mkdir(mode=0o755)
+        staged_program = tool_dir / "fouettes_gleam_ref"
+        staged_runtime = tool_dir / "sample_runtime.py"
+        staged_server = tool_dir / "web_server.py"
+        for source, destination in (
+            (executor_program, staged_program),
+            (ROOT / "examples" / "sample_runtime.py", staged_runtime),
+            (ROOT / "examples" / "web_server.py", staged_server),
+        ):
+            shutil.copyfile(source, destination)
+        staged_program.chmod(0o755)
+        staged_runtime.chmod(0o644)
+        staged_server.chmod(0o644)
         verb_list = ",".join(SAMPLE_VERBS)
+        executor_args = [
+            "--executor",
+            EXECUTOR_NAME,
+            "--verbs",
+            verb_list,
+            "--sample-root",
+            str(sample_root),
+            "--sample-runtime",
+            str(staged_runtime),
+            "--sample-server",
+            str(staged_server),
+            "--health-interval-ms",
+            "50",
+        ]
+        if invoke_delay_ms > 0:
+            executor_args.extend(["--invoke-delay-ms", str(invoke_delay_ms)])
         launch = {
             "name": EXECUTOR_NAME,
-            "program": str(executor_program),
-            "args": [
-                "--executor",
-                EXECUTOR_NAME,
-                "--verbs",
-                verb_list,
-                "--sample-root",
-                str(sample_root),
-                "--sample-runtime",
-                str(ROOT / "examples" / "sample_runtime.py"),
-                "--sample-server",
-                str(ROOT / "examples" / "web_server.py"),
-                "--health-interval-ms",
-                "50",
-            ],
+            "program": str(staged_program),
+            "args": executor_args,
             "verbs": list(SAMPLE_VERBS),
         }
         environment = self._base_environment()
@@ -290,7 +326,7 @@ class E2EEnvironment:
                 "FOUETTES_AGENT_EXECUTOR_HANDSHAKE_TIMEOUT_MS": "10000",
                 "FOUETTES_AGENT_EXECUTOR_HEALTH_TIMEOUT_MS": "2000",
                 "FOUETTES_AGENT_EXECUTOR_TERMINATION_GRACE_MS": "100",
-                "FOUETTES_AGENT_EXECUTOR_MAX_RESTARTS": "0",
+                "FOUETTES_AGENT_EXECUTOR_MAX_RESTARTS": str(executor_max_restarts),
                 "FOUETTES_AGENT_LEASE_TTL_MS": "5000",
                 "FOUETTES_AGENT_LEASE_RENEW_MS": "1000",
                 "FOUETTES_AGENT_RECONNECT_INITIAL_MS": "50",
@@ -376,6 +412,32 @@ class E2EEnvironment:
             f"sample Web service did not become healthy:\n{self.log_summary()}"
         )
 
+    def write_playbook(self, action_count: int) -> Path:
+        """Create one server-local deterministic plan with repeatable sample actions.
+        为服务端本地计划生成可重复的确定性示例动作。
+        """
+
+        if action_count <= 0:
+            raise HarnessError("budget playbook requires at least one action")
+        source = json.loads((ROOT / "examples" / "playbook.json").read_text())
+        action = source["plans"][0]["actions"][0]
+        path = self.root / "budget-playbook.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "plans": [
+                        {
+                            "goal": "deploy",
+                            "service": self.node_name,
+                            "actions": [action] * action_count,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        return path
+
     def run_cli(
         self,
         *arguments: str,
@@ -430,8 +492,10 @@ class E2EEnvironment:
     def submit_goal(
         self,
         goal_kind: str = "deploy",
-        probe_duration: str = "1s",
+        probe_duration: str | None = "1s",
         deadline: str = "10m",
+        budget: dict[str, int | str] | None = None,
+        certificate: str = "operations",
     ) -> str:
         """Submit one real M0 manifest through the human CLI.
         通过人员 CLI 提交一个真实 M0 manifest。
@@ -440,15 +504,31 @@ class E2EEnvironment:
         """
         self._goal_sequence += 1
         manifest = self.root / f"goal-{self._goal_sequence}.yaml"
+        limits: dict[str, int | str] = {"deadline": deadline}
+        if budget is not None:
+            limits.update(budget)
+        encoded_limits = ", ".join(f"{key}: {value}" for key, value in limits.items())
+        success = (
+            "success: []"
+            if probe_duration is None
+            else f"success: [ {{ probe: svc/{self.node_name}.healthy, duration: {probe_duration} }} ]"
+        )
         manifest.write_text(
             f"goal: {goal_kind}\n"
             f"target: {{ svc: {self.node_name}, nodes: {{ selector: {{}} }} }}\n"
-            f"budget: {{ deadline: {deadline} }}\n"
-            f"success: [ {{ probe: svc/{self.node_name}.healthy, duration: {probe_duration} }} ]\n"
+            f"budget: {{ {encoded_limits} }}\n"
+            f"{success}\n"
             "rollback: { scope: failed-stage, approval: human-if-data-written }\n",
             encoding="utf-8",
         )
-        result = self.run_cli("goal", "submit", str(manifest), "--json", timeout=20)
+        result = self.run_cli(
+            "goal",
+            "submit",
+            str(manifest),
+            "--json",
+            certificate=certificate,
+            timeout=20,
+        )
         if result.returncode != 0:
             raise HarnessError(
                 f"Goal submission failed: {result.stdout}{result.stderr}\n{self.log_summary()}"
@@ -509,6 +589,79 @@ class E2EEnvironment:
             f"{self.log_summary()}"
         )
 
+    def wait_for_action_steps(self, goal_id: str, steps: int) -> dict[str, object]:
+        """Wait for a planner step boundary through the public Goal budget report.
+        通过公开 Goal 预算报告等待 planner 步数边界。
+        """
+
+        return self.wait_for_goal_report(
+            goal_id,
+            lambda report: report["budget"]["actions_settled"] >= steps,
+            30,
+        )
+
+    def pause_agent(self) -> None:
+        """Stop only the Agent process so queued Executor work cannot overtake a check.
+        仅暂停 Agent 进程，防止排队 Executor 工作越过检查点。
+        """
+
+        if self.agent_process is None or self._agent_paused:
+            raise HarnessError("Agent is not running and unpaused")
+        os.kill(self.agent_process.process.pid, signal.SIGSTOP)
+        deadline = time.monotonic() + STOP_TIMEOUT_SECONDS
+        stat_path = Path(f"/proc/{self.agent_process.process.pid}/stat")
+        while time.monotonic() < deadline:
+            fields = stat_path.read_bytes().rsplit(b") ", 1)[1].split()
+            if fields[0] in {b"T", b"t"}:
+                self._agent_paused = True
+                return
+            time.sleep(0.01)
+        raise HarnessError("Agent did not enter the stopped state")
+
+    def resume_agent(self) -> None:
+        """Resume a paused Agent and allow already-journalled compensation to finish.
+        恢复已暂停 Agent，使已落 journal 的补偿完成。
+        """
+
+        if self.agent_process is None or not self._agent_paused:
+            return
+        try:
+            os.kill(self.agent_process.process.pid, signal.SIGCONT)
+        except ProcessLookupError:
+            pass
+        self._agent_paused = False
+
+    def request_replan(self, goal_id: str) -> None:
+        """Invoke the Hub-internal planner boundary through the local E2E driver.
+        通过本地 E2E 驱动调用 Hub 内部 planner 边界。
+        """
+
+        command = [
+            shutil.which("escript") or "escript",
+            str(ROOT / "e2e" / "replan_driver.escript"),
+            str(ROOT),
+            str(self.hub_database_path),
+            goal_id,
+        ]
+        try:
+            result = subprocess.run(
+                command,
+                cwd=ROOT,
+                env=self._base_environment(),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise HarnessError("internal replan driver timed out") from error
+        self._append_command_log(
+            command,
+            f"exit={result.returncode}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+        if result.returncode != 0:
+            raise HarnessError(f"internal replan driver failed: {result.stderr}")
+
     def approve_rollback(self, goal_id: str) -> None:
         """Approve exactly the visible pending gate with the operations certificate.
         使用运维证书批准当前可见的待处理闸门。
@@ -548,7 +701,9 @@ class E2EEnvironment:
                 line for line in status.splitlines() if line.startswith("Uid:")
             )
             actual_uid = int(uid_line.split()[1])
-            expected_server = os.fsencode(ROOT / "examples" / "web_server.py")
+            expected_server = os.fsencode(
+                self.root / "executor-tools" / "web_server.py"
+            )
             expected_state = os.fsencode(state_path)
             expected_uid = pwd.getpwnam("fouettes-exec").pw_uid
             if (
@@ -657,6 +812,7 @@ class E2EEnvironment:
         if self._closed:
             return
         self._closed = True
+        self.resume_agent()
         errors: list[str] = []
         groups = {process.group_id for process in self._processes}
         for group_id in groups:

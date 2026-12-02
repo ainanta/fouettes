@@ -46,10 +46,10 @@ pub type EngineError {
 
 /// Summary: admits and records one internal replan using settled actions as steps.
 /// 使用已结算动作作为步数，准入并记录一次内部重规划。
-/// Invariants: cooldown and commit-window violations only reject the request; exhausting
-/// max-replans also fails the goal and emits a compensation-required intervention.
-/// 不变量：cooldown 与 commit-window 违反仅拒绝请求；max-replans 耗尽还会使 Goal 失败，
-/// 并发出需要补偿的干预。
+/// Invariants: every rejected replan fails the goal and emits a compensation-required
+/// intervention; only accepted replans consume max-replans and reset the plan anchor.
+/// 不变量：每类 replan 拒绝都会使 Goal 失败并发出补偿干预；只有被接受的 replan
+/// 才消耗 max-replans 并重置计划锚点。
 pub fn request_replan(
   store: Store,
   goal_id: String,
@@ -87,18 +87,14 @@ pub fn request_replan(
             Ok(ReplanAccepted(step:))
           }
           Error(reason) -> {
-            use _ <- result.try(case reason {
-              budget.BudgetExceeded(dimension) ->
-                intervene_in_transaction(
-                  store,
-                  goal_id,
-                  dimension,
-                  actor,
-                  occurred_at,
-                  changed_at,
-                )
-              _ -> Ok(None)
-            })
+            use _ <- result.try(intervene_in_transaction(
+              store,
+              goal_id,
+              budget.rejection_dimension(reason),
+              actor,
+              occurred_at,
+              changed_at,
+            ))
             Ok(ReplanRejected(reason:))
           }
         }

@@ -68,6 +68,14 @@ pub fn action_budget_when_direct_dispatch_bypasses_pipeline_rejects_overdraft_te
       budget_store.get_reservation(store, intent_id(1))
     assert reservation.settlement == Some(budget.Intervened)
     assert intervention_audit_count(store) == 1
+
+    let assert Ok(Nil) = append_compensation(store, 2)
+    respond(store, intent.ResponseResult(intent_id(2), <<0xa0>>), 103)
+    let compensated = ledger(store).ledger
+    assert compensated.actions_settled == 1
+    assert compensated.compensation_reserved == 0
+    assert compensated.compensation_settled == 1
+    assert budget.has_balanced_actions(compensated)
   })
 }
 
@@ -113,43 +121,54 @@ pub fn terminal_responses_when_replayed_preserve_accounting_balance_test() {
   })
 }
 
-pub fn replan_when_steps_reach_boundaries_enforces_cooldown_window_and_limit_test() {
+pub fn replan_when_max_replans_is_exhausted_fails_goal_test() {
   with_store(fn(store) {
-    goal_fixtures.ensure_with_budget(
-      store,
-      goal_id,
-      limits(
-        max_actions: 5,
-        max_replans: 1,
-        deadline_ms: 1000,
-        cooldown: 3,
-        window: 5,
-      ),
-    )
+    goal_fixtures.ensure_with_budget(store, goal_id, limits(5, 0, 1000, 0, 0))
+    settle_action(store, 1)
+    let assert Ok(engine.ReplanRejected(budget.BudgetExceeded(budget.MaxReplans))) =
+      request_replan(store, 100)
+    assert replans_used(store) == 0
+    assert intervention_audit_count(store) == 1
+    assert ledger(store).finished_at == None
+    assert budget.has_balanced_actions(ledger(store).ledger)
+  })
+}
+
+pub fn replan_when_cooldown_is_not_met_fails_goal_test() {
+  with_store(fn(store) {
+    goal_fixtures.ensure_with_budget(store, goal_id, limits(5, 1, 1000, 3, 0))
     settle_action(store, 1)
     settle_action(store, 2)
     let assert Ok(engine.ReplanRejected(budget.CooldownViolated(1))) =
-      request_replan(store, 102)
+      request_replan(store, 100)
     assert replans_used(store) == 0
-
-    settle_action(store, 3)
-    let assert Ok(engine.ReplanRejected(budget.CommitWindowViolated(2))) =
-      request_replan(store, 103)
-    assert replans_used(store) == 0
-
-    settle_action(store, 4)
-    let assert Ok(engine.ReplanRejected(budget.CommitWindowViolated(1))) =
-      request_replan(store, 104)
-    assert replans_used(store) == 0
-
-    settle_action(store, 5)
-    let assert Ok(engine.ReplanAccepted(5)) = request_replan(store, 105)
-    assert replans_used(store) == 1
-    let assert Ok(engine.ReplanRejected(budget.BudgetExceeded(budget.MaxReplans))) =
-      request_replan(store, 106)
-    assert replans_used(store) == 1
     assert intervention_audit_count(store) == 1
-    assert ledger(store).finished_at == None
+    assert budget.has_balanced_actions(ledger(store).ledger)
+  })
+}
+
+pub fn replan_when_commit_window_is_not_met_fails_goal_test() {
+  with_store(fn(store) {
+    goal_fixtures.ensure_with_budget(store, goal_id, limits(5, 1, 1000, 2, 3))
+    settle_action(store, 1)
+    settle_action(store, 2)
+    let assert Ok(engine.ReplanRejected(budget.CommitWindowViolated(1))) =
+      request_replan(store, 100)
+    assert replans_used(store) == 0
+    assert intervention_audit_count(store) == 1
+    assert budget.has_balanced_actions(ledger(store).ledger)
+  })
+}
+
+pub fn replan_when_cooldown_and_commit_window_are_met_is_accepted_test() {
+  with_store(fn(store) {
+    goal_fixtures.ensure_with_budget(store, goal_id, limits(5, 1, 1000, 3, 3))
+    settle_action(store, 1)
+    settle_action(store, 2)
+    settle_action(store, 3)
+    let assert Ok(engine.ReplanAccepted(3)) = request_replan(store, 100)
+    assert replans_used(store) == 1
+    assert intervention_audit_count(store) == 0
     assert budget.has_balanced_actions(ledger(store).ledger)
   })
 }
@@ -348,6 +367,51 @@ fn append_at(
       occurred_at: "2026-11-20T00:00:00.000Z",
     ),
   )
+}
+
+fn append_compensation(
+  store: connection.Store,
+  identifier: Int,
+) -> Result(Nil, journal.JournalError) {
+  let work_order =
+    intent.Intent(
+      intent_id: intent_id(identifier),
+      goal_id:,
+      fencing_token: 1,
+      idempotency_key: "compensation-key-" <> int.to_string(identifier),
+      idempotent: True,
+      touches_data: False,
+      verb: "svc.start",
+      target: "/svc/web",
+      args: <<0xa0>>,
+      deadline: 1000,
+      saga: intent.Saga(step: 0, compensation: ["svc.stop"]),
+    )
+  let conn = connection.connection(store)
+  let assert Ok(Nil) = sqlight.exec("BEGIN IMMEDIATE", on: conn)
+  let result =
+    journal.append_compensation_in_transaction(
+      store,
+      journal.Entry(
+        actor: "operations-key",
+        actor_fingerprint: "operations-key",
+        path: "/svc/web/ctl/svc.start",
+        before_image: <<0xa0>>,
+        intent: work_order,
+        accepted_at: 100,
+        occurred_at:,
+      ),
+    )
+  case result {
+    Ok(_) -> {
+      let assert Ok(Nil) = sqlight.exec("COMMIT", on: conn)
+      Ok(Nil)
+    }
+    Error(error) -> {
+      let _ = sqlight.exec("ROLLBACK", on: conn)
+      Error(error)
+    }
+  }
 }
 
 fn settle_action(store: connection.Store, identifier: Int) -> Nil {

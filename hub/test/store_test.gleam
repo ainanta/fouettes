@@ -1,8 +1,11 @@
 import gleam/dynamic/decode.{type Decoder}
+import gleam/int
 import gleam/list
 import gleam/option.{type Option, None}
 import gleam/string
+import goal_fixtures
 import qid
+import simplifile
 import sqlight
 import store/audit
 import store/connection.{type Store}
@@ -110,7 +113,7 @@ pub fn migrate_when_run_twice_applies_each_file_once_test() {
       with: [],
       expecting: text_decoder(),
     )
-  assert list.length(rows) == 16
+  assert list.length(rows) == 17
   assert list.all(rows, fn(checksum) { string.byte_size(checksum) == 64 })
 
   let assert Ok(tables) =
@@ -139,6 +142,80 @@ pub fn migrate_when_run_twice_applies_each_file_once_test() {
       "intent_responses_reject_update",
     ]
 
+  let assert Ok(_) = connection.close(store)
+  remove_recursive(dir)
+}
+
+pub fn migrate_when_standalone_continuation_exists_splits_its_budget_test() {
+  let #(store, dir) = fresh_store()
+  let mdir = dir <> "/migrations"
+  let assert Ok(_) = copy_files(migrations_dir(), mdir)
+  let assert Ok(_) = delete_file(mdir <> "/0017_compensation_budget.sql")
+  let assert Ok(_) = migrate.migrate(store:, migrations_dir: mdir)
+  let goal_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+  goal_fixtures.ensure(store, goal_id)
+  list.each([1, 2], fn(identifier) {
+    let intent_id = <<identifier, 0:120>>
+    let assert Ok(_) =
+      sqlight.query(
+        "INSERT INTO twrite_journal VALUES (?, ?, 'operations-key', '/svc/web/ctl/snapshot-replace', X'a0', X'a0', 0)",
+        on: connection.connection(store),
+        with: [
+          sqlight.blob(intent_id),
+          sqlight.text("standalone-" <> int.to_string(identifier)),
+        ],
+        expecting: decode.success(Nil),
+      )
+    let assert Ok(_) =
+      sqlight.query(
+        "INSERT INTO goal_budget_reservations VALUES (?, ?, 'result', 1)",
+        on: connection.connection(store),
+        with: [sqlight.blob(intent_id), sqlight.text(goal_id)],
+        expecting: decode.success(Nil),
+      )
+  })
+  let assert Ok(_) =
+    sqlight.exec(
+      "UPDATE goal_budgets SET actions_settled = 2 WHERE goal_id = '"
+        <> goal_id
+        <> "'",
+      on: connection.connection(store),
+    )
+  let assert Ok(_) =
+    sqlight.query(
+      "INSERT INTO goal_approvals VALUES (?, ?, ?, 'completed', 1000, 1)",
+      on: connection.connection(store),
+      with: [
+        sqlight.text(goal_id),
+        sqlight.blob(<<1, 0:120>>),
+        sqlight.blob(<<2, 0:120>>),
+      ],
+      expecting: decode.success(Nil),
+    )
+  let assert Ok(source) =
+    simplifile.read(migrations_dir() <> "/0017_compensation_budget.sql")
+  let assert Ok(_) = write_file(mdir <> "/0017_compensation_budget.sql", source)
+
+  let assert Ok(_) = migrate.migrate(store:, migrations_dir: mdir)
+  let assert Ok([#(1, 0, 1)]) =
+    sqlight.query(
+      "SELECT actions_settled, actions_reserved, compensation_settled FROM goal_budgets WHERE goal_id = ?",
+      on: connection.connection(store),
+      with: [sqlight.text(goal_id)],
+      expecting: {
+        use actions <- decode.subfield([0], decode.int)
+        use reserved <- decode.subfield([1], decode.int)
+        use compensation <- decode.subfield([2], decode.int)
+        decode.success(#(actions, reserved, compensation))
+      },
+    )
+  let assert Ok(["action", "compensation"]) =
+    sqlight.query(
+      "SELECT kind FROM goal_budget_reservations ORDER BY intent_id",
+      on: connection.connection(store),
+      with: [],
+      expecting: decode.at([0], decode.string),
+    )
   let assert Ok(_) = connection.close(store)
   remove_recursive(dir)
 }
@@ -207,7 +284,7 @@ pub fn migrate_when_older_version_appears_late_rejects_regression_test() {
       "CREATE TABLE late_arrival (id INTEGER);\n",
     )
   let result = migrate.migrate(store:, migrations_dir: mdir)
-  assert result == Error(migrate.VersionRegression(version: 0, max_applied: 16))
+  assert result == Error(migrate.VersionRegression(version: 0, max_applied: 17))
 
   let assert Ok(_) = connection.close(store)
   remove_recursive(dir)
@@ -219,7 +296,7 @@ pub fn migrate_when_file_has_bad_sql_rolls_back_atomically_test() {
   let assert Ok(_) = copy_files(migrations_dir(), mdir)
   let assert Ok(_) =
     write_file(
-      mdir <> "/0017_bad.sql",
+      mdir <> "/0018_bad.sql",
       "CREATE TABLE half_applied (id INTEGER);\nTHIS IS NOT SQL;\n",
     )
 
@@ -233,7 +310,7 @@ pub fn migrate_when_file_has_bad_sql_rolls_back_atomically_test() {
       with: [],
       expecting: int_decoder(),
     )
-  assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+  assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
 
   let assert Ok(tables) =
     sqlight.query(

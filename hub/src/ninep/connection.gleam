@@ -3,6 +3,7 @@
 
 import authz/identity
 import authz/mode
+import authz/rejection
 import authz/view
 import cbor
 import gleam/bit_array
@@ -12,6 +13,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
 import goal/approval as goal_approval
+import goal/runtime as goal_runtime
 import goal/submission
 import namespace/projection
 import ninep/wire
@@ -373,7 +375,17 @@ fn walk_names(
           let path = child_path(current.path, name)
           case view.authorize(current.visibility, path, view.Walk) {
             Error(error) ->
-              reply(state, wire.ErrorReply(tag:, errno: authz_errno(error)))
+              reject_view(
+                state,
+                tag,
+                path,
+                case goal_approval.goal_id_from_path(path) {
+                  Some(_) -> qid.File
+                  None -> qid.Directory
+                },
+                "walk",
+                error,
+              )
             Ok(Nil) ->
               case
                 projection.resolve_from(
@@ -405,6 +417,30 @@ fn walk_names(
   }
 }
 
+fn reject_view(
+  state: State,
+  tag: Int,
+  path: String,
+  kind: qid.QidType,
+  operation: String,
+  error: view.AuthError,
+) -> Outcome {
+  case
+    rejection.record(
+      state.store,
+      state.identity,
+      path,
+      kind,
+      operation,
+      error,
+      goal_runtime.occurred_at(),
+    )
+  {
+    Ok(Nil) -> reply(state, wire.ErrorReply(tag:, errno: authz_errno(error)))
+    Error(_) -> reply(state, wire.ErrorReply(tag:, errno: e_io))
+  }
+}
+
 fn walk_error(
   state: State,
   tag: Int,
@@ -429,7 +465,14 @@ fn handle_read(
     Ok(fid_entry) ->
       case view.authorize(fid_entry.visibility, fid_entry.path, view.Read) {
         Error(error) ->
-          reply(state, wire.ErrorReply(tag:, errno: authz_errno(error)))
+          reject_view(
+            state,
+            tag,
+            fid_entry.path,
+            qid.qid_type(fid_entry.qid),
+            "read",
+            error,
+          )
         Ok(Nil) -> {
           let count = int.min(requested_count, state.msize - 11)
           case
@@ -559,7 +602,14 @@ fn handle_getattr(
     Ok(entry) ->
       case view.authorize(entry.visibility, entry.path, view.Stat) {
         Error(error) ->
-          reply(state, wire.ErrorReply(tag:, errno: authz_errno(error)))
+          reject_view(
+            state,
+            tag,
+            entry.path,
+            qid.qid_type(entry.qid),
+            "stat",
+            error,
+          )
         Ok(Nil) ->
           case
             projection.resolve_from(

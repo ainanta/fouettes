@@ -54,7 +54,8 @@ fn goal_show_when_goal_is_cold_and_namespace_empty_renders_complete_chain() {
         "Spec:",
         "Terminal result:",
         "Budget:",
-        "actions: consumed=4 settled=4 in_flight=0 max=8",
+        "actions: consumed=2 settled=2 in_flight=0 max=8",
+        "compensation: consumed=2 settled=2 in_flight=0 max=8",
         "Locks:",
         "state: released",
         "Approval gate:",
@@ -89,8 +90,10 @@ fn goal_show_when_goal_is_cold_and_namespace_empty_renders_complete_chain() {
     assert_eq!(report["spec"]["goal"], "deploy");
     assert_eq!(report["spec"]["target"]["svc"], "web");
     assert_eq!(report["result"]["state"], "failed-rolled-back");
-    assert_eq!(report["budget"]["actions_consumed"], 4);
-    assert_eq!(report["budget"]["actions_settled"], 4);
+    assert_eq!(report["budget"]["actions_consumed"], 2);
+    assert_eq!(report["budget"]["actions_settled"], 2);
+    assert_eq!(report["budget"]["compensation_consumed"], 2);
+    assert_eq!(report["budget"]["compensation_settled"], 2);
     assert_eq!(report["locks"]["target"]["service"], "web");
     assert_eq!(report["locks"]["state"], "released");
     assert_eq!(
@@ -222,7 +225,7 @@ fn seed_complete_cold_goal() -> (TempDir, PathBuf, [String; 4]) {
         .expect("insert finished Goal");
     connection
         .execute(
-            "INSERT INTO goal_budgets (goal_id, max_actions, max_replans, deadline_ms, deadline_at, replan_cooldown, plan_commit_window, actions_reserved, actions_settled, replans_used, last_replan_step, plan_started_step) VALUES (?1, 8, 2, 600000, 600000, 3, 5, 0, 4, 0, 0, 0)",
+            "INSERT INTO goal_budgets (goal_id, max_actions, max_replans, deadline_ms, deadline_at, replan_cooldown, plan_commit_window, actions_reserved, actions_settled, compensation_reserved, compensation_settled, replans_used, last_replan_step, plan_started_step) VALUES (?1, 8, 2, 600000, 600000, 3, 5, 0, 2, 0, 2, 0, 0, 0)",
             [GOAL_ID],
         )
         .expect("insert budget");
@@ -312,16 +315,16 @@ fn seed_complete_cold_goal() -> (TempDir, PathBuf, [String; 4]) {
         None,
         50,
     );
-    for (work_order, settlement, settled_at) in [
-        (&action, "result", 10),
-        (&probe, "failure", 20),
-        (&rollback, "failure", 30),
-        (&continuation, "result", 50),
+    for (work_order, settlement, settled_at, kind) in [
+        (&action, "result", 10, "action"),
+        (&probe, "failure", 20, "action"),
+        (&rollback, "failure", 30, "compensation"),
+        (&continuation, "result", 50, "compensation"),
     ] {
         connection
             .execute(
-                "INSERT INTO goal_budget_reservations (intent_id, goal_id, settlement, settled_at) VALUES (?1, ?2, ?3, ?4)",
-                params![work_order.intent_id.as_bytes().as_slice(), GOAL_ID, settlement, settled_at],
+                "INSERT INTO goal_budget_reservations (intent_id, goal_id, kind, settlement, settled_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![work_order.intent_id.as_bytes().as_slice(), GOAL_ID, kind, settlement, settled_at],
             )
             .expect("insert reservation");
     }

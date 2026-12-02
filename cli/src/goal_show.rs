@@ -106,6 +106,9 @@ struct BudgetReport {
     actions_reserved: i64,
     actions_settled: i64,
     actions_consumed: i64,
+    compensation_reserved: i64,
+    compensation_settled: i64,
+    compensation_consumed: i64,
     replans_used: i64,
     last_replan_step: i64,
     plan_started_step: i64,
@@ -343,11 +346,13 @@ fn load_goal(connection: &Connection, goal_id: &str) -> Result<RawGoal, ShowErro
 fn load_budget(connection: &Connection, goal_id: &str) -> Result<Option<BudgetReport>, ShowError> {
     let budget = connection
         .query_row(
-            "SELECT max_actions, max_replans, deadline_ms, deadline_at, compensation_deadline_at, replan_cooldown, plan_commit_window, actions_reserved, actions_settled, replans_used, last_replan_step, plan_started_step FROM goal_budgets WHERE goal_id = ?1",
+            "SELECT max_actions, max_replans, deadline_ms, deadline_at, compensation_deadline_at, replan_cooldown, plan_commit_window, actions_reserved, actions_settled, compensation_reserved, compensation_settled, replans_used, last_replan_step, plan_started_step FROM goal_budgets WHERE goal_id = ?1",
             [goal_id],
             |row| {
                 let actions_reserved: i64 = row.get(7)?;
                 let actions_settled: i64 = row.get(8)?;
+                let compensation_reserved: i64 = row.get(9)?;
+                let compensation_settled: i64 = row.get(10)?;
                 Ok(BudgetReport {
                     max_actions: row.get(0)?,
                     max_replans: row.get(1)?,
@@ -359,9 +364,13 @@ fn load_budget(connection: &Connection, goal_id: &str) -> Result<Option<BudgetRe
                     actions_reserved,
                     actions_settled,
                     actions_consumed: actions_reserved.saturating_add(actions_settled),
-                    replans_used: row.get(9)?,
-                    last_replan_step: row.get(10)?,
-                    plan_started_step: row.get(11)?,
+                    compensation_reserved,
+                    compensation_settled,
+                    compensation_consumed: compensation_reserved
+                        .saturating_add(compensation_settled),
+                    replans_used: row.get(11)?,
+                    last_replan_step: row.get(12)?,
+                    plan_started_step: row.get(13)?,
                 })
             },
         )
@@ -660,10 +669,14 @@ fn render_budget(output: &mut String, budget: Option<&BudgetReport>) {
     output.push_str("Budget:\n");
     match budget {
         Some(budget) => output.push_str(&format!(
-            "  actions: consumed={} settled={} in_flight={} max={}\n  replans: used={} max={} last_step={} plan_started_step={}\n  deadline_at: {}\n  deadline_ms: {}\n  replan_cooldown: {}\n  plan_commit_window: {}\n",
+            "  actions: consumed={} settled={} in_flight={} max={}\n  compensation: consumed={} settled={} in_flight={} max={}\n  replans: used={} max={} last_step={} plan_started_step={}\n  deadline_at: {}\n  deadline_ms: {}\n  replan_cooldown: {}\n  plan_commit_window: {}\n",
             budget.actions_consumed,
             budget.actions_settled,
             budget.actions_reserved,
+            budget.max_actions,
+            budget.compensation_consumed,
+            budget.compensation_settled,
+            budget.compensation_reserved,
             budget.max_actions,
             budget.replans_used,
             budget.max_replans,

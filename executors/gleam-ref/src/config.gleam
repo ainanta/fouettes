@@ -17,6 +17,8 @@ const default_health_interval_ms = 500
 
 const default_reload_interval_ms = 200
 
+const max_invoke_delay_ms = 10_000
+
 /// Summary: executor implementation version reported during registration.
 /// register 握手上报的 executor 实现版本。
 pub const executor_version = "1.0.0"
@@ -30,6 +32,7 @@ pub type Config {
     hot_reload_directory: Option(String),
     health_interval_ms: Int,
     reload_interval_ms: Int,
+    invoke_delay_ms: Int,
     sample_root: Option(String),
     sample_runtime: Option(String),
     sample_server: Option(String),
@@ -48,6 +51,7 @@ pub fn parse(arguments: List(String)) -> Result(Config, String) {
       hot_reload_directory: None,
       health_interval_ms: default_health_interval_ms,
       reload_interval_ms: default_reload_interval_ms,
+      invoke_delay_ms: 0,
       sample_root: None,
       sample_runtime: None,
       sample_server: None,
@@ -135,7 +139,19 @@ fn parse_flags(
       use parsed <- result.try(positive_duration(value))
       parse_flags(rest, Config(..config, reload_interval_ms: parsed))
     }
+    ["--invoke-delay-ms", value, ..rest] -> {
+      use parsed <- result.try(nonnegative_duration(value))
+      parse_flags(rest, Config(..config, invoke_delay_ms: parsed))
+    }
     [flag, ..] -> Error("unknown or incomplete executor argument: " <> flag)
+  }
+}
+
+fn nonnegative_duration(value: String) -> Result(Int, String) {
+  case int.parse(value) {
+    Ok(duration) if duration >= 0 && duration <= max_invoke_delay_ms ->
+      Ok(duration)
+    _ -> Error("invoke delay must be within 0..10000 milliseconds")
   }
 }
 

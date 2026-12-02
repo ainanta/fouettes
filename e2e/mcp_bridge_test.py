@@ -338,7 +338,7 @@ class McpBridgeTest(unittest.TestCase):
 
         root = self.mcp.tool("walk", {"path": "/"})
         names = [entry["name"] for entry in root["structuredContent"]["entries"]]
-        self.assertEqual(names, ["goal", "intent", "node", "svc", "sys"])
+        self.assertEqual(names, ["config", "goal", "intent", "node", "svc", "sys"])
         verbs = self.mcp.tool("walk", {"path": f"/svc/{NODE_NAME}/ctl"})
         self.assertEqual(verbs["_meta"]["ttlMs"], 30_000)
         self.assertEqual(
@@ -637,7 +637,7 @@ class McpBridgeTest(unittest.TestCase):
                 ),
             )
             connection.execute(
-                "INSERT INTO goal_budget_reservations VALUES (?, ?, 'in_flight', NULL)",
+                "INSERT INTO goal_budget_reservations (intent_id, goal_id, settlement, settled_at) VALUES (?, ?, 'in_flight', NULL)",
                 (ORIGINAL_INTENT_ID, GOAL_ID),
             )
             connection.execute(
@@ -653,7 +653,7 @@ class McpBridgeTest(unittest.TestCase):
                 ),
             )
             connection.execute(
-                "INSERT INTO goal_budget_reservations VALUES (?, ?, 'in_flight', NULL)",
+                "INSERT INTO goal_budget_reservations (intent_id, goal_id, settlement, settled_at) VALUES (?, ?, 'in_flight', NULL)",
                 (SIBLING_INTENT_ID, GOAL_ID),
             )
 
