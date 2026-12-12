@@ -55,6 +55,7 @@ class ManagedProcess:
     name: str
     process: subprocess.Popen[bytes]
     log_path: Path
+    is_expected_exit: bool = False
 
     @property
     def group_id(self) -> int:
@@ -103,6 +104,7 @@ class E2EEnvironment:
         self.database_path = self.sample_root / "db.sqlite3"
         self.hub_database_path = self.hub_dir / "hub.db"
         self.agent_journal_path = self.agent_dir / "agent.db"
+        self.executor_invocation_path = self.sample_root / "executor-invocations.log"
         self.hub_process: ManagedProcess | None = None
         self.agent_process: ManagedProcess | None = None
         self.web_process: ManagedProcess | None = None
@@ -219,6 +221,7 @@ class E2EEnvironment:
         *,
         invoke_delay_ms: int = 0,
         executor_max_restarts: int = 0,
+        crash_after: str | None = None,
     ) -> list[dict[str, object]]:
         """Start a demoted real Agent and its sandboxed Gleam Executor.
         启动降权真实 Agent 及其沙箱化 Gleam Executor。
@@ -234,6 +237,14 @@ class E2EEnvironment:
             raise HarnessError(
                 "Executor delays and restart budgets must be nonnegative"
             )
+        if crash_after is not None and crash_after not in {
+            "received",
+            "before-image",
+            "executed",
+            "result",
+            "uncertain",
+        }:
+            raise HarnessError("unknown Agent crash point")
         if self.intent_port is None:
             raise HarnessError("Hub must start before Agent")
         if os.geteuid() != 0:
@@ -251,7 +262,7 @@ class E2EEnvironment:
                 "setpriv and sudo are required for demoted Agent startup"
             )
         agent_pki = self.agent_dir / "pki"
-        agent_pki.mkdir(mode=0o700)
+        agent_pki.mkdir(mode=0o700, exist_ok=True)
         for name in (
             "ca-cert.pem",
             f"{self.node_name}-cert.pem",
@@ -273,19 +284,35 @@ class E2EEnvironment:
         if not executor_program.is_file():
             raise HarnessError("Gleam Executor escript has not been exported")
         tool_dir = self.root / "executor-tools"
-        tool_dir.mkdir(mode=0o755)
+        tool_dir.mkdir(mode=0o755, exist_ok=True)
         staged_program = tool_dir / "fouettes_gleam_ref"
         staged_runtime = tool_dir / "sample_runtime.py"
         staged_server = tool_dir / "web_server.py"
         for source, destination in (
             (executor_program, staged_program),
-            (ROOT / "examples" / "sample_runtime.py", staged_runtime),
             (ROOT / "examples" / "web_server.py", staged_server),
         ):
             shutil.copyfile(source, destination)
         staged_program.chmod(0o755)
-        staged_runtime.chmod(0o644)
         staged_server.chmod(0o644)
+        runtime_source = (ROOT / "examples" / "sample_runtime.py").read_text(
+            encoding="utf-8"
+        )
+        counting = (
+            "import sys\n"
+            f"with open({str(self.executor_invocation_path)!r}, 'a', "
+            "encoding='utf-8') as stream:\n"
+            "    stream.write((sys.argv[1] if len(sys.argv) > 1 else '') + '\\n')\n"
+        )
+        staged_runtime.write_text(counting + runtime_source, encoding="utf-8")
+        staged_runtime.chmod(0o644)
+        self.executor_invocation_path.touch(mode=0o600, exist_ok=True)
+        os.chown(
+            self.executor_invocation_path,
+            executor_account.pw_uid,
+            executor_group.gr_gid,
+        )
+        self.executor_invocation_path.chmod(0o600)
         verb_list = ",".join(SAMPLE_VERBS)
         executor_args = [
             "--executor",
@@ -340,20 +367,35 @@ class E2EEnvironment:
                 "FOUETTES_AGENT_SANDBOX_SUDO_PATH": sudo,
             }
         )
+        if crash_after is not None:
+            environment["FOUETTES_AGENT_TEST_CRASH_AFTER"] = crash_after
         command = [
             setpriv,
             f"--reuid={account.pw_uid}",
             f"--regid={group.gr_gid}",
             f"--groups={executor_group.gr_gid}",
             "--",
-            str(ROOT / "target" / "debug" / "fouettes-agent"),
+            str(ROOT / "target" / "e2e" / "fouettes-agent"),
         ]
+        agent_log_path = self.log_dir / "agent.log"
+        agent_log_offset = (
+            agent_log_path.stat().st_size if agent_log_path.exists() else 0
+        )
         self.agent_process = self._start_process("agent", command, ROOT, environment)
         deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             self._require_running()
-            agent_log = self._read_log(self.agent_process.log_path)
-            if "agent.executor.registered" in agent_log:
+            agent_log = self._read_log_since(
+                self.agent_process.log_path, agent_log_offset
+            )
+            if all(
+                marker in agent_log
+                for marker in (
+                    "agent.executor.registered",
+                    "agent.journal.recovery.scanned",
+                    "agent.lease.granted",
+                )
+            ):
                 rows = self.wait_for_sample_verbs()
                 self._share_sample_data(account, executor_group)
                 return rows
@@ -366,6 +408,85 @@ class E2EEnvironment:
                 )
             time.sleep(0.05)
         raise HarnessError(f"Gleam Executor did not register:\n{self.log_summary()}")
+
+    def wait_for_agent_crash(self) -> None:
+        """Wait for the injected SIGKILL and exclude only that exit from liveness checks.
+        等待注入的 SIGKILL，并仅将此次退出排除在存活检查之外。
+        Errors: any exit other than SIGKILL fails the crash-injection contract.
+        任何非 SIGKILL 退出均违反崩溃注入契约。
+        """
+
+        managed = self.agent_process
+        if managed is None:
+            raise HarnessError("Agent is not running")
+        try:
+            status = managed.process.wait(timeout=STARTUP_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired as error:
+            raise HarnessError(
+                "Agent did not reach the configured crash point"
+            ) from error
+        if status != -signal.SIGKILL:
+            raise HarnessError(f"Agent exited with status {status}, expected SIGKILL")
+        managed.is_expected_exit = True
+        self.agent_process = None
+
+    def kill_agent(self) -> None:
+        """Kill the current Agent with SIGKILL for an additional cache-only recovery.
+        以 SIGKILL 终止当前 Agent，以额外验证仅读取缓存的恢复。
+        """
+
+        if self.agent_process is None:
+            raise HarnessError("Agent is not running")
+        os.kill(self.agent_process.process.pid, signal.SIGKILL)
+        self.wait_for_agent_crash()
+
+    def restart_agent(self) -> list[dict[str, object]]:
+        """Drain the old sandbox and restart without clearing journal or invocation counts.
+        清理旧沙箱并重启，保留 journal 与调用计数。
+        """
+
+        if self.agent_process is not None or not self.agent_journal_path.is_file():
+            raise HarnessError("Agent cannot be restarted in its current state")
+        self._cleanup_executor_cgroup()
+        return self.start_agent()
+
+    def execution_count(self, command: str) -> int:
+        """Return the number of started wrapper entries for one fixed runtime command.
+        返回一个固定 runtime 命令已写入包装器启动日志的次数。
+        """
+
+        try:
+            invocations = self.executor_invocation_path.read_text(
+                encoding="utf-8"
+            ).splitlines()
+        except FileNotFoundError:
+            return 0
+        return invocations.count(command)
+
+    def agent_journal_entry(self, idempotency_key: str) -> dict[str, object]:
+        """Read one Agent-local durable row without inspecting the Hub store.
+        读取一条 Agent 本地持久行，不检查 Hub 内部存储。
+        """
+
+        connection = sqlite3.connect(
+            f"{self.agent_journal_path.as_uri()}?mode=ro", uri=True, timeout=5
+        )
+        try:
+            row = connection.execute(
+                "SELECT state, before_image, result, uncertain_reason FROM journal "
+                "WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+        finally:
+            connection.close()
+        if row is None:
+            raise HarnessError("Agent journal entry is missing")
+        return {
+            "state": row[0],
+            "before_image": row[1],
+            "result": row[2],
+            "uncertain_reason": row[3],
+        }
 
     def start_sample_web(self) -> int:
         """Start the real sample HTTP service on port zero and await its health response.
@@ -948,7 +1069,7 @@ class E2EEnvironment:
 
     def _prepare_snapshot_tree(self, account, group) -> None:
         snapshots = self.quarantine_root / "snapshots"
-        snapshots.mkdir(mode=0o700)
+        snapshots.mkdir(mode=0o700, exist_ok=True)
         os.chown(snapshots, account.pw_uid, group.gr_gid)
         snapshots.chmod(0o700)
 
@@ -1043,7 +1164,7 @@ class E2EEnvironment:
     def _require_running(self) -> None:
         for managed in self._processes:
             status = managed.process.poll()
-            if status is not None:
+            if status is not None and not managed.is_expected_exit:
                 raise HarnessError(
                     f"{managed.name} exited early with status {status}:\n{self.log_summary()}"
                 )
@@ -1059,6 +1180,15 @@ class E2EEnvironment:
                 size = source.tell()
                 source.seek(max(0, size - LOG_TAIL_BYTES))
                 data = source.read()
+            return data.decode("utf-8", errors="replace")
+        except FileNotFoundError:
+            return ""
+
+    def _read_log_since(self, path: Path, offset: int) -> str:
+        try:
+            with path.open("rb") as source:
+                source.seek(offset)
+                data = source.read(LOG_TAIL_BYTES)
             return data.decode("utf-8", errors="replace")
         except FileNotFoundError:
             return ""

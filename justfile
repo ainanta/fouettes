@@ -11,14 +11,14 @@ fmt:
     cd hub && gleam format --check src test
     cd executors/gleam-ref && gleam format --check src test
     cd sdks/python-executor && ruff format --check .
-    ruff format --check e2e/harness.py e2e/conftest.py e2e/test_harness.py e2e/exit_criterion_1_test.py e2e/exit_criterion_3_test.py e2e/exit_criterion_5_test.py e2e/ninep_view.py
+    ruff format --check e2e/harness.py e2e/conftest.py e2e/test_harness.py e2e/exit_criterion_1_test.py e2e/exit_criterion_3_test.py e2e/exit_criterion_5_test.py e2e/exit_criterion_6_test.py e2e/ninep_view.py
 
 lint:
     cargo clippy --workspace -- -D warnings
     cd hub && gleam check
     cd executors/gleam-ref && gleam check
     cd sdks/python-executor && ruff check .
-    ruff check e2e/harness.py e2e/conftest.py e2e/test_harness.py e2e/exit_criterion_1_test.py e2e/exit_criterion_3_test.py e2e/exit_criterion_5_test.py e2e/ninep_view.py
+    ruff check e2e/harness.py e2e/conftest.py e2e/test_harness.py e2e/exit_criterion_1_test.py e2e/exit_criterion_3_test.py e2e/exit_criterion_5_test.py e2e/exit_criterion_6_test.py e2e/ninep_view.py
     scripts/check-key-material.sh
     scripts/check-builtins.sh
 
@@ -30,9 +30,12 @@ test:
 
 build:
     cargo build --release
+    scripts/check-crash-injection.sh target/release/fouettes-agent
 
 e2e:
     cargo build -p fouettes -p fouettes-agent -p fouettes-pki -p fouettes-mcp-bridge
+    cargo build -p fouettes-agent --profile e2e --features crash-injection
+    scripts/check-crash-injection.sh target/debug/fouettes-agent target/e2e/fouettes-agent
     cd executors/gleam-ref && gleam export escript
     e2e/run.sh
 

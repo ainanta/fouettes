@@ -9,6 +9,7 @@ from pathlib import Path
 
 NO_FID = 0xFFFFFFFF
 MSIZE = 65_540
+MAX_READ_BYTES = 1_048_576
 
 
 def u16(value):
@@ -100,6 +101,30 @@ class NinePView:
         if response[0] != 111:
             return response
         return self._call(118, u32(fid) + u64(0) + u32(len(data)) + data)
+
+    def read(self, path):
+        """Read one regular file with bounded 9P reads until EOF.
+        以有界 9P 读取一个普通文件直至 EOF。
+        Errors: rejects non-files and content larger than one MiB.
+        拒绝非普通文件及超过 1 MiB 的内容。
+        """
+
+        fid, response = self.walk(path)
+        if response[0] != 111:
+            raise ValueError(f"cannot read 9P path: {path}")
+        chunks = []
+        offset = 0
+        while True:
+            response = self._call(
+                116, u32(fid) + u64(offset) + u32(60_000), expected=117
+            )
+            chunk = response[7:]
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+            offset += len(chunk)
+            if offset > MAX_READ_BYTES:
+                raise ValueError("9P file exceeds the one-MiB read bound")
 
     def root_names(self):
         """Read the root directory in one bounded readdir operation.
