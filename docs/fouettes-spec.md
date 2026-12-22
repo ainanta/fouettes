@@ -90,7 +90,7 @@ intent = {
 
 树是三个来源的投影：静态骨架（常量）、身份层注册表（节点/租约 → 目录存在性）、动词注册表（ctl 文件存在性）。
 
-**readdir = SQL**：`Tread /svc/` 即 `nodes JOIN leases`；`Tread .../ctl/` 即 `verbs WHERE node_class = ?`。注册表即改即生效，不存在缓存一致性问题——因为没有缓存层。唯一例外是 `/sys/last-accepted` 的连接本地受理回执：它不包含目录或执行状态缓存，只关联同一顺序连接上最近一次成功 `Twrite`，每次写入先清空，失败保持为空，重新协商亦重置。
+**readdir = SQL**：`Tread /svc/` 即 `nodes JOIN leases`；`Tread .../ctl/` 即 `verbs WHERE node_class = ?`。注册表即改即生效，不存在缓存一致性问题——因为没有缓存层。仅有的连接本地例外是 `/sys/last-accepted` 与 `/sys/last-rejection`：前者只关联同一顺序连接上最近一次成功 `Twrite`；后者在 Goal 提交被结构化拒绝时保存封闭确定性 CBOR map `code / field / reason / reserved_until`，无拒绝时为 CBOR null。9P2000.L 的 `Rlerror` 仍只返回 errno，CLI 在同一连接读取该诊断并渲染非机密原因。每次 `Twrite` 先清空两种回执，重新协商亦重置；拒绝诊断不复制 manifest 原文、密钥材料或内部错误。
 
 `/intent/<32位小写hex>/status|events` 是独立 ctl Intent 的只读生命周期投影，事实源仍为 `twrite_journal`、`intent_responses` 与 audit。status 至少包含 `intent_id / goal_id / state / result / reason / received_at`；state 为 `accepted / result / failure / uncertain / rejected`。events 由受理、首条准入拒收与可选终态按序重建，后续不同 reason 的拒收仍可追加 audit，但不得替换已发布事件；终态后的迟到拒收直接忽略，且不改变账务、审计或事件。已有字节前缀不随后续响应变化。准入拒收追加 `intent.rejected` 审计但不写终态响应表；若之后出现合法终态，终态优先。Goal 继续使用原有 `/goal/<id>/status|events`，两种投影均不得缓存。
 
@@ -182,11 +182,11 @@ rollback: { scope: failed-stage, approval: human-if-data-written }  # 默认人�
 | `budget` 五件套 | ✅ 启用 | cooldown / commit-window 单位为步；playbook 定默认，goal 只准收窄 |
 | `success.probe` | ✅ 启用 | 探活是服务作者职责 |
 | `rollback` | ✅ 启用 | M0 单节点，`scope` 仅 `failed-stage` 合法；`approval` 默认人工闸门 |
-| `strategy.canary` | ❌ 预留 | 出现即 Rerror，错误体注明 `reserved until M1` |
+| `strategy.canary` | ❌ 预留 | 出现即 `Rlerror`，同连接诊断注明 `reserved until M1` |
 | `abort.probe-fail-rate` | ⚠️ 半启用 | 百分比写法预留——无 canary 批次则无“批次失败率”。M0 语义 = 任一 probe 失败即触发回滚策略 |
 | `delivery` | ⚠️ 半启用 | 仅 `immediate` 合法；`queue(ttl)` 报错 |
 
-**为什么报错而不忽略**：静默忽略会让 AI 误以为 canary 生效、实际执行全量——造成策略漂移；更糟的是 `/goal/<id>/spec` 中存在 canary 而执行链为全量，审计链失真。报错与全局设计一致：AI 执行端不会收到非法 goal；Rerror body 注明预留版本，模型 replan 时自然避开，明确的错误信号优于静默忽略。
+**为什么报错而不忽略**：静默忽略会让 AI 误以为 canary 生效、实际执行全量——造成策略漂移；更糟的是 `/goal/<id>/spec` 中存在 canary 而执行链为全量，审计链失真。报错与全局设计一致：AI 执行端不会收到非法 goal；`Rlerror` 返回稳定 errno，同连接 `/sys/last-rejection` 的结构化诊断注明预留版本，模型 replan 时自然避开，明确的错误信号优于静默忽略。
 
 **预留字段是承诺字段**：schema 保留这些字段，对服务作者意味着格式定稿，无需猜测 M1 的格式；对 engine 意味着 M1 的切换成本是“从拒绝表删除一行”，而非修改格式；对 AI 意味着读取 `spec` 时看到完整定义，配合提交报错形成“知道存在、知道现在不可用”的精确认知——这是命名空间自描述设计哲学的延伸。
 

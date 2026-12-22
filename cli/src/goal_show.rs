@@ -71,6 +71,9 @@ impl From<serde_json::Error> for ShowError {
     }
 }
 
+// NOTE: report coverage is bidirectionally anchored with e2e/exit_criterion_2_test.py;
+// every added or removed report field requires a matching explicit assertion there.
+// 报告覆盖与 e2e/exit_criterion_2_test.py 双向锚定；每增删一个报告字段都须同步更新其中的显式断言。
 #[derive(Debug, Serialize)]
 /// Summary: complete structured report shared by human and JSON renderers.
 /// 人类与 JSON 渲染器共用的完整结构化报告。

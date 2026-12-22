@@ -17,6 +17,7 @@ use crate::ninep::{ConnectConfig, NinePClient, NinePError};
 const MAX_MANIFEST_BYTES: usize = 65_536;
 const MAX_VERB_LIST_ENTRIES: usize = 4_096;
 const SUBMISSION_PATH: &str = "/goal/new";
+const REJECTION_PATH: &str = "/sys/last-rejection";
 
 /// Summary: one successful command in both human and machine-readable forms.
 /// 同时具有人类与机读表示的一次成功命令。
@@ -187,7 +188,13 @@ pub fn show_verb(
 pub fn submit_goal(config: &CliConfig, manifest: &Path) -> Result<RemoteOutput, RemoteError> {
     let body = read_manifest(manifest)?;
     let mut client = connect(config)?;
-    let accepted = client.write(SUBMISSION_PATH, &body)?;
+    let accepted = match client.write(SUBMISSION_PATH, &body) {
+        Ok(accepted) => accepted,
+        Err(NinePError::Server(errno)) => {
+            return Err(read_submission_rejection(&mut client, errno));
+        }
+        Err(error) => return Err(error.into()),
+    };
     let receipt = read_receipt(&mut client).map_err(|error| {
         RemoteError::failure(
             "acceptance_receipt_unavailable",
@@ -378,6 +385,65 @@ fn read_receipt(client: &mut NinePClient) -> Result<Receipt, RemoteError> {
         intent_id,
         path,
     })
+}
+
+#[derive(Debug)]
+struct RejectionReceipt {
+    code: String,
+    reason: String,
+}
+
+fn read_submission_rejection(client: &mut NinePClient, errno: u32) -> RemoteError {
+    // NOTE: rejection details are connection-local; any receipt failure preserves
+    // the original Rlerror rather than borrowing another request's diagnostics.
+    // 拒绝详情限定在当前连接；回执读取失败保留原 Rlerror，不借用其他请求的诊断。
+    match client.read(REJECTION_PATH) {
+        Ok(bytes) => match decode_rejection_receipt(&bytes) {
+            Ok(Some(rejection)) => {
+                RemoteError::failure(rejection_error_code(&rejection.code), rejection.reason)
+            }
+            Ok(None) | Err(_) => NinePError::Server(errno).into(),
+        },
+        Err(_) => NinePError::Server(errno).into(),
+    }
+}
+
+fn decode_rejection_receipt(bytes: &[u8]) -> Result<Option<RejectionReceipt>, RemoteError> {
+    if bytes == [0xf6] {
+        return Ok(None);
+    }
+    let mut fields = decode_named_map(bytes, "submission rejection")?;
+    require_exact_fields(
+        &fields,
+        &["code", "field", "reason", "reserved_until"],
+        "submission rejection",
+    )?;
+    let code = match fields.remove("code") {
+        Some(CborValue::Text(value)) => value,
+        _ => return Err(invalid_field("submission rejection.code")),
+    };
+    match fields.remove("field") {
+        Some(CborValue::Text(_)) => {}
+        _ => return Err(invalid_field("submission rejection.field")),
+    }
+    let reason = match fields.remove("reason") {
+        Some(CborValue::Text(value)) => value,
+        _ => return Err(invalid_field("submission rejection.reason")),
+    };
+    match fields.remove("reserved_until") {
+        Some(CborValue::Text(_) | CborValue::Null) => {}
+        _ => return Err(invalid_field("submission rejection.reserved_until")),
+    }
+    Ok(Some(RejectionReceipt { code, reason }))
+}
+
+fn rejection_error_code(code: &str) -> &'static str {
+    match code {
+        "reserved_strategy_canary" => "reserved_strategy_canary",
+        "reserved_delivery_queue" => "reserved_delivery_queue",
+        "reserved_abort_probe_fail_rate" => "reserved_abort_probe_fail_rate",
+        _ => "hub_rejected",
+    }
 }
 
 fn receipt_json(receipt: &Receipt, accepted_bytes: usize) -> JsonValue {
@@ -583,6 +649,44 @@ mod tests {
 
     fn text_entry(name: &str, value: CborValue) -> (CborValue, CborValue) {
         (CborValue::Text(name.to_owned()), value)
+    }
+
+    #[test]
+    fn rejection_receipt_when_reserved_field_is_present_returns_safe_reason() {
+        let encoded = fouettes_proto::encode(&CborValue::Map(vec![
+            text_entry(
+                "code",
+                CborValue::Text("reserved_strategy_canary".to_owned()),
+            ),
+            text_entry("field", CborValue::Text("strategy.canary".to_owned())),
+            text_entry(
+                "reason",
+                CborValue::Text("strategy.canary is reserved until M1".to_owned()),
+            ),
+            text_entry("reserved_until", CborValue::Text("M1".to_owned())),
+        ]));
+        let receipt = decode_rejection_receipt(&encoded)
+            .expect("valid rejection")
+            .expect("present rejection");
+        assert_eq!(receipt.code, "reserved_strategy_canary");
+        assert_eq!(receipt.reason, "strategy.canary is reserved until M1");
+        assert_eq!(
+            rejection_error_code(&receipt.code),
+            "reserved_strategy_canary"
+        );
+    }
+
+    #[test]
+    fn rejection_receipt_when_empty_or_unknown_field_is_present_rejects_safely() {
+        assert!(matches!(decode_rejection_receipt(&[0xf6]), Ok(None)));
+        let encoded = fouettes_proto::encode(&CborValue::Map(vec![
+            text_entry("code", CborValue::Text("reserved".to_owned())),
+            text_entry("field", CborValue::Text("strategy.canary".to_owned())),
+            text_entry("reason", CborValue::Text("reserved until M1".to_owned())),
+            text_entry("reserved_until", CborValue::Text("M1".to_owned())),
+            text_entry("internal", CborValue::Text("hidden".to_owned())),
+        ]));
+        assert!(decode_rejection_receipt(&encoded).is_err());
     }
 
     #[test]

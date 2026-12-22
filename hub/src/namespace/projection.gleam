@@ -161,6 +161,7 @@ fn resolve_canonical(
     "/goal/new" -> file(store, path, <<>>)
     "/sys/status" -> file(store, path, <<"ok\n">>)
     "/sys/last-accepted" -> file(store, path, empty_acceptance_receipt())
+    "/sys/last-rejection" -> file(store, path, cbor.encode(cbor.Null))
     _ -> resolve_service_path(store, path, services, now)
   }
 }
@@ -290,7 +291,13 @@ fn list_children(
       )
     "/goal" -> goal_children(store, path, services, now)
     "/sys" ->
-      static_children(store, path, ["last-accepted", "status"], services, now)
+      static_children(
+        store,
+        path,
+        ["last-accepted", "last-rejection", "status"],
+        services,
+        now,
+      )
     "/config" -> static_children(store, path, [], services, now)
     "/intent" -> intent_children(store, path)
     "/node" | "/svc" -> identity_children(store, path, services)

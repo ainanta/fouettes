@@ -126,19 +126,37 @@ class NinePView:
             if offset > MAX_READ_BYTES:
                 raise ValueError("9P file exceeds the one-MiB read bound")
 
-    def root_names(self):
-        """Read the root directory in one bounded readdir operation.
-        通过一次有界 readdir 读取根目录。
+    def directory_names(self, path):
+        """Read every directory page in stable server order.
+        按服务端稳定顺序读取目录的全部分页。
+        Errors: rejects non-directories and truncated directory entries.
+        拒绝非目录及截断的目录项。
         """
 
-        response = self._call(116, u32(1) + u64(0) + u32(4096), expected=117)
-        data = response[7:]
+        fid, response = self.walk(path)
+        if response[0] != 111:
+            raise ValueError(f"cannot read 9P directory: {path}")
         names = []
-        while data:
-            name_length = struct.unpack("<H", data[22:24])[0]
-            names.append(data[24 : 24 + name_length].decode("utf-8"))
-            data = data[24 + name_length :]
-        return names
+        offset = 0
+        while True:
+            response = self._call(116, u32(fid) + u64(offset) + u32(4096), expected=117)
+            data = response[7:]
+            if not data:
+                return names
+            while data:
+                if len(data) < 24:
+                    raise ValueError("truncated 9P directory entry")
+                next_offset = struct.unpack("<Q", data[13:21])[0]
+                name_length = struct.unpack("<H", data[22:24])[0]
+                entry_size = 24 + name_length
+                if len(data) < entry_size:
+                    raise ValueError("truncated 9P directory name")
+                names.append(data[24:entry_size].decode("utf-8"))
+                offset = next_offset
+                data = data[entry_size:]
+
+    def root_names(self):
+        return self.directory_names("/")
 
     @staticmethod
     def error_number(response):

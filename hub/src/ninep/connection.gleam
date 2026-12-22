@@ -13,6 +13,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
 import goal/approval as goal_approval
+import goal/rejection as goal_rejection
 import goal/runtime as goal_runtime
 import goal/submission
 import namespace/projection
@@ -80,6 +81,7 @@ pub opaque type State {
     negotiated: Bool,
     msize: Int,
     last_accepted: Option(LastAccepted),
+    last_rejection: Option(goal_rejection.Rejection),
   )
 }
 
@@ -148,6 +150,7 @@ pub fn new_state_with_dependencies(
     negotiated: False,
     msize: wire.max_msize,
     last_accepted: None,
+    last_rejection: None,
   )
 }
 
@@ -238,6 +241,7 @@ fn handle_version(state: State, request: wire.Request) -> Outcome {
                   negotiated: True,
                   msize: negotiated,
                   last_accepted: None,
+                  last_rejection: None,
                 ),
                 response: wire.VersionReply(
                   tag:,
@@ -493,6 +497,8 @@ fn handle_read(
                   let content = case entry.path {
                     "/sys/last-accepted" ->
                       encode_last_accepted(state.last_accepted)
+                    "/sys/last-rejection" ->
+                      encode_last_rejection(state.last_rejection)
                     _ -> entry.content
                   }
                   reply(
@@ -636,6 +642,10 @@ fn handle_getattr(
                       bit_array.byte_size(encode_last_accepted(
                         state.last_accepted,
                       ))
+                    "/sys/last-rejection" ->
+                      bit_array.byte_size(encode_last_rejection(
+                        state.last_rejection,
+                      ))
                     _ -> projection.size(current)
                   },
                 ),
@@ -652,7 +662,7 @@ fn handle_write(
   offset: Int,
   data: BitArray,
 ) -> Outcome {
-  let state = State(..state, last_accepted: None)
+  let state = State(..state, last_accepted: None, last_rejection: None)
   case dict.get(state.fids, fid) {
     Error(Nil) -> reply(state, wire.ErrorReply(tag:, errno: e_badf))
     Ok(entry) ->
@@ -687,11 +697,17 @@ fn handle_write(
                     wire.WriteReply(tag:, count: accepted.body_size),
                   )
                 }
-                Error(error) ->
+                Error(error) -> {
+                  let state = case error {
+                    submission.Rejected(rejection:) ->
+                      State(..state, last_rejection: Some(rejection))
+                    _ -> state
+                  }
                   reply(
                     state,
                     wire.ErrorReply(tag:, errno: submission_errno(error)),
                   )
+                }
               }
             }
             _ -> {
@@ -762,6 +778,15 @@ fn encode_last_accepted(last_accepted: Option(LastAccepted)) -> BitArray {
           #(cbor.Text("path"), cbor.Null),
         ]),
       )
+  }
+}
+
+fn encode_last_rejection(
+  last_rejection: Option(goal_rejection.Rejection),
+) -> BitArray {
+  case last_rejection {
+    Some(rejection) -> cbor.encode(goal_rejection.to_value(rejection))
+    None -> cbor.encode(cbor.Null)
   }
 }
 

@@ -77,7 +77,7 @@ pub fn last_accepted_when_writes_succeed_or_fail_is_fresh_and_connection_local_t
     let assert Ok(sys_children) =
       projection.read_directory(store:, path: "/sys")
     assert list.map(sys_children, fn(child) { child.name })
-      == ["last-accepted", "status"]
+      == ["last-accepted", "last-rejection", "status"]
     let _ = cleared
     let _ = other_unchanged
     Nil

@@ -5,7 +5,7 @@ set -eu
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 report=$(mktemp)
 trap 'rm -f "$report"' EXIT HUP INT TERM
-python3 -m pytest -q --junitxml="$report" "$repo_root/e2e/test_harness.py" "$repo_root/e2e/exit_criterion_1_test.py" "$repo_root/e2e/exit_criterion_3_test.py" "$repo_root/e2e/exit_criterion_5_test.py" "$repo_root/e2e/exit_criterion_6_test.py"
+python3 -m pytest -q --junitxml="$report" "$repo_root/e2e/test_harness.py" "$repo_root/e2e/exit_criterion_1_test.py" "$repo_root/e2e/exit_criterion_2_test.py" "$repo_root/e2e/exit_criterion_3_test.py" "$repo_root/e2e/exit_criterion_5_test.py" "$repo_root/e2e/exit_criterion_6_test.py" "$repo_root/e2e/exit_criterion_7_test.py"
 if test "${FOUETTES_E2E_REQUIRE_SANDBOX:-0}" = 1; then
     python3 -I -c 'import sys
 import xml.etree.ElementTree as ET

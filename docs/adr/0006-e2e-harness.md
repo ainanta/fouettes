@@ -24,6 +24,10 @@ Hub、Agent、直接启动的 Web 服务各自使用独立进程组，输出持�
 - 负面：新增固定 pytest 开发依赖；真实拓扑自检需要特权 Linux 编排器、系统测试账户与固定 sudoers 规则，普通本地运行会明确跳过该自检。
 - 放弃：Rust 进程库、共享静态 PKI、直接 SQL 观测、FakeNode 代替 Agent、为 Executor 提供无沙箱启动方式。它们分别增加重复实现、共享状态、内部 API 耦合或破坏强制安全边界。
 
+## 补充：出口标准 2 与 7 的受限 SQL 例外
+
+出口标准 2 的冷 Goal 构造无法经公共写路径完成，出口标准 7 的拒绝没有已分配 Goal id 可供 `goal show` 查询。仅为这两项验收允许测试专用 SQL：将已完成 Goal 的 `finished_at` 调整为八天前，以及只读核对 `/goal/new` 的 `goal.rejected` 审计与空 `goals` 表。其余执行与渲染观测仍必须经 CLI/9P；不得把该例外扩展为普通运行状态查询或生产测试旁路。
+
 ## 参考
 
 - `docs/fouettes-spec.md` §2、§5.4、§9

@@ -300,10 +300,13 @@ pub fn qid_when_version_advances_is_consistent_across_operations_test() {
     let entries = decode_dirents(read_data(listed))
     let assert Ok(receipt_qid) =
       qid.from_path("/sys/last-accepted", qid.File, 0)
+    let assert Ok(rejection_qid) =
+      qid.from_path("/sys/last-rejection", qid.File, 0)
     let assert Ok(status_qid) = qid.from_path("/sys/status", qid.File, 1)
     assert list.map(entries, fn(entry) { #(entry.0, entry.1, entry.2) })
       == [
         #("last-accepted", qid.path(receipt_qid), 0),
+        #("last-rejection", qid.path(rejection_qid), 0),
         #("status", qid.path(status_qid), 1),
       ]
 

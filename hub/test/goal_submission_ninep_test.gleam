@@ -33,6 +33,20 @@ pub fn goal_write_when_canary_is_submitted_returns_einval_and_audits_test() {
 
     assert written.response == wire.ErrorReply(tag: 13, errno: 22)
     assert goal_count(store) == 0
+    let #(rejected, receipt, receipt_size) = read_rejection(written.state, 20)
+    assert receipt_size == bit_array.byte_size(receipt)
+    let assert Ok(cbor.Map(receipt_fields)) = cbor.decode(receipt)
+    assert list.key_find(receipt_fields, cbor.Text("code"))
+      == Ok(cbor.Text("reserved_strategy_canary"))
+    assert list.key_find(receipt_fields, cbor.Text("field"))
+      == Ok(cbor.Text("strategy.canary"))
+    assert list.key_find(receipt_fields, cbor.Text("reason"))
+      == Ok(cbor.Text("strategy.canary is reserved until M1"))
+    assert list.key_find(receipt_fields, cbor.Text("reserved_until"))
+      == Ok(cbor.Text("M1"))
+    let other = attached_state(store)
+    let #(_other, other_receipt, _) = read_rejection(other, 30)
+    assert cbor.decode(other_receipt) == Ok(cbor.Null)
     let assert Ok(rows) =
       sqlight.query(
         "SELECT actor, detail FROM audit WHERE action = 'goal.rejected'",
@@ -50,6 +64,11 @@ pub fn goal_write_when_canary_is_submitted_returns_einval_and_audits_test() {
       list.key_find(rejection, cbor.Text("reason"))
     assert code == "reserved_strategy_canary"
     assert string.contains(reason, "reserved until M1")
+    let accepted =
+      write_goal(rejected.state, 40, manifest_with("delivery: immediate\n"))
+    let assert wire.WriteReply(tag: 43, ..) = accepted.response
+    let #(_cleared, cleared_receipt, _) = read_rejection(accepted.state, 50)
+    assert cbor.decode(cleared_receipt) == Ok(cbor.Null)
   })
 }
 
@@ -86,24 +105,52 @@ fn write_goal(
   let walked =
     connection.handle_request(
       state,
-      wire.Walk(tag:, fid: 1, new_fid: 2, names: ["goal", "new"]),
+      wire.Walk(tag:, fid: 1, new_fid: tag + 100, names: ["goal", "new"]),
     )
   let assert wire.WalkReply(tag:, qids: [_, _]) = walked.response
   let stated =
     connection.handle_request(
       walked.state,
-      wire.Getattr(tag: tag + 1, fid: 2, request_mask: 0x7FF),
+      wire.Getattr(tag: tag + 1, fid: tag + 100, request_mask: 0x7FF),
     )
   let assert wire.GetattrReply(mode: 128, ..) = stated.response
   connection.handle_request(
     stated.state,
     wire.Write(
       tag: tag + 3,
-      fid: 2,
+      fid: tag + 100,
       offset: 0,
       data: bit_array.from_string(source),
     ),
   )
+}
+
+fn read_rejection(
+  state: connection.State,
+  tag: Int,
+) -> #(connection.Outcome, BitArray, Int) {
+  let walked =
+    connection.handle_request(
+      state,
+      wire.Walk(tag:, fid: 1, new_fid: tag + 100, names: [
+        "sys",
+        "last-rejection",
+      ]),
+    )
+  let assert wire.WalkReply(tag:, qids: [_, _]) = walked.response
+  let stated =
+    connection.handle_request(
+      walked.state,
+      wire.Getattr(tag: tag + 1, fid: tag + 100, request_mask: 0x7FF),
+    )
+  let assert wire.GetattrReply(size:, ..) = stated.response
+  let read =
+    connection.handle_request(
+      stated.state,
+      wire.Read(tag: tag + 2, fid: tag + 100, offset: 0, count: 65_536),
+    )
+  let assert wire.ReadReply(data:, ..) = read.response
+  #(read, data, size)
 }
 
 fn attached_state(store: store_connection.Store) -> connection.State {
