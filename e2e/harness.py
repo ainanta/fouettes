@@ -66,6 +66,90 @@ class ManagedProcess:
         return self.process.pid
 
 
+class McpClient:
+    """Drive one managed newline-delimited MCP stdio process synchronously.
+    同步驱动一个受管的换行分隔 MCP stdio 进程。
+    """
+
+    def __init__(self, managed: ManagedProcess) -> None:
+        self._managed = managed
+        self._next_id = 1
+
+    def call(self, method: str, params: dict | None = None) -> dict:
+        """Return one successful JSON-RPC result or fail with the remote error.
+        返回一个成功的 JSON-RPC result，或携带远端错误失败。
+        """
+
+        response = self.call_raw(method, params)
+        if "error" in response or "result" not in response:
+            raise HarnessError(f"MCP call failed: {method}: {response}")
+        return response["result"]
+
+    def call_raw(self, method: str, params: dict | None = None) -> dict:
+        """Return one complete response, including expected protocol rejections.
+        返回一个完整响应，包括预期中的协议拒绝。
+        """
+
+        process = self._managed.process
+        if process.stdin is None or process.stdout is None:
+            raise HarnessError("MCP process has no interactive pipes")
+        identifier = self._next_id
+        self._next_id += 1
+        request = {
+            "jsonrpc": "2.0",
+            "id": identifier,
+            "method": method,
+            "params": params or {},
+        }
+        try:
+            process.stdin.write(
+                json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
+            )
+            process.stdin.flush()
+            ready, _, _ = select.select([process.stdout], [], [], 10)
+        except (BrokenPipeError, OSError) as error:
+            raise HarnessError(f"MCP transport failed: {method}: {error}") from error
+        if not ready:
+            raise HarnessError(f"MCP call timed out: {method}")
+        line = process.stdout.readline()
+        if not line:
+            raise HarnessError(
+                f"MCP bridge exited during {method} with status {process.poll()}"
+            )
+        try:
+            response = json.loads(line)
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise HarnessError(f"MCP returned invalid JSON: {line!r}") from error
+        if not isinstance(response, dict) or response.get("id") != identifier:
+            raise HarnessError(f"MCP response identifier mismatch: {response}")
+        return response
+
+    def tool(self, name: str, arguments: dict, *, tasks: bool = False) -> dict:
+        """Call one of the four fixed tools and require a successful result.
+        调用四个固定工具之一并要求成功结果。
+        """
+
+        return self.call("tools/call", self._tool_params(name, arguments, tasks))
+
+    def tool_raw(self, name: str, arguments: dict, *, tasks: bool = False) -> dict:
+        """Call one fixed tool while preserving an expected error response.
+        调用一个固定工具，同时保留预期错误响应。
+        """
+
+        return self.call_raw("tools/call", self._tool_params(name, arguments, tasks))
+
+    @staticmethod
+    def _tool_params(name: str, arguments: dict, tasks: bool) -> dict:
+        params = {"name": name, "arguments": arguments}
+        if tasks:
+            params["_meta"] = {
+                "io.modelcontextprotocol/clientCapabilities": {
+                    "extensions": {"io.modelcontextprotocol/tasks": {}}
+                }
+            }
+        return params
+
+
 class E2EEnvironment:
     """Own all state and processes for exactly one process-level test.
     拥有恰好一个进程级测试的全部状态与进程。
@@ -108,6 +192,7 @@ class E2EEnvironment:
         self.hub_process: ManagedProcess | None = None
         self.agent_process: ManagedProcess | None = None
         self.web_process: ManagedProcess | None = None
+        self.mcp_process: ManagedProcess | None = None
         self.ninep_port: int | None = None
         self.intent_port: int | None = None
         self.sample_web_port: int | None = None
@@ -559,6 +644,38 @@ class E2EEnvironment:
         )
         return path
 
+    def start_mcp_bridge(self) -> McpClient:
+        """Start one managed MCP stdio bridge with the operations certificate.
+        使用运维证书启动一个受管 MCP stdio 桥。
+        Returns: a synchronous client whose process shares harness logs and cleanup.
+        返回一个同步客户端，其进程共享 harness 日志与清理。
+        """
+
+        if self.ninep_port is None:
+            raise HarnessError("MCP bridge requires a running Hub")
+        if self.mcp_process is not None:
+            raise HarnessError("MCP bridge is already started")
+        cert, key = self.certificate("operations-key")
+        environment = self._base_environment()
+        environment.update(
+            {
+                "FOUETTES_BRIDGE_HUB_ADDR": f"localhost:{self.ninep_port}",
+                "FOUETTES_BRIDGE_TLS_CA_CERT": str(self.pki_dir / "ca-cert.pem"),
+                "FOUETTES_BRIDGE_TLS_CERT": str(cert),
+                "FOUETTES_BRIDGE_TLS_KEY": str(key),
+                "FOUETTES_BRIDGE_TASK_POLL_INTERVAL_MS": "20",
+                "FOUETTES_BRIDGE_IO_TIMEOUT_MS": "2000",
+            }
+        )
+        self.mcp_process = self._start_process(
+            "mcp-bridge",
+            [str(ROOT / "target" / "debug" / "fouettes-mcp-bridge")],
+            ROOT,
+            environment,
+            interactive=True,
+        )
+        return McpClient(self.mcp_process)
+
     def run_cli(
         self,
         *arguments: str,
@@ -864,13 +981,14 @@ class E2EEnvironment:
             "if result != (0, 0, 0):\n"
             "    raise SystemExit('human write checkpoint failed')\n"
         )
+        # NOTE: use the system interpreter because demotion can make a virtualenv inaccessible. 使用系统解释器，因为降权后可能无法访问虚拟环境。
         command = [
             shutil.which("setpriv") or "setpriv",
             f"--reuid={account.pw_uid}",
             f"--regid={group.gr_gid}",
             "--clear-groups",
             "--",
-            shutil.which("python3") or "python3",
+            shutil.which("python3", path="/usr/bin:/bin") or "python3",
             "-I",
             "-c",
             program,
@@ -953,6 +1071,9 @@ class E2EEnvironment:
                 managed.process.wait(timeout=STOP_TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired:
                 errors.append(f"{managed.name} direct child did not exit")
+            for stream in (managed.process.stdin, managed.process.stdout):
+                if stream is not None:
+                    stream.close()
         if os.geteuid() == 0:
             try:
                 self._cleanup_executor_cgroup()
@@ -1142,6 +1263,8 @@ class E2EEnvironment:
         command: list[str],
         cwd: Path,
         environment: dict[str, str],
+        *,
+        interactive: bool = False,
     ) -> ManagedProcess:
         log_path = self.log_dir / f"{name}.log"
         with log_path.open("ab") as log:
@@ -1151,9 +1274,9 @@ class E2EEnvironment:
                 command,
                 cwd=cwd,
                 env=environment,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
+                stdin=subprocess.PIPE if interactive else subprocess.DEVNULL,
+                stdout=subprocess.PIPE if interactive else log,
+                stderr=log,
                 start_new_session=True,
                 close_fds=True,
             )

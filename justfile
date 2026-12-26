@@ -11,14 +11,14 @@ fmt:
     cd hub && gleam format --check src test
     cd executors/gleam-ref && gleam format --check src test
     cd sdks/python-executor && ruff format --check .
-    ruff format --check e2e/harness.py e2e/conftest.py e2e/test_harness.py e2e/exit_criterion_1_test.py e2e/exit_criterion_2_test.py e2e/exit_criterion_3_test.py e2e/exit_criterion_5_test.py e2e/exit_criterion_6_test.py e2e/exit_criterion_7_test.py e2e/ninep_view.py
+    ruff format --check e2e/harness.py e2e/conftest.py e2e/test_harness.py e2e/exit_criterion_1_test.py e2e/exit_criterion_2_test.py e2e/exit_criterion_3_test.py e2e/exit_criterion_4_test.py e2e/exit_criterion_5_test.py e2e/exit_criterion_6_test.py e2e/exit_criterion_7_test.py e2e/ninep_view.py
 
 lint:
     cargo clippy --workspace -- -D warnings
     cd hub && gleam check
     cd executors/gleam-ref && gleam check
     cd sdks/python-executor && ruff check .
-    ruff check e2e/harness.py e2e/conftest.py e2e/test_harness.py e2e/exit_criterion_1_test.py e2e/exit_criterion_2_test.py e2e/exit_criterion_3_test.py e2e/exit_criterion_5_test.py e2e/exit_criterion_6_test.py e2e/exit_criterion_7_test.py e2e/ninep_view.py
+    ruff check e2e/harness.py e2e/conftest.py e2e/test_harness.py e2e/exit_criterion_1_test.py e2e/exit_criterion_2_test.py e2e/exit_criterion_3_test.py e2e/exit_criterion_4_test.py e2e/exit_criterion_5_test.py e2e/exit_criterion_6_test.py e2e/exit_criterion_7_test.py e2e/ninep_view.py
     scripts/check-key-material.sh
     scripts/check-builtins.sh
 

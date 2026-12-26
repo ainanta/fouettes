@@ -122,4 +122,4 @@ description: 通过 MCP 四工具发现动词、读取公开定义、异步提�
 5. 反复 `tasks/get`，直到 `completed`、`failed` 或需要人工处理的 `input_required`；只有 `completed` 可作为该独立 deploy 动作成功的证据。
 6. 若操作入口是 `/goal/new`，则把回执仅视为 Goal 受理，继续读取 Goal 的实时任务状态，不把独立动作的完成语义套用到整个 Goal。
 
-验证：结构化 deploy 流程由 [`e2e/mcp_bridge_test.py`](../../e2e/mcp_bridge_test.py) `test_02_skill_checklist_deploy_reaches_terminal_result_without_stale_status` 逐步执行；Goal 受理边界由同文件 `test_03_goal_write_returns_durable_goal_handle` 验证。
+验证：结构化 deploy 流程由 [`e2e/exit_criterion_4_test.py`](../../e2e/exit_criterion_4_test.py) `test_mcp_deploy_when_polled_reaches_success_without_stale_status` 逐步执行；Goal 受理边界由 [`e2e/mcp_bridge_test.py`](../../e2e/mcp_bridge_test.py) `test_03_goal_write_returns_durable_goal_handle` 验证。
