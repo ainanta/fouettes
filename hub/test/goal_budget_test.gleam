@@ -76,6 +76,11 @@ pub fn action_budget_when_direct_dispatch_bypasses_pipeline_rejects_overdraft_te
     assert compensated.compensation_reserved == 0
     assert compensated.compensation_settled == 1
     assert budget.has_balanced_actions(compensated)
+    let assert Error(journal.BudgetFailed(budget_store.LimitExceeded(
+      budget.MaxActions,
+    ))) = append_compensation(store, 3)
+    assert count(store, "goal_budget_reservations") == 2
+    assert budget.has_balanced_actions(ledger(store).ledger)
   })
 }
 

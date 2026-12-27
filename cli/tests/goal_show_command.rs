@@ -72,6 +72,8 @@ fn goal_show_when_goal_is_cold_and_namespace_empty_renders_complete_chain() {
         "goal.rollback_approved",
         "goal.lock_reconciled",
         "goal.finished",
+        "qid_type=128 qid_version=1",
+        "verb=null",
         "failed-rolled-back",
     ] {
         assert!(
@@ -103,6 +105,14 @@ fn goal_show_when_goal_is_cold_and_namespace_empty_renders_complete_chain() {
     assert_eq!(report["approval"]["status"], "completed");
     assert_eq!(report["approval"]["original_intent_id"], intent_ids[2]);
     assert_eq!(report["approval"]["continuation_intent_id"], intent_ids[3]);
+
+    let timeline = report["timeline"].as_array().expect("audit timeline");
+    assert_eq!(timeline[0]["qid_type"], 128);
+    assert_eq!(timeline[0]["qid_version"], 1);
+    assert_eq!(timeline[0]["verb"], JsonValue::Null);
+    assert_eq!(timeline[0]["args_hash"], "11".repeat(32));
+    assert_eq!(timeline[0]["result_hash"], JsonValue::Null);
+    assert_eq!(timeline[6]["result_hash"], "22".repeat(32));
 
     let intents = report["intents"].as_array().expect("Intent array");
     assert_eq!(intents.len(), 4);
@@ -502,10 +512,12 @@ fn insert_outcome(
 }
 
 fn insert_audit(connection: &Connection, id: i64, action: &str, actor: &str, detail: Vec<u8>) {
+    let args_hash = (id == 1).then(|| vec![0x11_u8; 32]);
+    let result_hash = (id == 7).then(|| vec![0x22_u8; 32]);
     connection
         .execute(
-            "INSERT INTO audit (id, occurred_at, actor, action, path, qid_path, detail, severity, goal_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'info', ?8)",
-            params![id, format!("2026-11-22T00:00:{id:02}.000Z"), actor, action, format!("/goal/{GOAL_ID}"), id, detail, GOAL_ID],
+            "INSERT INTO audit (id, occurred_at, actor, action, path, qid_path, qid_type, qid_version, args_hash, result_hash, detail, severity, goal_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 128, ?7, ?8, ?9, ?10, 'info', ?11)",
+            params![id, format!("2026-11-22T00:00:{id:02}.000Z"), actor, action, format!("/goal/{GOAL_ID}"), id, id, args_hash, result_hash, detail, GOAL_ID],
         )
         .expect("insert audit");
 }

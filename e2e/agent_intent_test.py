@@ -2,9 +2,11 @@
 真实 Hub 与 Agent 进程通过回环 TCP 和 mTLS 进行测试。
 """
 
+import grp
 import json
 import os
-from pathlib import Path
+import pwd
+import shutil
 import signal
 import socket
 import sqlite3
@@ -13,6 +15,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from pathlib import Path
 
 from ninep_server_test import (
     FIXTURES,
@@ -28,7 +31,6 @@ from ninep_server_test import (
     u32,
     u64,
 )
-
 
 NODE_NAME = "development-key"
 VERB_PATH = f"/svc/{NODE_NAME}/ctl/svc.stop"
@@ -132,25 +134,115 @@ class AgentIntentTest(unittest.TestCase):
         )
         self.hub = None
         self.agent = None
+        self.agent_prefix = []
+        self.agent_certificate_dir = FIXTURES
+        self.cgroup_root = None
+        self.executor_record_path = None
+        if os.geteuid() == 0:
+            self.prepare_demoted_agent()
         self.start_hub()
 
     def tearDown(self):
         self.stop_agent()
         self.stop_hub()
+        self.cleanup_cgroup()
         self.temp_dir.cleanup()
+
+    def prepare_demoted_agent(self):
+        """Give the demoted Agent private state and only the fixed helper policy.
+        为降权 Agent 提供私有状态，并只允许固定 helper 策略。
+        """
+        account = pwd.getpwnam("fouettes-agent")
+        group = grp.getgrnam("fouettes-agent")
+        executor_group = grp.getgrnam("fouettes-exec")
+        setpriv = shutil.which("setpriv")
+        sudo = shutil.which("sudo")
+        if setpriv is None or sudo is None:
+            raise RuntimeError("setpriv and sudo are required for Agent demotion")
+        state = Path(self.temp_dir.name) / "agent-state"
+        Path(self.temp_dir.name).chmod(0o711)
+        work_root = Path(self.temp_dir.name) / "work"
+        quarantine_root = Path(self.temp_dir.name) / "quarantine"
+        for path in (work_root, quarantine_root):
+            path.mkdir(mode=0o755)
+            path.chmod(0o755)
+        self.executor_record_path = work_root / "66616b65" / "invocations.log"
+        certificates = state / "pki"
+        certificates.mkdir(parents=True, mode=0o700)
+        for path in (state, certificates):
+            os.chown(path, account.pw_uid, group.gr_gid)
+            path.chmod(0o700)
+        for name in (
+            "ca-cert.pem",
+            f"{NODE_NAME}-cert.pem",
+            f"{NODE_NAME}-key.pem",
+        ):
+            destination = certificates / name
+            shutil.copyfile(FIXTURES / name, destination)
+            destination.chmod(0o600)
+            os.chown(destination, account.pw_uid, group.gr_gid)
+        self.agent_certificate_dir = certificates
+        self.agent_database_path = state / "agent.db"
+        self.agent_log_path = state / "agent.log"
+        cgroup_suffix = Path(self.temp_dir.name).name.rsplit("-", 1)[-1]
+        self.cgroup_root = (
+            Path("/sys/fs/cgroup") / f"fouettes-agent-intent-{cgroup_suffix}"
+        )
+        self.environment.update(
+            {
+                "FOUETTES_AGENT_JOURNAL_PATH": str(self.agent_database_path),
+                "FOUETTES_AGENT_SANDBOX_CGROUP_ROOT": str(self.cgroup_root),
+                "FOUETTES_AGENT_SANDBOX_WORK_ROOT": str(work_root),
+                "FOUETTES_AGENT_SANDBOX_QUARANTINE_ROOT": str(quarantine_root),
+                "FOUETTES_AGENT_SANDBOX_HELPER_PATH": str(self.agent_binary),
+                "FOUETTES_AGENT_SANDBOX_SUDO_PATH": sudo,
+            }
+        )
+        self.agent_prefix = [
+            setpriv,
+            f"--reuid={account.pw_uid}",
+            f"--regid={group.gr_gid}",
+            f"--groups={executor_group.gr_gid}",
+            "--",
+        ]
+
+    def cleanup_executor(self):
+        if self.cgroup_root is None or not self.cgroup_root.exists():
+            return
+        subprocess.run(
+            [
+                str(self.agent_binary),
+                "--sandbox-cleanup",
+                "--cgroup-root",
+                str(self.cgroup_root),
+                "--executor-name",
+                "66616b65",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    def cleanup_cgroup(self):
+        if self.cgroup_root is None or not self.cgroup_root.exists():
+            return
+        self.cleanup_executor()
+        component = self.cgroup_root / "66616b65"
+        if component.exists():
+            component.rmdir()
+        self.cgroup_root.rmdir()
 
     def start_hub(self):
         environment = self.environment.copy()
-        log = open(self.hub_log_path, "ab")
-        self.hub = subprocess.Popen(
-            ["gleam", "run"],
-            cwd=HUB,
-            env=environment,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        log.close()
+        with self.hub_log_path.open("ab") as log:
+            self.hub = subprocess.Popen(
+                ["gleam", "run"],
+                cwd=HUB,
+                env=environment,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
         self.wait_for(self.hub_is_ready, description="Hub listeners")
 
     def stop_hub(self):
@@ -172,16 +264,28 @@ class AgentIntentTest(unittest.TestCase):
         environment = self.environment.copy()
         executor_launch = {
             "name": "fake",
-            "program": "python3",
-            "args": [str(FAKE_EXECUTOR), executor_mode, "", "fake", "svc.stop"],
+            "program": "/usr/bin/python3",
+            "args": [
+                str(FAKE_EXECUTOR),
+                executor_mode,
+                str(self.executor_record_path or ""),
+                "fake",
+                "svc.stop",
+            ],
             "verbs": ["svc.stop"],
         }
         environment.update(
             {
                 "FOUETTES_AGENT_HUB_ADDR": f"localhost:{self.intent_port}",
-                "FOUETTES_AGENT_TLS_CA_CERT": str(FIXTURES / "ca-cert.pem"),
-                "FOUETTES_AGENT_TLS_CERT": str(FIXTURES / f"{NODE_NAME}-cert.pem"),
-                "FOUETTES_AGENT_TLS_KEY": str(FIXTURES / f"{NODE_NAME}-key.pem"),
+                "FOUETTES_AGENT_TLS_CA_CERT": str(
+                    self.agent_certificate_dir / "ca-cert.pem"
+                ),
+                "FOUETTES_AGENT_TLS_CERT": str(
+                    self.agent_certificate_dir / f"{NODE_NAME}-cert.pem"
+                ),
+                "FOUETTES_AGENT_TLS_KEY": str(
+                    self.agent_certificate_dir / f"{NODE_NAME}-key.pem"
+                ),
                 "FOUETTES_AGENT_LEASE_TTL_MS": str(ttl_ms),
                 "FOUETTES_AGENT_LEASE_RENEW_MS": str(renew_ms),
                 "FOUETTES_AGENT_RECONNECT_INITIAL_MS": "50",
@@ -195,16 +299,15 @@ class AgentIntentTest(unittest.TestCase):
         )
         if crash_after is not None:
             environment["FOUETTES_AGENT_TEST_CRASH_AFTER"] = crash_after
-        log = open(self.agent_log_path, "ab")
-        self.agent = subprocess.Popen(
-            [str(self.agent_binary)],
-            cwd=ROOT,
-            env=environment,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        log.close()
+        with self.agent_log_path.open("ab") as log:
+            self.agent = subprocess.Popen(
+                [*self.agent_prefix, str(self.agent_binary)],
+                cwd=ROOT,
+                env=environment,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
         self.wait_for(self.node_state, description="registered node lease")
 
     def stop_agent(self):
@@ -337,7 +440,7 @@ class AgentIntentTest(unittest.TestCase):
         intent_id = ulid_text(work_order["intent_id"])
         self.assertEqual(work_order["verb"], "svc.stop")
         self.assertEqual(work_order["target"], f"/svc/{NODE_NAME}")
-        self.assertEqual(work_order["fencing_token"], 1)
+        self.assertEqual(work_order["fencing_token"], 2)
         self.assertTrue(work_order["idempotent"])
         self.wait_for(
             lambda: (
@@ -408,6 +511,7 @@ class AgentIntentTest(unittest.TestCase):
         self.assertEqual(
             self.agent_query("SELECT state, execution_error_code FROM journal")[0],
             ("result", "executor_failure"),
+            self.logs(),
         )
 
     def test_executor_registration_when_protocol_version_differs_reports_rejection_to_hub(
@@ -426,41 +530,48 @@ class AgentIntentTest(unittest.TestCase):
         self.assertIn("agent.executor.restart.exhausted", self.agent_log())
         self.assertIsNone(self.agent.poll())
 
-    def test_intent_when_same_epoch_has_new_key_returns_rejected_without_execution(
+    def test_intent_when_new_work_is_dispatched_uses_strictly_increasing_fencing_tokens(
         self,
     ):
         self.start_agent()
         self.seed_verb()
         self.trigger_twrite()
         self.wait_for(
-            lambda: '"status":"result"' in self.agent_log(),
+            lambda: self.agent_log().count("agent.response.sent") >= 2,
             "first Intent result",
+        )
+        first = decode_cbor(
+            self.query("SELECT intent FROM twrite_journal").fetchone()[0]
         )
 
         self.trigger_twrite()
         self.wait_for(
             lambda: (
-                '"status":"rejected"' in self.agent_log()
-                and "Agent response received: rejected" in self.hub_log()
+                self.agent_log().count("agent.response.sent") >= 4
+                and self.query("SELECT COUNT(*) FROM intent_responses").fetchone()[0]
+                == 2
             ),
-            "same-epoch rejection returned to Hub",
+            "second Intent result returned to Hub",
         )
-        responses = [
-            json.loads(line)
-            for line in self.agent_log().splitlines()
-            if "agent.response.sent" in line
-        ]
-        rejected = [
-            response
-            for response in responses
-            if response["fields"]["status"] == "rejected"
-        ]
-        self.assertEqual(len(rejected), 1)
-        self.assertEqual(self.agent_query("SELECT COUNT(*) FROM journal")[0][0], 1)
-        self.assertEqual(self.agent_query("SELECT epoch FROM fencing")[0][0], 1)
-        self.assertEqual(
-            self.query("SELECT COUNT(*) FROM intent_responses").fetchone()[0], 1
-        )
+        rows = self.query("SELECT intent FROM twrite_journal ORDER BY rowid").fetchall()
+        self.assertEqual(len(rows), 2)
+        tokens = [decode_cbor(row[0])["fencing_token"] for row in rows]
+        self.assertGreater(tokens[1], tokens[0])
+        self.assertEqual(tokens[0], first["fencing_token"])
+        self.assertEqual(self.agent_query("SELECT COUNT(*) FROM journal")[0][0], 2)
+        self.assertEqual(self.agent_query("SELECT epoch FROM fencing")[0][0], tokens[1])
+
+    def executor_invocation_count(self):
+        if self.executor_record_path is not None:
+            if not self.executor_record_path.exists():
+                return 0
+            return sum(
+                line.startswith("invoke ")
+                for line in self.executor_record_path.read_text(
+                    encoding="utf-8"
+                ).splitlines()
+            )
+        return self.agent_log().count('"event":"agent.executor.result"')
 
     def assert_crash_recovery(
         self,
@@ -480,6 +591,7 @@ class AgentIntentTest(unittest.TestCase):
         )
         self.assertEqual(self.agent.wait(timeout=1), -signal.SIGKILL)
         self.agent = None
+        self.cleanup_executor()
         rows = self.agent_query(
             "SELECT state, before_image, result, uncertain_reason FROM journal"
         )
@@ -501,9 +613,7 @@ class AgentIntentTest(unittest.TestCase):
         )[0]
         self.assertEqual(final[0], final_state)
         self.assertEqual(final[1], b"\xa0")
-        self.assertEqual(
-            self.agent_log().count("agent.executor.completed"), expected_executions
-        )
+        self.assertEqual(self.executor_invocation_count(), expected_executions)
         self.assertIn("agent.journal.recovered", self.agent_log())
         if expected_response == "result":
             self.assertIsNotNone(final[2])

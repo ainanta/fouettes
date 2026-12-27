@@ -611,13 +611,11 @@ fn live_conditions(
   services: projection.ServiceSource,
 ) -> Result(precondition.Context, projection.ProjectionError) {
   use current <- result.try(services(store))
-  Ok(
-    precondition.Context(
-      services: list.map(current, fn(service) { service.name }),
-      states: [],
-      online_nodes: [],
-    ),
-  )
+  Ok(precondition.Context(
+    services: list.map(current, fn(service) { service.name }),
+    states: [],
+    online_nodes: list.map(current, fn(service) { service.name }),
+  ))
 }
 
 fn parse_route(path: String) -> Result(Route, PipelineError) {

@@ -274,7 +274,7 @@ MVP：专用低权限用户 + cgroup v2，第一行代码起非 root。seccomp/L
 
 普通 Agent 固定以 `fouettes-agent` 非 root 系统用户运行，有效 UID 为 0 时拒绝进入配置与 journal 路径。Executor 固定以独立的 `fouettes-exec` 用户运行，账号 UID/GID 为 0 时 helper 拒绝启动；生产启动只能经过 root 所有的同二进制 `--sandbox-helper` 固定入口，由最小 sudoers 规则授权。helper 仅接收沙箱参数与 literal program/args，不提供通用特权命令，清除附加组后完成 setgid/setuid 与 `no_new_privs`。固定 `--sandbox-cleanup` 入口只负责向该 Executor 的 `cgroup.kill` 写入并等待清空；正常退出显式关闭并等待 worker 清理，异常中止由子进程 guard 同步调用同一固定入口兜底；失败与正常关闭都执行整体清理，确保后代不能脱离监管或阻断重启。清理失败形成 `sandbox_cleanup_failed` 并进入既有失败与重启预算路径，不得当作正常停止。普通 Agent 与 helper 均使用 `umask 0007`，共享 SQLite 主库及 WAL/SHM 必须保持专用共享组与组写权限，其他身份不可访问。安装与权限模型见 `docs/adr/0002-executor-sandbox.md`。
 
-每种 Executor 使用独立 cgroup v2，CPU、内存、PID 限额均有集中默认值且必须为正。`memory.oom.group=1` 使内存超限由内核终止；Agent 观测 `memory.events.oom_kill` 增量，将调用形成 `executor_oom_killed` 确定失败，记录结构化日志并通过既有 uplink 上报 `oom_killed` 事件，重启预算仍按原规则生效。
+每种 Executor 使用独立 cgroup v2，CPU、内存、PID 限额均有集中默认值且必须为正。`memory.oom.group=1` 使内存超限由内核终止；Agent 观测 `memory.events.oom_kill` 增量，将调用形成 `executor_oom_killed` 确定失败，记录结构化日志并通过既有 uplink 上报 `oom_killed` 事件，重启预算仍按原规则生效。OOM 与清理失败同时发生时仍保留 OOM 事件，但终态必须为 `sandbox_cleanup_failed`，不得把未清空的 cgroup 按普通 OOM 失败处理。
 
 helper 在私有 mount namespace 内把系统视图递归设为只读，仅将本 Executor 的工作目录和 quarantine 指定区 bind 为可写。其他路径（包括 `/tmp`）写入必须失败；Agent 所有的 `quarantine/snapshots/` 与 Executor 各自可写区互不重叠，快照树及其服务目录为 `0700`，快照文件为 `0600`，Executor 不负责生成或改写快照。沙箱准备、cgroup、挂载或降权任一步失败均拒绝启动，不存在调试关闭开关。真实 root 验证由 `just test-sandbox` 执行；未安装 helper 的环境必须明确跳过需要真实沙箱的 Agent 进程级 E2E，而不是绕过沙箱。
 

@@ -554,11 +554,7 @@ async fn finish_failure(
     };
     terminate(&mut process.child, config.termination_grace).await;
     process.reader.abort();
-    if let Err(reason) = cleanup_process(process, config).await {
-        error!(event = "agent.executor.sandbox_cleanup_failed", executor = %executor, error = %reason);
-        failure.code = "sandbox_cleanup_failed";
-        failure.reason = reason;
-    }
+    let cleanup_failure = cleanup_process(process, config).await.err();
     if oom_killed {
         failure.code = "executor_oom_killed";
         failure.reason = "executor exceeded its cgroup memory limit".to_owned();
@@ -569,6 +565,12 @@ async fn finish_failure(
             ExecutorEventKind::OomKilled,
             "executor exceeded its cgroup memory limit",
         );
+    }
+    // NOTE: cleanup failure has terminal precedence; the OOM event remains visible, but a dirty cgroup must not use the normal OOM outcome. 清理失败优先作为终态；OOM 事件仍保留，但未清理的 cgroup 不得使用普通 OOM 结果。
+    if let Some(reason) = cleanup_failure {
+        error!(event = "agent.executor.sandbox_cleanup_failed", executor = %executor, error = %reason);
+        failure.code = "sandbox_cleanup_failed";
+        failure.reason = reason;
     }
     SessionEnd::Failure(failure)
 }
@@ -1397,6 +1399,49 @@ pub fn invoke(
             }
             SessionEnd::Shutdown => panic!("cleanup failure must not become normal shutdown"),
         }
+    }
+
+    #[tokio::test]
+    async fn supervisor_when_oom_and_cleanup_fail_preserves_cleanup_failure_and_reports_oom() {
+        let directory = TempDir::new().expect("temporary directory");
+        let record = directory.path().join("calls.log");
+        let launch = fixture("normal", &record.to_string_lossy(), "fake", "svc.stop");
+        let mut config = settings(vec![launch.clone()], 0);
+        config.sandbox.cgroup_root = directory.path().join("cgroup");
+        config.sandbox.sudo_path = directory.path().join("missing-sudo");
+        let cgroup =
+            config
+                .sandbox
+                .cgroup_root
+                .join(fouettes_agent_core::sandbox::executor_path_component(
+                    "fake",
+                ));
+        std::fs::create_dir_all(&cgroup).expect("simulated existing cgroup");
+        let observation = CgroupObservation::new(&config.sandbox, &launch);
+        std::fs::write(cgroup.join("memory.events"), "oom_kill 1\n")
+            .expect("simulated OOM counter");
+        let command_factory: CommandFactory = Arc::new(direct_launch_command);
+        let mut process = spawn_child(&launch, &config.sandbox, &command_factory)
+            .await
+            .expect("spawn direct test child");
+        process.sandbox = Some(observation);
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        let failure = SessionFailure {
+            code: "executor_crashed",
+            reason: "injected crash".to_owned(),
+            invocation: None,
+            is_registration_rejected: false,
+        };
+        match finish_failure(&mut process, failure, &events, "fake", &config).await {
+            SessionEnd::Failure(failure) => {
+                assert_eq!(failure.code, "sandbox_cleanup_failed");
+            }
+            SessionEnd::Shutdown => panic!("failed session must remain failed"),
+        }
+        assert_eq!(
+            receiver.try_recv().expect("OOM event").event,
+            ExecutorEventKind::OomKilled
+        );
     }
 
     struct PrivilegedSandbox {

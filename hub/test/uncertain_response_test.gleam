@@ -336,6 +336,48 @@ pub fn response_when_node_does_not_match_target_rejects_test() {
   })
 }
 
+pub fn data_response_when_non_data_intent_carries_snapshot_rejects_without_terminal_test() {
+  with_store(fn(store) {
+    append_intent(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", "key-non-data", 15)
+    let assert Error(response.InvalidSnapshotReference) =
+      response.record(
+        store:,
+        response: intent.ResponseDataResult(
+          <<15, 0:120>>,
+          <<0xa0>>,
+          "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        ),
+        node_name: "web",
+        actor: "node-fingerprint",
+        received_at: 100,
+        occurred_at: "2026-11-15T00:00:00.000Z",
+      )
+    assert_terminal_count(store, 0)
+  })
+}
+
+pub fn result_response_when_goal_data_intent_lacks_snapshot_rejects_without_terminal_test() {
+  with_store(fn(store) {
+    append_intent_with_data(
+      store,
+      "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "key-data",
+      16,
+      True,
+    )
+    let assert Error(response.InvalidSnapshotReference) =
+      response.record(
+        store:,
+        response: intent.ResponseResult(<<16, 0:120>>, <<0xa0>>),
+        node_name: "web",
+        actor: "node-fingerprint",
+        received_at: 100,
+        occurred_at: "2026-11-15T00:00:00.000Z",
+      )
+    assert_terminal_count(store, 0)
+  })
+}
+
 pub fn rejected_response_when_recorded_skips_terminal_storage_and_uncertainty_test() {
   with_store(fn(store) {
     append_intent(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", "key-rejected", 13)
@@ -369,6 +411,18 @@ pub fn rejected_response_when_recorded_skips_terminal_storage_and_uncertainty_te
       )
     Nil
   })
+}
+
+fn assert_terminal_count(store: connection.Store, expected: Int) -> Nil {
+  let assert Ok([count]) =
+    sqlight.query(
+      "SELECT COUNT(*) FROM intent_responses",
+      on: connection.connection(store),
+      with: [],
+      expecting: decode.at([0], decode.int),
+    )
+  assert count == expected
+  Nil
 }
 
 fn assert_terminal_audit(
@@ -421,6 +475,16 @@ fn append_intent(
   key: String,
   identifier: Int,
 ) -> Nil {
+  append_intent_with_data(store, goal_id, key, identifier, False)
+}
+
+fn append_intent_with_data(
+  store: connection.Store,
+  goal_id: String,
+  key: String,
+  identifier: Int,
+  touches_data: Bool,
+) -> Nil {
   goal_fixtures.ensure(store, goal_id)
   let work_order =
     intent.Intent(
@@ -429,7 +493,7 @@ fn append_intent(
       fencing_token: 1,
       idempotency_key: key,
       idempotent: False,
-      touches_data: False,
+      touches_data:,
       verb: "svc.stop",
       target: "/svc/web",
       args: <<0xa0>>,

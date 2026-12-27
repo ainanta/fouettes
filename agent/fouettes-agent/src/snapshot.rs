@@ -66,19 +66,39 @@ impl DiskSpaceProbe for SystemDiskSpace {
     }
 }
 
+/// Summary: supplies entropy for canonical snapshot identifiers.
+/// 为规范快照标识提供熵。
+pub(crate) trait SnapshotRandom {
+    /// Summary: returns the 80-bit random component of one ULID.
+    /// 返回单个 ULID 的 80 位随机分量。
+    fn next_bytes(&self) -> [u8; 10];
+}
+
+/// Summary: production snapshot entropy isolated at the infrastructure edge.
+/// 在基础设施边界隔离的生产快照熵源。
+pub(crate) struct SystemSnapshotRandom;
+
+impl SnapshotRandom for SystemSnapshotRandom {
+    fn next_bytes(&self) -> [u8; 10] {
+        rand::random()
+    }
+}
+
 /// Summary: creates empty-map images for non-data work and mandatory SQLite snapshots for data work.
 /// 为非数据工作创建空 map 镜像，为数据工作创建强制 SQLite 快照。
 /// Concurrency: callers serialize captures; each capture owns a separate SQLite connection.
 /// 并发：调用方串行捕获；每次捕获持有独立 SQLite 连接。
-pub(crate) struct SqliteBeforeImage<D = SystemDiskSpace> {
+pub(crate) struct SqliteBeforeImage<D = SystemDiskSpace, C = SystemClock, R = SystemSnapshotRandom>
+{
     sources: BTreeMap<String, PathBuf>,
     quarantine_root: PathBuf,
     retention_policy: RetentionPolicy,
     disk_space: D,
-    clock: SystemClock,
+    clock: C,
+    random: R,
 }
 
-impl SqliteBeforeImage<SystemDiskSpace> {
+impl SqliteBeforeImage<SystemDiskSpace, SystemClock, SystemSnapshotRandom> {
     /// Summary: constructs the production capture from locally controlled paths.
     /// 使用本地受控路径构造生产捕获器。
     pub(crate) fn new(
@@ -92,6 +112,7 @@ impl SqliteBeforeImage<SystemDiskSpace> {
             retention_policy,
             disk_space: SystemDiskSpace,
             clock: SystemClock,
+            random: SystemSnapshotRandom,
         }
     }
 }
@@ -110,11 +131,35 @@ impl<D> SqliteBeforeImage<D> {
             retention_policy,
             disk_space,
             clock: SystemClock,
+            random: SystemSnapshotRandom,
         }
     }
 }
 
-impl<D: DiskSpaceProbe> BeforeImageCapture for SqliteBeforeImage<D> {
+#[cfg(test)]
+impl<D, C, R> SqliteBeforeImage<D, C, R> {
+    fn with_identity_sources(
+        sources: BTreeMap<String, PathBuf>,
+        quarantine_root: PathBuf,
+        retention_policy: RetentionPolicy,
+        disk_space: D,
+        clock: C,
+        random: R,
+    ) -> Self {
+        Self {
+            sources,
+            quarantine_root,
+            retention_policy,
+            disk_space,
+            clock,
+            random,
+        }
+    }
+}
+
+impl<D: DiskSpaceProbe, C: Clock, R: SnapshotRandom> BeforeImageCapture
+    for SqliteBeforeImage<D, C, R>
+{
     fn capture(&self, intent: &Intent) -> Result<CapturedBeforeImage, ExecutionError> {
         if !intent.touches_data {
             return capture_non_data(intent);
@@ -140,7 +185,7 @@ impl<D: DiskSpaceProbe> BeforeImageCapture for SqliteBeforeImage<D> {
                 "snapshot identifier clock is unavailable",
             )
         })?;
-        let snapshot_id = Ulid::generate(timestamp, rand::random()).map_err(|_| {
+        let snapshot_id = Ulid::generate(timestamp, self.random.next_bytes()).map_err(|_| {
             failure(
                 "snapshot_clock_failed",
                 "snapshot identifier timestamp is out of range",
@@ -151,7 +196,7 @@ impl<D: DiskSpaceProbe> BeforeImageCapture for SqliteBeforeImage<D> {
     }
 }
 
-impl<D: DiskSpaceProbe> WriteAttributionCapture for SqliteBeforeImage<D> {
+impl<D: DiskSpaceProbe, C, R> WriteAttributionCapture for SqliteBeforeImage<D, C, R> {
     fn capture_after(
         &self,
         intent: &Intent,
@@ -634,6 +679,14 @@ mod tests {
         }
     }
 
+    struct FixedRandom;
+
+    impl SnapshotRandom for FixedRandom {
+        fn next_bytes(&self) -> [u8; 10] {
+            [42; 10]
+        }
+    }
+
     fn prove_data_write(source: &Path, intent: &Intent) -> DataWriteProof {
         let connection = Connection::open(source).expect("adapter connection");
         let before_data_version = connection
@@ -703,7 +756,11 @@ mod tests {
         }
     }
 
-    type TestMachine = StateMachine<SqliteBeforeImage, CountingExecutor, FixedClock>;
+    type TestMachine = StateMachine<
+        SqliteBeforeImage<SystemDiskSpace, FixedClock, FixedRandom>,
+        CountingExecutor,
+        FixedClock,
+    >;
 
     fn intent(touches_data: bool) -> Intent {
         Intent {
@@ -727,10 +784,13 @@ mod tests {
     fn machine(directory: &Path, sources: BTreeMap<String, PathBuf>) -> TestMachine {
         let journal = Journal::open(&directory.join("agent.db")).expect("journal");
         let source = sources.get("db").cloned();
-        let capture = SqliteBeforeImage::new(
+        let capture = SqliteBeforeImage::with_identity_sources(
             sources,
             directory.join("quarantine"),
             test_retention_policy(),
+            SystemDiskSpace,
+            FixedClock,
+            FixedRandom,
         );
         let machine = StateMachine::new(
             journal,
@@ -819,6 +879,10 @@ mod tests {
             panic!("snapshot_id must be text");
         };
         let parsed_id = Ulid::parse(snapshot_id).expect("canonical snapshot ULID");
+        assert_eq!(
+            parsed_id,
+            Ulid::generate(100, [42; 10]).expect("fixed snapshot ULID")
+        );
         assert_eq!(parsed_id.to_string(), *snapshot_id);
         assert_eq!(
             fields["size"],

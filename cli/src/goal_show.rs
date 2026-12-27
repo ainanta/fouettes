@@ -200,6 +200,11 @@ struct AuditReport {
     action: String,
     path: String,
     qid_path: i64,
+    qid_type: i64,
+    qid_version: i64,
+    verb: Option<String>,
+    args_hash: Option<String>,
+    result_hash: Option<String>,
     detail: JsonValue,
     prev_hash: Option<String>,
     severity: String,
@@ -576,7 +581,7 @@ fn decode_intent(raw: RawIntent) -> Result<IntentReport, ShowError> {
 fn load_timeline(connection: &Connection, goal_id: &str) -> Result<Vec<AuditReport>, ShowError> {
     let goal_path = format!("/goal/{goal_id}");
     let mut statement = connection.prepare(
-        "SELECT id, occurred_at, actor, action, path, qid_path, detail, prev_hash, severity, goal_id FROM audit WHERE goal_id = ?1 OR (goal_id IS NULL AND (path = ?2 OR path LIKE ?3)) ORDER BY id",
+        "SELECT id, occurred_at, actor, action, path, qid_path, qid_type, qid_version, verb, args_hash, result_hash, detail, prev_hash, severity, goal_id FROM audit WHERE goal_id = ?1 OR (goal_id IS NULL AND (path = ?2 OR path LIKE ?3)) ORDER BY id",
     )?;
     let rows = statement.query_map([goal_id, &goal_path, &format!("{goal_path}/%")], |row| {
         Ok((
@@ -586,10 +591,15 @@ fn load_timeline(connection: &Connection, goal_id: &str) -> Result<Vec<AuditRepo
             row.get::<_, String>(3)?,
             row.get::<_, String>(4)?,
             row.get::<_, i64>(5)?,
-            row.get::<_, Vec<u8>>(6)?,
-            row.get::<_, Option<Vec<u8>>>(7)?,
-            row.get::<_, String>(8)?,
-            row.get::<_, Option<String>>(9)?,
+            row.get::<_, i64>(6)?,
+            row.get::<_, i64>(7)?,
+            row.get::<_, Option<String>>(8)?,
+            row.get::<_, Option<Vec<u8>>>(9)?,
+            row.get::<_, Option<Vec<u8>>>(10)?,
+            row.get::<_, Vec<u8>>(11)?,
+            row.get::<_, Option<Vec<u8>>>(12)?,
+            row.get::<_, String>(13)?,
+            row.get::<_, Option<String>>(14)?,
         ))
     })?;
     let mut timeline = Vec::new();
@@ -601,6 +611,11 @@ fn load_timeline(connection: &Connection, goal_id: &str) -> Result<Vec<AuditRepo
             action,
             path,
             qid_path,
+            qid_type,
+            qid_version,
+            verb,
+            args_hash,
+            result_hash,
             detail,
             prev_hash,
             severity,
@@ -613,6 +628,11 @@ fn load_timeline(connection: &Connection, goal_id: &str) -> Result<Vec<AuditRepo
             action,
             path,
             qid_path,
+            qid_type,
+            qid_version,
+            verb,
+            args_hash: args_hash.as_deref().map(cbor_json::hex_bytes),
+            result_hash: result_hash.as_deref().map(cbor_json::hex_bytes),
             detail: decode_json(&format!("audit.detail[{id}]"), &detail)?,
             prev_hash: prev_hash.as_deref().map(cbor_json::hex_bytes),
             severity,
@@ -793,7 +813,7 @@ fn render_timeline(output: &mut String, timeline: &[AuditReport]) -> Result<(), 
     output.push_str("Timeline:\n");
     for entry in timeline {
         output.push_str(&format!(
-            "  [{}] {} {} {} actor={}\n    path={} qid_path={} goal_id={}\n",
+            "  [{}] {} {} {} actor={}\n    path={} qid_path={} qid_type={} qid_version={}\n    verb={} args_hash={} result_hash={} goal_id={}\n",
             entry.id,
             entry.occurred_at,
             entry.severity,
@@ -801,6 +821,11 @@ fn render_timeline(output: &mut String, timeline: &[AuditReport]) -> Result<(), 
             entry.actor,
             entry.path,
             entry.qid_path,
+            entry.qid_type,
+            entry.qid_version,
+            entry.verb.as_deref().unwrap_or("null"),
+            entry.args_hash.as_deref().unwrap_or("null"),
+            entry.result_hash.as_deref().unwrap_or("null"),
             entry.goal_id.as_deref().unwrap_or("null"),
         ));
         if let Some(prev_hash) = &entry.prev_hash {

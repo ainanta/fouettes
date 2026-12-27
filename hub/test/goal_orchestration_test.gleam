@@ -383,6 +383,49 @@ pub fn pending_probe_when_advance_recovers_replays_original_intent_once_test() {
   })
 }
 
+pub fn pending_action_when_advance_recovers_replays_original_intent_once_test() {
+  with_store("rollback", fn(store) {
+    let plans =
+      planner.from_actions("deploy", "web", [
+        planner.Action(
+          "web.first",
+          cbor.encode(cbor.Map([])),
+          cbor.encode(cbor.Map([])),
+        ),
+      ])
+    let assert Ok(Nil) = advance_with_plans(store, 0, plans)
+    let assert [action] = actions(store)
+    mark_pending(store, action.intent_id)
+
+    let assert Ok(Nil) = advance_with_plans(store, 0, plans)
+    let assert [recovered] = actions(store)
+    assert recovered.intent_id == action.intent_id
+    assert recovered.dispatch_status == orchestration_store.Sent
+    assert budget_ledger(store).actions_reserved == 1
+  })
+}
+
+pub fn pending_compensation_when_advance_recovers_replays_original_intent_once_test() {
+  with_store("rollback", fn(store) {
+    let action = dispatch_action(store, "web.first", 0)
+    record_result(store, action, 1)
+    let assert Ok(Nil) =
+      orchestration.complete_actions(store, goal_id, 2, occurred_at)
+    let assert Ok(Nil) = advance(store, 2)
+    let assert [health] = probes(store)
+    record_failure(store, health, "health_failed", 3)
+    let assert Ok(Nil) = advance(store, 3)
+    let assert [inverse] = compensation_work(store)
+    mark_pending(store, inverse.intent_id)
+
+    let assert Ok(Nil) = advance(store, 3)
+    let assert [recovered] = compensation_work(store)
+    assert recovered.intent_id == inverse.intent_id
+    assert recovered.dispatch_status == orchestration_store.Sent
+    assert budget_ledger(store).compensation_reserved == 1
+  })
+}
+
 pub fn rejected_probe_when_admission_fails_triggers_rollback_and_settles_budget_test() {
   with_store("rollback", fn(store) {
     let action = dispatch_action(store, "web.first", 0)
@@ -646,6 +689,22 @@ fn compensation_work(
 fn work_verb(work: orchestration_store.Work) -> String {
   let assert Ok(work_order) = intent.decode(work.encoded_intent)
   work_order.verb
+}
+
+fn mark_pending(store: connection.Store, intent_id: BitArray) -> Nil {
+  let assert Ok(_) =
+    sqlight.query(
+      "UPDATE goal_work SET dispatch_status = 'pending', dispatched_at = NULL WHERE intent_id = ?",
+      on: connection.connection(store),
+      with: [sqlight.blob(intent_id)],
+      expecting: decode.success(Nil),
+    )
+  Nil
+}
+
+fn budget_ledger(store: connection.Store) -> budget.Ledger {
+  let assert Ok(entry) = budget_store.get(store, goal_id)
+  entry.ledger
 }
 
 fn goal_status(store: connection.Store) -> String {

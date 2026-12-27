@@ -23,6 +23,7 @@ const DEFAULT_LEASE_RENEW_MS: u64 = 1_000;
 const DEFAULT_RECONNECT_INITIAL_MS: u64 = 200;
 const DEFAULT_RECONNECT_MAX_MS: u64 = 5_000;
 const DEFAULT_AGENT_JOURNAL_PATH: &str = "fouettes-agent.db";
+const DEFAULT_HUB_DATABASE_PATH: &str = "fouettes-hub.db";
 const DEFAULT_SQLITE_SOURCES_JSON: &str = "{}";
 const DEFAULT_SERVICE_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_SNAPSHOT_KEEP_LATEST: usize = 3;
@@ -365,6 +366,20 @@ fn load_agent(read: impl Fn(&str) -> Option<String>) -> Result<AgentConfig, Conf
         "FOUETTES_AGENT_JOURNAL_PATH",
         DEFAULT_AGENT_JOURNAL_PATH,
     )?);
+    let hub_database_path = PathBuf::from(optional(
+        &read,
+        "FOUETTES_HUB_DB_PATH",
+        DEFAULT_HUB_DATABASE_PATH,
+    )?);
+    let journal_absolute =
+        std::path::absolute(&journal_path).unwrap_or_else(|_| journal_path.clone());
+    let hub_database_absolute =
+        std::path::absolute(&hub_database_path).unwrap_or_else(|_| hub_database_path.clone());
+    if journal_absolute == hub_database_absolute {
+        return Err(ConfigError::new(
+            "FOUETTES_AGENT_JOURNAL_PATH must identify a different file from FOUETTES_HUB_DB_PATH",
+        ));
+    }
     let sqlite_sources = load_sqlite_sources(&read)?;
     let snapshot_retention = load_snapshot_retention(&read)?;
     let executor = load_executor(&read)?;
@@ -891,6 +906,18 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "FOUETTES_AGENT_JOURNAL_PATH must not be empty"
+        );
+    }
+
+    #[test]
+    fn agent_config_when_journal_shares_hub_database_rejects() {
+        let mut values = values();
+        values.insert("FOUETTES_HUB_DB_PATH", "/test/shared.db");
+        values.insert("FOUETTES_AGENT_JOURNAL_PATH", "/test/shared.db");
+        let error = load(&values).expect_err("shared database path");
+        assert_eq!(
+            error.to_string(),
+            "FOUETTES_AGENT_JOURNAL_PATH must identify a different file from FOUETTES_HUB_DB_PATH"
         );
     }
 

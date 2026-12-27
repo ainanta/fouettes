@@ -95,6 +95,11 @@ AUDIT_FIELDS = {
     "action",
     "path",
     "qid_path",
+    "qid_type",
+    "qid_version",
+    "verb",
+    "args_hash",
+    "result_hash",
     "detail",
     "prev_hash",
     "severity",
@@ -203,6 +208,13 @@ def assert_complete_deploy_report(environment, goal_id: str, report: dict) -> No
         assert isinstance(entry["actor"], str) and entry["actor"]
         assert entry["path"].startswith("/")
         assert isinstance(entry["qid_path"], int)
+        assert isinstance(entry["qid_type"], int)
+        assert isinstance(entry["qid_version"], int)
+        assert entry["verb"] is None or isinstance(entry["verb"], str)
+        for hash_field in ("args_hash", "result_hash"):
+            assert entry[hash_field] is None or (
+                isinstance(entry[hash_field], str) and len(entry[hash_field]) == 64
+            )
         assert isinstance(entry["detail"], dict)
         assert entry["prev_hash"] is None
         assert entry["severity"] == "info"
@@ -210,6 +222,15 @@ def assert_complete_deploy_report(environment, goal_id: str, report: dict) -> No
     accepted = timeline[0]
     finished = timeline[-1]
     assert report["actor"] == accepted["actor"]
+    assert accepted["verb"] is None
+    assert accepted["args_hash"] == report["manifest_hash"]
+    assert accepted["result_hash"] is None
+    assert timeline[1]["verb"] == "svc.deploy"
+    assert len(timeline[1]["args_hash"]) == 64
+    assert timeline[1]["result_hash"] is None
+    assert finished["verb"] is None
+    assert finished["args_hash"] is None
+    assert len(finished["result_hash"]) == 64
     assert accepted["detail"] == {
         "goal_id": goal_id,
         "manifest_hash": report["manifest_hash"],

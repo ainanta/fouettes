@@ -133,6 +133,19 @@ pub fn execute_when_arguments_violate_schema_rejects_before_conditions_test() {
   })
 }
 
+pub fn default_conditions_when_lease_projection_has_nodes_exposes_online_facts_test() {
+  with_store(fn(store) {
+    let dependencies = pipeline.default_dependencies()
+    let assert Ok(context) =
+      dependencies.conditions(store, fn(_) {
+        Ok([projection.Service(name: "web", node_class: "prod")])
+      })
+    assert context.services == ["web"]
+    assert context.online_nodes == ["web"]
+    assert context.states == []
+  })
+}
+
 pub fn execute_when_precondition_is_false_rejects_before_lock_test() {
   with_store(fn(store) {
     reset_trace()
