@@ -1,7 +1,7 @@
 //// Server-local M0 action plans and their strict deterministic-CBOR loading boundary.
 //// 服务端本地 M0 动作计划及其严格确定性 CBOR 加载边界。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/json

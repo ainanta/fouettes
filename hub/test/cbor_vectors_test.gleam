@@ -4,7 +4,7 @@
 //// NOTE: vectors are the contract; never edit them to fit this implementation.
 //// 向量即契约；禁止修改向量迁就本实现。
 
-import cbor
+import cbor_gleam as cbor
 import cbor_vectors
 import gleam/list
 

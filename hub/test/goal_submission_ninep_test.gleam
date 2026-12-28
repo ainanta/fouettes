@@ -2,13 +2,13 @@
 //// 真实 9P Goal 提交分派与预留字段 Rlerror 测试。
 
 import authz/identity
-import cbor
+import cbor_gleam as cbor
 import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/list
 import gleam/string
 import namespace/projection
-import ninep/connection
+import ninep/handler as connection
 import ninep/wire
 import sqlight
 import store/connection as store_connection

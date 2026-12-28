@@ -2,7 +2,7 @@
 //// 面向封闭 M0 schema 子集的 JSON 到 CBOR 值定型。
 
 import bridge/json
-import cbor
+import cbor_gleam as cbor
 import gleam/float
 import gleam/int
 import gleam/list

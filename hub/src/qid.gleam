@@ -1,13 +1,14 @@
 //// QID addressing: canonical paths, independent FNV-1a 64 and deterministic
 //// triple serialization. QID 寻址：规范路径、独立 FNV-1a 64 与确定性三元组序列化。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/bit_array
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import ninep/qid as protocol_qid
 
 const fnv_offset: Int = 0xcbf2_9ce4_8422_2325
 
@@ -19,8 +20,6 @@ const sign64: Int = 0x8000_0000_0000_0000
 
 const two64: Int = 0x1_0000_0000_0000_0000
 
-const max_version: Int = 0xFFFF_FFFF
-
 /// Summary: the 9P QID type values used by the namespace.
 /// 命名空间使用的 9P QID 类型值。
 pub type QidType {
@@ -30,12 +29,11 @@ pub type QidType {
   Directory
 }
 
-/// Summary: validated QID triple; path is the unsigned FNV-1a 64 bit pattern.
-/// 已校验的 QID 三元组；path 为无符号 FNV-1a 64 位模式。
+/// Summary: validated QID triple shared with the 9P protocol package.
+/// 与 9P 协议包共用的已校验 QID 三元组。
 /// Invariants: path is u64 and version is u32. path 为 u64，version 为 u32。
-pub opaque type Qid {
-  Qid(path: Int, qid_type: QidType, version: Int)
-}
+pub type Qid =
+  protocol_qid.Qid
 
 /// Summary: canonical path rejection categories. 规范路径的拒绝类别。
 pub type PathError {
@@ -77,14 +75,11 @@ pub fn new(
   qid_type qid_type: QidType,
   version version: Int,
 ) -> Result(Qid, QidError) {
-  case path >= 0 && path <= mask64 {
-    False -> Error(InvalidField(name: "path"))
-    True ->
-      case version >= 0 && version <= max_version {
-        True -> Ok(Qid(path:, qid_type:, version:))
-        False -> Error(InvalidField(name: "version"))
-      }
-  }
+  protocol_qid.new(path:, qid_type: to_protocol_qid_type(qid_type), version:)
+  |> result.map_error(fn(error) {
+    let protocol_qid.InvalidField(name:) = error
+    InvalidField(name:)
+  })
 }
 
 /// Summary: validates a canonical path and computes its QID triple.
@@ -102,17 +97,20 @@ pub fn from_path(
 
 /// Summary: returns the unsigned path hash. 返回无符号路径哈希。
 pub fn path(qid: Qid) -> Int {
-  qid.path
+  protocol_qid.path(qid)
 }
 
 /// Summary: returns the namespace type. 返回命名空间类型。
 pub fn qid_type(qid: Qid) -> QidType {
-  qid.qid_type
+  case protocol_qid.qid_type(qid) {
+    protocol_qid.File -> File
+    protocol_qid.Directory -> Directory
+  }
 }
 
 /// Summary: returns the monotonically increasing version. 返回单调递增版本。
 pub fn version(qid: Qid) -> Int {
-  qid.version
+  protocol_qid.version(qid)
 }
 
 /// Summary: validates and returns the canonical path unchanged.
@@ -195,9 +193,9 @@ pub fn path_hash_to_signed(hash: Int) -> Int {
 pub fn encode(qid: Qid) -> BitArray {
   cbor.encode(
     cbor.Map([
-      #(cbor.Text("path"), cbor.Uint(qid.path)),
-      #(cbor.Text("type"), cbor.Uint(type_code(qid.qid_type))),
-      #(cbor.Text("version"), cbor.Uint(qid.version)),
+      #(cbor.Text("path"), cbor.Uint(path(qid))),
+      #(cbor.Text("type"), cbor.Uint(type_code(qid_type(qid)))),
+      #(cbor.Text("version"), cbor.Uint(version(qid))),
     ]),
   )
 }
@@ -208,6 +206,13 @@ pub fn type_code(qid_type: QidType) -> Int {
   case qid_type {
     File -> 0
     Directory -> 0x80
+  }
+}
+
+fn to_protocol_qid_type(qid_type: QidType) -> protocol_qid.QidType {
+  case qid_type {
+    File -> protocol_qid.File
+    Directory -> protocol_qid.Directory
   }
 }
 

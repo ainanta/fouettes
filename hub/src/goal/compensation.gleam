@@ -1,7 +1,7 @@
 //// Pure rollback-policy narrowing and inverse-argument validation.
 //// 纯回滚策略收窄与逆操作参数校验。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/list
 import gleam/result
 import gleam/string

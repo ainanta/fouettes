@@ -31,5 +31,5 @@ pub fn from_env() -> Result(Config, String) {
   }
 }
 
-@external(erlang, "ninep_server_ffi", "tls_paths_from_env")
+@external(erlang, "config_ffi", "tls_paths_from_env")
 fn read_tls_paths() -> Result(#(String, String, String, String), String)

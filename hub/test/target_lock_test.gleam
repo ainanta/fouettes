@@ -1,7 +1,7 @@
 //// Target-lock conflict matrix, ctl check semantics and crash reconciliation.
 //// 目标锁冲突矩阵、ctl 检查语义与崩溃对账测试。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/list
 import gleam/option.{None}
 import gleam/string

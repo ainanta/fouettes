@@ -7,7 +7,7 @@
 import authz/identity.{type Identity}
 import authz/view.{type View}
 import bridge
-import cbor
+import cbor_gleam as cbor
 import gleam/bit_array
 import gleam/list
 import gleam/option

@@ -7,7 +7,7 @@
 //// 所有变更都在调用方 BEGIN IMMEDIATE 事务内与所属 Goal 状态变更一同提交；
 //// 冲突检查绝不在事务外以先查后改方式单独执行。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/dynamic/decode
 import gleam/list
 import gleam/option.{None}

@@ -1,7 +1,7 @@
 //// Shared Intent and response vectors with strict dual-side message checks.
 //// 共享 Intent 与响应向量，以及严格的双端消息检查。
 
-import cbor
+import cbor_gleam as cbor
 import cbor_vectors
 import gleam/bit_array
 import gleam/dynamic/decode.{type Decoder}

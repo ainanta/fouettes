@@ -2,7 +2,7 @@
 //// probe 调度、逆序补偿、人工批准与不确定态集成测试。
 
 import authz/identity
-import cbor
+import cbor_gleam as cbor
 import gleam/dynamic/decode
 import gleam/list
 import gleam/option.{None, Some}

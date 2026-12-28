@@ -1,7 +1,7 @@
 //// Durable goal rows, lifecycle transitions, append-only events and audit records.
 //// 持久 Goal 行、生命周期迁移、只增事件与审计记录。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/dynamic/decode
 import gleam/option.{type Option, None, Some}
 import gleam/result

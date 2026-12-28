@@ -1,7 +1,7 @@
 //// Structured, non-secret goal submission rejection diagnostics.
 //// 结构化、非机密的 Goal 提交拒绝诊断。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/option.{type Option, None, Some}
 
 /// Summary: stable machine code and human-readable reason for one rejected submission.

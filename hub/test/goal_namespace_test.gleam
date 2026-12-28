@@ -1,7 +1,7 @@
 //// Goal member projections, lifecycle visibility, QIDs and audit consistency tests.
 //// Goal 成员投影、生命周期可见性、QID 与审计一致性测试。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/list
 import goal_fixtures
 import namespace/projection

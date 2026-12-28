@@ -26,10 +26,10 @@
 
 | 宣称 | 实现位置 | 验证证据（测试文件 / 命令） |
 | --- | --- | --- |
-| 9P2000.L 仅实现所需 op，未支持 op 失败关闭 | `hub/src/ninep/wire.gleam`、`hub/src/ninep/connection.gleam` | `hub/test/ninep_wire_test.gleam`、`hub/test/ninep_connection_test.gleam`；`cd hub && gleam test` |
+| 9P2000.L 仅实现所需 op，未支持 op 失败关闭 | `ninep` Hex 包（`ninep/wire`、`ninep/connection`）、`hub/src/ninep/handler.gleam` | `hub/test/ninep_wire_test.gleam`、`hub/test/ninep_connection_test.gleam`；`cd hub && gleam test` |
 | 合成 mode 与服务端鉴权双层生效，越权写审计且隐藏路径存在性 | `hub/src/authz/mode.gleam`、`hub/src/authz/view.gleam` | `hub/test/authz_view_test.gleam`、`hub/test/ninep_authz_test.gleam`；`cd hub && gleam test` |
 | 挂载禁用内核缓存，兼容性代价进入运维文档 | `docs/ops.md`、`docs/adr/0006-e2e-harness.md` | `rg -n -e 'cache=none' -e '缓存' docs/ops.md` |
-| Twrite 是单个完整消息，body 上限 64 KiB | `hub/src/verb/pipeline.gleam`、`hub/src/ninep/connection.gleam` | `hub/test/twrite_pipeline_test.gleam`；`cd hub && gleam test` |
+| Twrite 是单个完整消息，body 上限 64 KiB | `hub/src/verb/pipeline.gleam`、`hub/src/ninep/handler.gleam` | `hub/test/twrite_pipeline_test.gleam`；`cd hub && gleam test` |
 | 9P/Intent 强制 TLS 1.3 和双向证书校验，无跳过开关 | `hub/src/security/tls.gleam`、`pki/src/lib.rs`、`agent/fouettes-agent/src/uplink.rs` | `hub/test/mtls_test.gleam`、`pki/src/lib.rs`；`cd hub && gleam test && cargo test -p fouettes-pki` |
 | M0 只签发运维/开发类别，吊销列表启动加载 | `pki/src/main.rs`、`pki/src/lib.rs`、`hub/src/security/certificate_ffi.erl` | `pki/src/lib.rs`、`e2e/exit_criterion_3_test.py`；`cargo test -p fouettes-pki && just e2e` |
 | Intent 与 9P 分监听，节点配置、租约、退避和路径默认值集中管理 | `fouettes-config/src/lib.rs`、`hub/src/intent_transport/` | `fouettes-config/src/lib.rs`；`cargo test -p fouettes-config` |
@@ -46,7 +46,7 @@
 | 宣称 | 实现位置 | 验证证据（测试文件 / 命令） |
 | --- | --- | --- |
 | 命名空间是骨架、节点租约和注册表实时投影，无树缓存 | `hub/src/namespace/projection.gleam` | `hub/test/namespace_projection_test.gleam`；`cd hub && gleam test` |
-| last-accepted / last-rejection 是连接本地安全回执 | `hub/src/ninep/server.gleam`、`hub/src/goal/rejection.gleam` | `hub/test/last_accepted_test.gleam`、`e2e/exit_criterion_7_test.py`；`cd hub && gleam test && just e2e` |
+| last-accepted / last-rejection 是连接本地安全回执 | `hub/src/ninep/handler.gleam`、`hub/src/goal/rejection.gleam` | `hub/test/last_accepted_test.gleam`、`e2e/exit_criterion_7_test.py`；`cd hub && gleam test && just e2e` |
 | 独立 Intent status/events 由权威表实时重建，事件前缀稳定 | `hub/src/store/intent_projection.gleam` | `hub/test/intent_projection_test.gleam`；`cd hub && gleam test` |
 | canonical path、FNV-1a QID、持久版本和稳定 readdir | `proto/src/qid.rs`、`hub/src/qid.gleam`、`hub/src/store/qid_versions.gleam` | `proto/tests/qid_vectors.rs`、`hub/test/qid_test.gleam`、`hub/test/qid_versions_test.gleam`；`cargo test -p fouettes-proto && cd hub && gleam test` |
 | 注册表 inverse NOT NULL，数据动词必须有快照钩子 | `hub/priv/migrations/`、`hub/src/store/registry.gleam` | `hub/test/registry_test.gleam`；`cd hub && gleam test` |

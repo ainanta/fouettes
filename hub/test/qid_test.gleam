@@ -1,7 +1,7 @@
 //// Shared-vector tests for QID hashing, paths and deterministic serialization.
 //// QID 哈希、路径与确定性序列化的共享向量测试。
 
-import cbor
+import cbor_gleam as cbor
 import cbor_vectors
 import gleam/bit_array
 import gleam/dynamic/decode.{type Decoder}

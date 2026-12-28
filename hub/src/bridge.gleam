@@ -3,7 +3,7 @@
 
 import bridge/json
 import bridge/schema
-import cbor
+import cbor_gleam as cbor
 import gleam/result
 import verb/schema as schema_validator
 

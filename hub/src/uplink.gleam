@@ -4,7 +4,7 @@
 //// Pure serialization only; transport framing lives at the socket boundary.
 //// 仅包含纯序列化；传输帧边界位于 socket 边界。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result

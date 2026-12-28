@@ -6,7 +6,7 @@
 //// 规则文档化于 docs/cbor-determinism.md（「跨语言随机互验」）；
 //// 双端按文档独立实现，互不看对方代码。
 
-import cbor.{type Value}
+import cbor_gleam.{type Value} as cbor
 import gleam/int
 import gleam/list
 import gleam/result

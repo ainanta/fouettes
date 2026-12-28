@@ -1,7 +1,7 @@
 //// Shared uplink vectors and strict direction/shape rejection.
 //// 共享 uplink 向量以及严格的方向与结构拒绝。
 
-import cbor
+import cbor_gleam as cbor
 import cbor_vectors
 import gleam/dynamic/decode.{type Decoder}
 import gleam/json

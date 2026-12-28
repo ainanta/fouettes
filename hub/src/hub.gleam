@@ -3,7 +3,7 @@ import gleam/result
 import goal/planner
 import goal/runtime as goal_runtime
 import intent_transport/server as intent_server
-import ninep/server
+import ninep/runtime as server
 import security/tls
 import store/connection
 import store/migrate
@@ -121,13 +121,13 @@ fn migrate_store(store: connection.Store) -> Result(Nil, String) {
   }
 }
 
-@external(erlang, "ninep_server_ffi", "port_from_env")
+@external(erlang, "config_ffi", "port_from_env")
 fn port_from_env(default: Int) -> Result(Int, String)
 
 @external(erlang, "intent_server_ffi", "port_from_env")
 fn intent_port_from_env(default: Int) -> Result(Int, String)
 
-@external(erlang, "ninep_server_ffi", "database_path_from_env")
+@external(erlang, "config_ffi", "database_path_from_env")
 fn database_path_from_env(default: String) -> Result(String, String)
 
 @external(erlang, "store_ffi", "priv_dir")

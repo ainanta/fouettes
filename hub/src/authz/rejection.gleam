@@ -3,7 +3,7 @@
 
 import authz/identity.{type Identity}
 import authz/view
-import cbor
+import cbor_gleam as cbor
 import gleam/option
 import gleam/result
 import gleam/string

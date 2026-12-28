@@ -4,7 +4,7 @@
 //// Pure validation only: schemas and arguments are data, never executable code.
 //// 仅做纯校验：schema 与参数都是数据，绝不作为可执行代码处理。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/int
 import gleam/list
 import gleam/result

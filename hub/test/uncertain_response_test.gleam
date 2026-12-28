@@ -1,7 +1,7 @@
 //// Persistent uncertain responses, goal status and audit integration tests.
 //// 持久 uncertain 响应、goal status 与审计集成测试。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/dynamic/decode
 import gleam/list
 import gleam/option.{None, Some}

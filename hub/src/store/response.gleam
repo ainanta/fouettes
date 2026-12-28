@@ -1,7 +1,7 @@
 //// Durable terminal Intent responses, uncertainty status and compensation guards.
 //// 持久 Intent 终态响应、uncertain 状态与补偿守卫。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/dynamic/decode
 import gleam/list
 import gleam/option.{type Option, None, Some}

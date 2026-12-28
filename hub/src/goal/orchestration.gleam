@@ -1,7 +1,7 @@
 //// Runtime probe verification and reverse-order rollback orchestration.
 //// 运行时 probe 验证与严格逆序回滚编排。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/result

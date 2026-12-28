@@ -1,7 +1,7 @@
 //// Goal planner admission, budget intervention and deadline expiry.
 //// Goal planner 准入、预算干预与 deadline 到期处理。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/result

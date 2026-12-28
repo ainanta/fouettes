@@ -1,7 +1,7 @@
 //// Live Intent status and event projections over durable journal and response rows.
 //// 基于持久 journal 与响应行的实时 Intent 状态和事件投影。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/dynamic/decode
 import gleam/list
 import gleam/option.{type Option, None, Some}

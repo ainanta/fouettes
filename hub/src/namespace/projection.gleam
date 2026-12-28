@@ -5,7 +5,7 @@
 //// resolution or read executes a fresh SQL query. 不在调用之间保留目录项；
 //// 每次注册表解析或读取都执行新的 SQL 查询。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/list

@@ -2,7 +2,7 @@
 //// length, plus structural malformed cases. Each rule gets its own test.
 //// 独立拒绝测试：重复键、非最短形式、indefinite-length 各自成测，另附结构性 malformed 用例。
 
-import cbor
+import cbor_gleam as cbor
 import cbor_vectors
 
 @external(erlang, "cbor_test_ffi", "encode_is_rejected")
@@ -52,20 +52,19 @@ pub fn decode_rejects_indefinite_length_test() {
 }
 
 pub fn decode_rejects_bare_break_test() {
-  assert must_reject_decode("ff") == cbor.Malformed("bare break byte")
+  assert must_reject_decode("ff") == cbor.BareBreak
 }
 
 pub fn decode_rejects_misordered_map_keys_test() {
   // {"aa": 1, "z": 2} puts a 3-byte key before a 2-byte key.
   // {"aa": 1, "z": 2} 把 3 字节键排在 2 字节键之前。
-  assert must_reject_decode("a262616101617a02")
-    == cbor.Malformed("map keys not in length-first order")
+  assert must_reject_decode("a262616101617a02") == cbor.MapKeysMisordered
 }
 
 pub fn decode_rejects_nan_and_infinity_test() {
   // Half-precision Infinity and double-precision NaN have no ledger encoding (R5).
   // 半精度 Infinity 与双精度 NaN 无账本编码（R5）。
-  let expected = cbor.Malformed("NaN or Infinity has no ledger encoding")
+  let expected = cbor.NonFiniteFloat
   assert must_reject_decode("f97c00") == expected
   assert must_reject_decode("fb7ff0000000000000") == expected
 }
@@ -92,7 +91,7 @@ fn string_repeat(unit: String, times: Int) -> String {
 pub fn decode_rejects_invalid_utf8_test() {
   // Text string of length 1 holding 0xff is not valid UTF-8 (R6).
   // 长度为 1、内容为 0xff 的文本串不是合法 UTF-8（R6）。
-  assert must_reject_decode("61ff") == cbor.Malformed("invalid utf-8")
+  assert must_reject_decode("61ff") == cbor.InvalidUtf8
 }
 
 pub fn roundtrip_spot_checks_test() {

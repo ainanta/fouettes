@@ -8,7 +8,7 @@ import gleam/list
 import gleam/option.{None}
 import gleam/string
 import namespace/projection
-import ninep/connection
+import ninep/handler as connection
 import ninep/wire
 import reviewer_fixtures
 import sqlight

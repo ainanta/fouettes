@@ -1,7 +1,7 @@
 //// Pure Manifest success-window and rollback declaration decoding.
 //// 纯 Manifest 成功观察窗与回滚声明解码。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/list
 import gleam/option.{type Option}
 import gleam/result

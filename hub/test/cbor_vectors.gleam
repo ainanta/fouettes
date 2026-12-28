@@ -5,7 +5,7 @@
 //// paths are relative to the hub project root (gleam test cwd).
 //// 测试用到的相对路径全部集中在本文；路径相对 hub 工程根（gleam test 的工作目录）。
 
-import cbor.{type Value}
+import cbor_gleam.{type Value} as cbor
 import gleam/dict
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode

@@ -2,12 +2,12 @@
 //// 真实 9P Goal 事件流分页与追加前缀稳定性测试。
 
 import authz/identity
-import cbor
+import cbor_gleam as cbor
 import gleam/bit_array
 import gleam/int
 import gleam/list
 import goal_fixtures
-import ninep/connection.{type Outcome}
+import ninep/handler.{type Outcome} as connection
 import ninep/wire
 import store/connection as store_connection
 import store/goal as goal_store

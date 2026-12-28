@@ -1,4 +1,4 @@
-import cbor
+import cbor_gleam as cbor
 import verb/schema
 
 pub fn validate_when_closed_map_matches_accepts_test() {

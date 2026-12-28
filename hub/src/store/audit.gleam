@@ -9,7 +9,7 @@
 //// follow docs/fouettes-spec.md §8. 列语义（path 与 qid 并排、prev_hash 预留）
 //// 见 docs/fouettes-spec.md §8。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/dynamic/decode
 import gleam/list
 import gleam/option.{type Option, None, Some}

@@ -2,14 +2,14 @@
 //// 连接本地写入受理回执测试。
 
 import authz/identity
-import cbor
+import cbor_gleam as cbor
 import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/list
 import gleam/option
 import gleam/string
 import namespace/projection
-import ninep/connection
+import ninep/handler as connection
 import ninep/wire
 import reviewer_fixtures
 import sqlight

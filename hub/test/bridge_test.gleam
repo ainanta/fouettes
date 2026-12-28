@@ -1,7 +1,7 @@
 import bridge
 import bridge/json
 import bridge/schema as bridge_schema
-import cbor
+import cbor_gleam as cbor
 import gleam/bit_array
 import gleam/list
 import gleam/string

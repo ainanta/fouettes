@@ -1,7 +1,7 @@
 //// Durable Hub-side accepted-intent journal with journal-first semantics.
 //// Hub 侧已受理 Intent 的持久化 journal，保证先落盘后发送。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/dynamic/decode
 import gleam/option.{None, Some}
 import gleam/result

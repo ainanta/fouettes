@@ -1,7 +1,7 @@
 //// Projection validation and static-skeleton tests.
 //// 投影校验与静态骨架测试。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/list
 import gleam/option.{None}
 import gleam/string

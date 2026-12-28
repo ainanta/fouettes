@@ -1,7 +1,7 @@
 //// Live Intent status, event and identifier projection tests.
 //// 实时 Intent 状态、事件与标识投影测试。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/list

@@ -2,12 +2,12 @@
 //// 覆盖协商、attach、walk、read 与 getattr 的真实字节读路径测试。
 
 import authz/identity
-import cbor
+import cbor_gleam as cbor
 import gleam/bit_array
 import gleam/list
 import gleam/option.{None}
 import namespace/projection
-import ninep/connection.{type Outcome}
+import ninep/handler.{type Outcome} as connection
 import ninep/wire
 import qid
 import reviewer_fixtures

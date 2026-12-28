@@ -3,8 +3,8 @@
 //// 跨语言一致性：文档化的固定种子生成器产出必须与 Rust 端一致，
 //// 以提交的 fixture 文件为准。
 
-import cbor
 import cbor_crossgen
+import cbor_gleam as cbor
 import cbor_vectors
 import gleam/int
 import gleam/list

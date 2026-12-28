@@ -1,7 +1,7 @@
 //// Deterministic CBOR projection of the complete Manifest v2 domain model.
 //// 完整 Manifest v2 领域模型的确定性 CBOR 投影。
 
-import cbor as deterministic_cbor
+import cbor_gleam as deterministic_cbor
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import manifest/types

@@ -1,6 +1,6 @@
 import authz/identity
 import authz/view
-import cbor
+import cbor_gleam as cbor
 import gleam/dynamic/decode
 import gleam/int
 import gleam/io

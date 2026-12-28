@@ -1,7 +1,7 @@
 //// Durable goal approval gates and serialized rollback continuations.
 //// 持久 goal 人工闸门与串行回滚续作。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/dynamic/decode
 import gleam/list
 import gleam/option.{type Option, None, Some}

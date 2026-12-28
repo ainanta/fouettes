@@ -4,7 +4,7 @@
 //// Pure serialization only: no clock, entropy source, transport, or journal IO.
 //// 仅包含纯序列化：不涉及时钟、随机源、传输或 journal IO。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/bit_array
 import gleam/list
 import gleam/option.{type Option, None, Some}

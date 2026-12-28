@@ -3,7 +3,7 @@
 
 import authz/identity
 import gleam/list
-import ninep/connection.{Outcome}
+import ninep/handler.{Outcome} as connection
 import ninep/wire
 import qid
 import store/connection as store_connection

@@ -1,7 +1,7 @@
 //// Real TLS 1.3 mutual-authentication and certificate-derived view tests.
 //// 真实 TLS 1.3 双向认证与证书派生视图测试。
 
-import ninep/server
+import ninep/runtime as server
 import security/tls
 import store/connection as store_connection
 import store/migrate

@@ -8,7 +8,7 @@
 //// never adds an application-level fallback for a NULL inverse.
 //// 可逆性约束只活在 DDL（迁移 0002），应用层不对 inverse 为空做任何兜底。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/list

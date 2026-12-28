@@ -6,7 +6,7 @@
 -export([encode_is_rejected/1]).
 
 encode_is_rejected(Value) ->
-    try cbor:encode(Value) of
+    try cbor_gleam:encode(Value) of
         _ -> false
     catch
         _:_ -> true

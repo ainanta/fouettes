@@ -1,7 +1,7 @@
 //// Snapshot inverse binding and rollback policy tests.
 //// 快照逆操作绑定与回滚策略测试。
 
-import cbor
+import cbor_gleam as cbor
 import gleam/list
 import goal/compensation
 import intent

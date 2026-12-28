@@ -2,7 +2,7 @@
 //// 经鉴权的人工批准与异步回滚续作分发。
 
 import authz/identity.{type Identity}
-import cbor
+import cbor_gleam as cbor
 import gleam/bit_array
 import gleam/list
 import gleam/option.{None, Some}
